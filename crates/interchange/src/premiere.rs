@@ -468,7 +468,7 @@ fn caption_text(encoded: &str) -> Option<String> {
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()).ok()?;
     if let Some(text) = styled_source_text(&bytes) {
-        return Some(text);
+        return (!text.trim().is_empty()).then_some(text);
     }
     let mut found = None;
     for i in 0..bytes.len().saturating_sub(4) {
@@ -493,8 +493,8 @@ fn caption_text(encoded: &str) -> Option<String> {
 
 /// A text layer's Source Text as user-owned projects saved by Premiere 13.0 store it: a
 /// little-endian u64 byte count, then that many bytes of UTF-16LE JSON whose
-/// `mTextParam.mStyleSheet.mText` is the displayed text. `None` for any other payload, and for
-/// a layer with no text.
+/// `mTextParam.mStyleSheet.mText` is the displayed text (empty for a layer with no text). `None`
+/// for any other payload.
 fn styled_source_text(bytes: &[u8]) -> Option<String> {
     let (prefix, body) = bytes.split_first_chunk::<8>()?;
     if u64::from_le_bytes(*prefix) != body.len() as u64 {
@@ -504,7 +504,17 @@ fn styled_source_text(bytes: &[u8]) -> Option<String> {
     let json = String::from_utf16(&units).ok()?;
     let document: serde_json::Value = serde_json::from_str(json.trim_end_matches('\0')).ok()?;
     let text = document.pointer("/mTextParam/mStyleSheet/mText")?.as_str()?;
-    (!text.trim().is_empty()).then(|| text.replace("\r\n", "\n").replace('\r', "\n"))
+    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// A text layer's Source Text payload: the styled JSON's text, which is empty for a layer with
+/// no text, else the length-prefixed text [`caption_text`] finds. `None` when neither reads.
+fn layer_source_text(encoded: &str) -> Option<String> {
+    if encoded.len() > 1024 * 1024 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()).ok()?;
+    styled_source_text(&bytes).or_else(|| caption_text(encoded))
 }
 
 /// The byte limit for gzip or plain input, and the error that names it.
@@ -619,6 +629,9 @@ struct Objects<'a, 'i> {
     relative_media: BTreeMap<String, Option<String>>,
     /// Media titles naming different paths.
     ambiguous: BTreeSet<String>,
+    /// The element holding each `BinaryHash` payload. Premiere writes a binary payload once and
+    /// leaves every other element with the same `BinaryHash` empty.
+    payloads: std::collections::HashMap<&'a str, Node<'a, 'i>>,
 }
 
 impl<'a, 'i> Objects<'a, 'i> {
@@ -632,7 +645,15 @@ impl<'a, 'i> Objects<'a, 'i> {
             media: BTreeMap::new(),
             relative_media: BTreeMap::new(),
             ambiguous: BTreeSet::new(),
+            payloads: std::collections::HashMap::new(),
         };
+        for n in root.descendants() {
+            if let Some(hash) = n.attribute("BinaryHash")
+                && n.text().is_some_and(|t| !t.trim().is_empty())
+            {
+                objects.payloads.entry(hash).or_insert(n);
+            }
+        }
         let mut sequence_count = 0usize;
         for n in root.children().filter(Node::is_element) {
             for (attr, map) in [("ObjectID", &mut objects.ids), ("ObjectUID", &mut objects.uids)] {
@@ -810,6 +831,11 @@ impl DecodedText {
     fn get(&mut self, element: Node<'_, '_>, encoded: Option<&str>) -> Option<String> {
         self.0.entry(element.id()).or_insert_with(|| encoded.and_then(caption_text)).clone()
     }
+
+    /// [`layer_source_text`] of `encoded`, the text of `element`, decoded on the element's first use.
+    fn layer(&mut self, element: Node<'_, '_>, encoded: Option<&str>) -> Option<String> {
+        self.0.entry(element.id()).or_insert_with(|| encoded.and_then(layer_source_text)).clone()
+    }
 }
 
 impl<'a, 'i> Reader<'a, 'i, '_> {
@@ -941,13 +967,19 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             spend(self.work, clip)?;
         }
         let mut source_in = signed_ticks(clip.and_then(|s| value(s, "InPoint")), Tick::ZERO)?;
+        // A slip past the source's first frame stores a negative in point, and a project converted
+        // from an older version can store a whole range before a media start it recomputed: both
+        // points negative. The range keeps its length and starts at the source start.
+        let before_start = Tick((-source_in.0).max(0));
         if source_in < Tick::ZERO {
-            // A slip past the source's first frame stores a negative in point.
             warning(self.report, format!("{label}: in point precedes the source start; clip starts at the source start"));
             source_in = Tick::ZERO;
         }
         let source_out = match clip.and_then(|s| value(s, "OutPoint")) {
-            Some(raw) => ticks(Some(raw), Tick::ZERO)?,
+            Some(raw) => {
+                let out = signed_ticks(Some(raw), Tick::ZERO)?;
+                if out < Tick::ZERO { Tick(out.0.saturating_add(before_start.0).max(-1)) } else { out }
+            }
             None => Tick(source_in.0.checked_add((end.0 - start.0).max(0)).ok_or_else(|| error("source time overflow"))?),
         };
         let speed = clip.and_then(|s| value(s, "PlaybackSpeed")).unwrap_or("1").parse::<f64>().map_err(|_| error("invalid playback speed"))?;
@@ -1064,12 +1096,27 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 && !child_text(p, "IsTimeVarying").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 && let Some(v) = child(p, "StartKeyframeValue").filter(|v| v.attribute("Encoding") == Some("base64"))
             {
-                *text = self.decoded.get(v, v.text());
+                // An empty value with a `BinaryHash` is stored on the element that first used it.
+                let holder = match v.attribute("BinaryHash") {
+                    Some(hash) if v.text().is_none_or(|t| t.trim().is_empty()) => self.objects.payloads.get(hash).copied().unwrap_or(v),
+                    _ => v,
+                };
+                match self.decoded.layer(holder, holder.text()) {
+                    // A layer with no text shows nothing; it neither replaces another layer's text nor warns.
+                    Some(layer) if layer.trim().is_empty() => {}
+                    Some(layer) => match text {
+                        Some(all) => {
+                            all.push('\n');
+                            all.push_str(&layer);
+                        }
+                        None => *text = Some(layer),
+                    },
+                    None => warning(self.report, format!("{label}: static Source Text unavailable; layer name not used as visible text")),
+                }
+                return Ok(());
             }
         }
-        if text.is_none() {
-            warning(self.report, format!("{label}: static Source Text unavailable; layer name not used as visible text"));
-        }
+        warning(self.report, format!("{label}: static Source Text unavailable; layer name not used as visible text"));
         Ok(())
     }
 
@@ -1825,7 +1872,6 @@ mod tests {
             xml.replace("<Start>0", "<Start>NaN"),
             xml.replace(&format!("<End>{}", 3 * TPS), "<End>-1"),
             xml.replace(&format!("<End>{}", 3 * TPS), "<End>invalid"),
-            xml.replace(&format!("<OutPoint>{}", 10 * TPS), "<OutPoint>-1"),
             xml.replace(&format!("<OutPoint>{}", 10 * TPS), "<OutPoint>invalid"),
             xml.replace("<PlaybackSpeed>2", "<PlaybackSpeed>invalid"),
             xml.replace("<InPoint>", "<InPoint>999999999999999999999"),
@@ -2206,6 +2252,56 @@ mod tests {
         assert_eq!((item.start, item.end, item.source_in, item.source_out), (Tick::ZERO, Tick(3 * TPS), Tick::ZERO, Tick(10 * TPS)));
         assert_eq!(fragment.project.sequence(fragment.sequences[0]).unwrap().video_tracks[0].items[0].source_in, Tick::ZERO);
         assert!(report.entries.iter().any(|e| e.message.contains("camera.mov") && e.message.contains("in point")), "{report:?}");
+    }
+    #[test]
+    fn a_range_stored_before_the_source_start_keeps_its_length() {
+        // Hand-written, after a user-owned project converted from an older version: both points
+        // are negative. One such clip must not refuse the whole project.
+        let xml = fixture()
+            .replace(&format!("<InPoint>{}", 4 * TPS), &format!("<InPoint>-{}", 5 * TPS))
+            .replace(&format!("<OutPoint>{}", 10 * TPS), &format!("<OutPoint>-{}", 2 * TPS));
+        let (fragment, tree, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        let item = &tree.sequences[0].tracks[0].items[0];
+        assert_eq!((item.start, item.end, item.source_in, item.source_out), (Tick::ZERO, Tick(3 * TPS), Tick::ZERO, Tick(3 * TPS)));
+        assert_eq!(fragment.project.sequence(fragment.sequences[0]).unwrap().video_tracks[0].items.len(), 1);
+        assert!(report.entries.iter().any(|e| e.message.contains("in point")), "{report:?}");
+        // An out point before a nonnegative in point is still not a range: the clip alone is skipped.
+        let xml = fixture().replace(&format!("<OutPoint>{}", 10 * TPS), "<OutPoint>-1");
+        let (_, _, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert!(report.mentions("clip skipped"), "{report:?}");
+    }
+    #[test]
+    fn source_text_is_read_through_its_binary_hash_and_empty_layers_do_not_erase_it() {
+        // Hand-written, after user-owned projects: a payload is written once, and each other
+        // element with its `BinaryHash` is empty. Graphics also carry layers with no text.
+        let payload = |text: &str| {
+            let json = format!(r#"{{"mTextParam":{{"mStyleSheet":{{"mText":"{text}"}}}},"mVersion":1}}"#);
+            let body: Vec<u8> = json.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut bytes = (body.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(body);
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let layer = |id: &str, value: &str| {
+            format!(
+                r#"<VideoFilterComponent ObjectID="c-{id}"><Component><Params><Param ObjectRef="p-{id}"/></Params></Component><MatchName>AE.ADBE Text</MatchName></VideoFilterComponent>
+<ArbVideoComponentParam ObjectID="p-{id}"><ParameterID>1</ParameterID>{value}</ArbVideoComponentParam>"#
+            )
+        };
+        let holders = format!(
+            r#"<ArbVideoComponentParam ObjectID="first-title"><StartKeyframeValue Encoding="base64" BinaryHash="hash-title">{}</StartKeyframeValue></ArbVideoComponentParam>
+<ArbVideoComponentParam ObjectID="first-empty"><StartKeyframeValue Encoding="base64" BinaryHash="hash-empty">{}</StartKeyframeValue></ArbVideoComponentParam>"#,
+            payload("WHY I STREAM"),
+            payload("")
+        );
+        let shared = layer("shared", r#"<StartKeyframeValue Encoding="base64" BinaryHash="hash-title"/>"#);
+        let empty = layer("empty", r#"<StartKeyframeValue Encoding="base64" BinaryHash="hash-empty"/>"#);
+        let chain = r#"<VideoComponentChain ObjectID="text-chain"><Components><Component ObjectRef="c-shared"/><Component ObjectRef="c-empty"/></Components></VideoComponentChain>"#;
+        let xml = fixture()
+            .replace("<SubClip ObjectRef=\"21\"/>", "<SubClip ObjectRef=\"21\"/><ComponentOwner><Components ObjectRef=\"text-chain\"/></ComponentOwner>")
+            .replace("</PremiereData>", &format!("{chain}\n{shared}{empty}{holders}</PremiereData>"));
+        let (_, tree, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert_eq!(tree.sequences[0].tracks[0].items[0].text.as_deref(), Some("WHY I STREAM"));
+        assert!(!report.mentions("Source Text"), "{report:?}");
     }
     #[test]
     fn disabled_clips_import_disabled() {
