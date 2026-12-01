@@ -72,6 +72,12 @@ mod markers;
 #[path = "premiere_items.rs"]
 mod items;
 
+#[path = "premiere_effects.rs"]
+mod effects;
+
+#[path = "premiere_text.rs"]
+mod text;
+
 /// What [`read`] found in a project; an import keeps it as its provenance source tree.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Document {
@@ -156,6 +162,10 @@ pub struct Sequence {
     pub sample_rate: Option<u32>,
     /// The work area's out point (`MZ.WorkOutPoint`); zero when unset.
     pub work_out: Tick,
+    /// Open in a Timeline panel when the project was saved (the project's
+    /// `MZ.PrefixKey.OpenSequenceGuidList` entries).
+    #[serde(default)]
+    pub open: bool,
     /// Sequence markers, by start; ids are allocated on import.
     #[serde(default)]
     pub markers: Vec<filmcraft_project::Marker>,
@@ -239,6 +249,24 @@ pub struct Item {
     pub motion_keys: BTreeMap<String, Param>,
     /// Its head and tail transitions.
     pub transitions: Vec<SourceTransition>,
+    /// Its text layers with their style and transform; positions and anchor points are
+    /// normalised to the sequence frame.
+    #[serde(default)]
+    pub text_layers: Vec<filmcraft_project::EffectInstance>,
+    /// Opacity in percent, with its keyframes, when the clip stores an Opacity component.
+    #[serde(default)]
+    pub opacity: Option<Param>,
+    /// Blend mode, as an index into FilmCraft's blend modes.
+    #[serde(default)]
+    pub blend: Option<u32>,
+    /// Scale to Frame Size (`ScaleToFramePolicy` 1): the source is fitted in the sequence frame
+    /// before Motion's scale applies.
+    #[serde(default)]
+    pub scale_to_frame: bool,
+    /// File time per clip time for media whose frame rate is interpreted (0.2 for 119.88 fps
+    /// footage interpreted as 23.976); already applied to the source range and speed.
+    #[serde(default)]
+    pub conform: Option<f64>,
 }
 
 /// Generated media: the four-character code Premiere stores as its file path (`BLAK` is stored
@@ -375,6 +403,21 @@ fn source_target<'a, 'i>(
     Ok(Some(node))
 }
 
+/// File time per clip time for a `Media` object whose video stream's frame rate is interpreted
+/// (`IsFrameRateOverridden`): the stream's own ticks per frame over the interpreted ticks per
+/// frame. None when it is not interpreted, or the rates are unreadable or more than 1000:1 apart.
+fn interpreted_rate<'a, 'i>(media: Node<'a, 'i>, ids: &BTreeMap<&str, Node<'a, 'i>>) -> Option<f64> {
+    let stream = referred(child(media, "VideoStream"), ids, "ObjectRef")?;
+    if !child_text(stream, "IsFrameRateOverridden").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1") {
+        return None;
+    }
+    let own: i64 = child_text(stream, "FrameRate")?.trim().parse().ok().filter(|t| *t > 0)?;
+    // The element's name as Premiere writes it.
+    let interpreted: i64 = child_text(stream, "OveriddenFrameRate")?.trim().parse().ok().filter(|t| *t > 0)?;
+    let ratio = own as f64 / interpreted as f64;
+    (own != interpreted && (0.001..=1000.0).contains(&ratio)).then_some(ratio)
+}
+
 /// The stored absolute path, or the project-relative `RelativePath` when the absolute path was
 /// saved on another system (a macOS project opened on Windows, or the reverse).
 fn media_path(n: Node<'_, '_>, base_dir: Option<&str>) -> Option<String> {
@@ -467,8 +510,8 @@ fn caption_text(encoded: &str) -> Option<String> {
         return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()).ok()?;
-    if let Some(text) = styled_source_text(&bytes) {
-        return (!text.trim().is_empty()).then_some(text);
+    if let Some(styled) = styled_source_text(&bytes) {
+        return (!styled.text.trim().is_empty()).then_some(styled.text);
     }
     let mut found = None;
     for i in 0..bytes.len().saturating_sub(4) {
@@ -495,7 +538,7 @@ fn caption_text(encoded: &str) -> Option<String> {
 /// little-endian u64 byte count, then that many bytes of UTF-16LE JSON whose
 /// `mTextParam.mStyleSheet.mText` is the displayed text (empty for a layer with no text). `None`
 /// for any other payload.
-fn styled_source_text(bytes: &[u8]) -> Option<String> {
+fn styled_source_text(bytes: &[u8]) -> Option<text::Styled> {
     let (prefix, body) = bytes.split_first_chunk::<8>()?;
     if u64::from_le_bytes(*prefix) != body.len() as u64 {
         return None;
@@ -503,18 +546,18 @@ fn styled_source_text(bytes: &[u8]) -> Option<String> {
     let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
     let json = String::from_utf16(&units).ok()?;
     let document: serde_json::Value = serde_json::from_str(json.trim_end_matches('\0')).ok()?;
-    let text = document.pointer("/mTextParam/mStyleSheet/mText")?.as_str()?;
-    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+    text::Styled::from_json(&document)
 }
 
-/// A text layer's Source Text payload: the styled JSON's text, which is empty for a layer with
-/// no text, else the length-prefixed text [`caption_text`] finds. `None` when neither reads.
-fn layer_source_text(encoded: &str) -> Option<String> {
+/// A text layer's Source Text payload: the styled JSON's text and style (the text is empty for a
+/// layer with no text), else the length-prefixed text [`caption_text`] finds. `None` when neither
+/// reads.
+fn layer_source_text(encoded: &str) -> Option<text::Styled> {
     if encoded.len() > 1024 * 1024 {
         return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()).ok()?;
-    styled_source_text(&bytes).or_else(|| caption_text(encoded))
+    styled_source_text(&bytes).or_else(|| caption_text(encoded).map(text::Styled::plain))
 }
 
 /// The byte limit for gzip or plain input, and the error that names it.
@@ -632,6 +675,8 @@ struct Objects<'a, 'i> {
     /// The element holding each `BinaryHash` payload. Premiere writes a binary payload once and
     /// leaves every other element with the same `BinaryHash` empty.
     payloads: std::collections::HashMap<&'a str, Node<'a, 'i>>,
+    /// ObjectUIDs of the sequences open in a Timeline panel when the project was saved.
+    open_sequences: BTreeSet<&'a str>,
 }
 
 impl<'a, 'i> Objects<'a, 'i> {
@@ -646,6 +691,7 @@ impl<'a, 'i> Objects<'a, 'i> {
             relative_media: BTreeMap::new(),
             ambiguous: BTreeSet::new(),
             payloads: std::collections::HashMap::new(),
+            open_sequences: BTreeSet::new(),
         };
         for n in root.descendants() {
             if let Some(hash) = n.attribute("BinaryHash")
@@ -671,6 +717,15 @@ impl<'a, 'i> Objects<'a, 'i> {
             }
             if n.has_tag_name("Media") {
                 objects.add_media(n, base_dir)?;
+            }
+            if n.has_tag_name("Project")
+                && let Some(properties) = child(n, "Node").and_then(|node| child(node, "Properties"))
+            {
+                for entry in properties.children().filter(|e| e.tag_name().name().starts_with("MZ.PrefixKey.OpenSequenceGuidList.")) {
+                    if let Some(uid) = entry.text().map(str::trim).filter(|uid| !uid.is_empty()) {
+                        objects.open_sequences.insert(uid);
+                    }
+                }
             }
         }
         if sequence_count > MAX_SEQUENCES {
@@ -791,6 +846,9 @@ struct Components {
     video_effects: Vec<filmcraft_project::EffectInstance>,
     graphic: bool,
     text: Option<String>,
+    text_layers: Vec<filmcraft_project::EffectInstance>,
+    opacity: Option<Param>,
+    blend: Option<u32>,
 }
 
 /// Where a timeline item's picture or sound comes from, and its master clip's markers.
@@ -800,6 +858,8 @@ struct ItemSource {
     adjustment_layer: Option<String>,
     nested_sequence: Option<String>,
     media_markers: Vec<filmcraft_project::Marker>,
+    /// File time per clip time, for media whose frame rate is interpreted.
+    conform: Option<f64>,
 }
 
 /// State shared while reading a document's sequences: the object index and link groups, the work
@@ -824,7 +884,7 @@ struct Reader<'a, 'i, 'r> {
 /// Text payloads (caption blocks, static Source Text) decoded once per element: any number of
 /// timeline items can reference one, and each decode reads its whole payload.
 #[derive(Default)]
-struct DecodedText(std::collections::HashMap<roxmltree::NodeId, Option<String>>);
+struct DecodedText(std::collections::HashMap<roxmltree::NodeId, Option<String>>, std::collections::HashMap<roxmltree::NodeId, Option<text::Styled>>);
 
 impl DecodedText {
     /// [`caption_text`] of `encoded`, the text of `element`, decoded on the element's first use.
@@ -833,8 +893,8 @@ impl DecodedText {
     }
 
     /// [`layer_source_text`] of `encoded`, the text of `element`, decoded on the element's first use.
-    fn layer(&mut self, element: Node<'_, '_>, encoded: Option<&str>) -> Option<String> {
-        self.0.entry(element.id()).or_insert_with(|| encoded.and_then(layer_source_text)).clone()
+    fn layer(&mut self, element: Node<'_, '_>, encoded: Option<&str>) -> Option<text::Styled> {
+        self.1.entry(element.id()).or_insert_with(|| encoded.and_then(layer_source_text)).clone()
     }
 }
 
@@ -877,13 +937,14 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         let object_uid = n.attribute("ObjectUID").ok_or_else(|| error("sequence without ObjectUID"))?.to_string();
         let markers = markers::read(n, &self.objects.ids, self.work, self.report, &name)?;
         Ok(Sequence {
-            object_uid,
+            object_uid: object_uid.clone(),
             name,
             width,
             height,
             frame_rate: format.frame_rate,
             sample_rate: format.sample_rate,
             work_out: ticks(value(n, "MZ.WorkOutPoint"), Tick::ZERO)?,
+            open: self.objects.open_sequences.contains(object_uid.as_str()),
             markers,
             tracks,
         })
@@ -1007,6 +1068,16 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         let audio_category = value(item, "ESP.Tag").map(str::to_string);
         let disabled = child(item, "ClipTrackItem").and_then(|c| child_text(c, "IsMuted")).is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1");
         let source = self.source(sub, clip, kind, &label, &mut parts, unsupported.is_some())?;
+        let scale_to_frame = kind == "video" && clip.and_then(|c| child_text(c, "ScaleToFramePolicy")) == Some("1");
+        // Media with an interpreted frame rate: the clip's range and speed are in the interpreted
+        // time, `conform` times the file's.
+        let (mut source_in, mut source_out, mut speed) = (source_in, source_out, speed);
+        if let Some(ratio) = source.conform {
+            source_in = Tick((source_in.0 as f64 * ratio).round() as i64);
+            source_out = Tick((source_out.0 as f64 * ratio).round() as i64);
+            speed *= ratio;
+            warning(self.report, format!("{label}: media frame rate is interpreted; clip imported at {:.2}% speed from its file time", ratio * 100.0));
+        }
         Ok(Some(Item {
             object_id: item.attribute("ObjectID").unwrap_or("").into(),
             link: item.attribute("ObjectID").and_then(|id| self.links.get(id)).map(|id| (*id).to_string()),
@@ -1031,6 +1102,11 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             effects: parts.effects,
             motion: parts.motion,
             transitions,
+            text_layers: parts.text_layers,
+            opacity: parts.opacity,
+            blend: parts.blend,
+            scale_to_frame,
+            conform: source.conform,
         }))
     }
 
@@ -1069,12 +1145,23 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             );
         }
         if is_text {
-            self.source_text(c, label, &mut parts.text)?;
+            self.source_text(c, label, parts)?;
         }
+        // A fixed effect FilmCraft has a counterpart for; one it cannot build is reported below.
+        let fixed = match match_name {
+            Some("AE.ADBE PPro Timecode") if kind == "video" => effects::timecode(c, &self.objects.ids, self.work, label, self.report)?,
+            Some("AE.ADBE SubspaceStabilizer") if kind == "video" => effects::warp_stabilizer(c, &self.objects.ids, self.work, label, self.report)?,
+            _ => None,
+        };
         if matches!(match_name, Some("AE.ADBE Motion" | "ADBE Motion")) {
             self.motion_params(c, parts)?;
+        } else if kind == "video" && matches!(match_name, Some("AE.ADBE Opacity" | "ADBE Opacity")) {
+            (parts.opacity, parts.blend) = effects::opacity(c, &self.objects.ids, self.work, label, self.report)?;
+        } else if let Some(fixed) = fixed {
+            parts.video_effects.push(fixed);
         } else if kind == "video" && is_color_component(c) {
             parts.video_effects.push(color::read(c, &self.objects.ids, self.work, self.report)?);
+            self.lumetri_luts(c, label)?;
         } else if kind == "audio" && match_name.is_some_and(|m| m.starts_with("Internal Volume") || m.starts_with("Internal Channel Volume")) {
             audio::read(c, match_name.unwrap_or_default(), &self.objects.ids, self.work, &mut parts.audio, self.report)?;
         } else if !is_text && !is_shape {
@@ -1085,8 +1172,9 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         Ok(())
     }
 
-    /// A text layer's static Source Text into `text`, which the item's text layers share.
-    fn source_text(&mut self, c: Node<'a, 'i>, label: &str, text: &mut Option<String>) -> Result<()> {
+    /// A text layer: its static Source Text joins the item's `text`, and the layer itself, with
+    /// its style and transform, joins the item's text layers.
+    fn source_text(&mut self, c: Node<'a, 'i>, label: &str, parts: &mut Components) -> Result<()> {
         // User-owned XML stores Source Text in parameter 1. InstanceName
         // is the renameable layer label, not the displayed text.
         for ptr in c.descendants().filter(|n| n.has_tag_name("Param")) {
@@ -1096,27 +1184,68 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 && !child_text(p, "IsTimeVarying").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 && let Some(v) = child(p, "StartKeyframeValue").filter(|v| v.attribute("Encoding") == Some("base64"))
             {
-                // An empty value with a `BinaryHash` is stored on the element that first used it.
-                let holder = match v.attribute("BinaryHash") {
-                    Some(hash) if v.text().is_none_or(|t| t.trim().is_empty()) => self.objects.payloads.get(hash).copied().unwrap_or(v),
-                    _ => v,
-                };
+                let holder = self.payload(v);
                 match self.decoded.layer(holder, holder.text()) {
                     // A layer with no text shows nothing; it neither replaces another layer's text nor warns.
-                    Some(layer) if layer.trim().is_empty() => {}
-                    Some(layer) => match text {
-                        Some(all) => {
-                            all.push('\n');
-                            all.push_str(&layer);
+                    Some(layer) if layer.text.trim().is_empty() => {}
+                    Some(layer) => {
+                        if layer.style.is_empty() {
+                            warning(self.report, "text graphic imported with default font/style; source styling retained in original snapshot");
                         }
-                        None => *text = Some(layer),
-                    },
+                        parts.text_layers.push(text::layer(&layer, c, &self.objects.ids, self.work, label, self.report)?);
+                        match &mut parts.text {
+                            Some(all) => {
+                                all.push('\n');
+                                all.push_str(&layer.text);
+                            }
+                            None => parts.text = Some(layer.text),
+                        }
+                    }
                     None => warning(self.report, format!("{label}: static Source Text unavailable; layer name not used as visible text")),
                 }
                 return Ok(());
             }
         }
         warning(self.report, format!("{label}: static Source Text unavailable; layer name not used as visible text"));
+        Ok(())
+    }
+
+    /// The element holding the payload of `v`: an empty value with a `BinaryHash` is stored on
+    /// the element that first used it.
+    fn payload(&self, v: Node<'a, 'i>) -> Node<'a, 'i> {
+        match v.attribute("BinaryHash") {
+            Some(hash) if v.text().is_none_or(|t| t.trim().is_empty()) => self.objects.payloads.get(hash).copied().unwrap_or(v),
+            _ => v,
+        }
+    }
+
+    /// Name the LUT files a Lumetri component's state names. A LUT is a file outside the project
+    /// (often one installed with Premiere), so it is reported, not imported.
+    fn lumetri_luts(&mut self, c: Node<'a, 'i>, label: &str) -> Result<()> {
+        for ptr in c.descendants().filter(|n| n.has_tag_name("Param")) {
+            let Some(p) = referred(Some(ptr), &self.objects.ids, "ObjectRef") else { continue };
+            if child_text(p, "ParameterID") != Some("1") {
+                continue;
+            }
+            spend(self.work, p)?;
+            let Some(holder) = child(p, "StartKeyframeValue").filter(|v| v.attribute("Encoding") == Some("base64")).map(|v| self.payload(v)) else { break };
+            let Some(encoded) = holder.text().filter(|t| t.len() <= 1024 * 1024) else { break };
+            *self.work = self.work.checked_sub(encoded.len() / 64).ok_or_else(|| error("Lumetri state work limit exceeded"))?;
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()) else { break };
+            let state = String::from_utf8_lossy(&bytes);
+            // `<LUT>"name.cube"</LUT>`; an unset LUT is an empty name.
+            for name in state.split("<LUT>\"").skip(1).filter_map(|rest| rest.split_once("\"</LUT>").map(|(name, _)| name)) {
+                if !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control) {
+                    warning(
+                        self.report,
+                        format!(
+                            "{label}: Lumetri LUT \"{name}\" is a file outside the project and is not imported; add it to the LUT library and select it in Color Grading"
+                        ),
+                    );
+                }
+            }
+            break;
+        }
         Ok(())
     }
 
@@ -1242,7 +1371,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             *self.work = self.work.checked_sub(path.len() / 64).ok_or_else(|| error("media reference work limit exceeded"))?;
         }
         let media_markers = if media_path.is_some() { self.media_markers(master, label, skipped)? } else { Vec::new() };
-        Ok(ItemSource { media_path, synthetic, adjustment_layer, nested_sequence, media_markers })
+        let conform = if media_path.is_some() { target.and_then(|media| interpreted_rate(media, &self.objects.ids)) } else { None };
+        Ok(ItemSource { media_path, synthetic, adjustment_layer, nested_sequence, media_markers, conform })
     }
 
     /// The media path or nested sequence an unresolved source reference names by its title. A
@@ -1437,9 +1567,6 @@ impl SequenceImport<'_> {
         } else if let Some(key) = &adjustment_key {
             self.adjustment_layer(key, item)
         } else if item.graphic || item.text.is_some() {
-            if item.text.is_some() {
-                warning(self.report, "text graphic imported with default font/style; source styling retained in original snapshot");
-            }
             self.b.p.add_item(&item.label, Label::Lavender, ItemKind::Graphic { width: self.src.width, height: self.src.height, rate: self.fps }, None)
         } else if let Some((synthetic, g)) = item.synthetic.as_ref().and_then(|s| Some((s, generator(&s.code)?))) {
             // Generated media is not a file: it never reaches the document-path policy or probe.
@@ -1508,9 +1635,30 @@ impl SequenceImport<'_> {
                 set_param(&mut clip, effect, name, param.clone());
             }
         }
-        clip.effects.extend(item.video_effects.iter().cloned());
-        if let Some(text) = &item.text {
-            clip.effects.push(filmcraft_project::graphic::new_text_layer(text, Vec2::new(self.src.width as f64 / 2.0, self.src.height as f64 / 2.0), 54.0));
+        clip.scale_to_frame = item.scale_to_frame;
+        if let Some(opacity) = &item.opacity {
+            set_param(&mut clip, "opacity", "opacity", opacity.clone());
+        }
+        if let Some(blend) = item.blend {
+            set_param(&mut clip, "opacity", "blend", Param::new(ParamValue::Choice(blend)));
+        }
+        for effect in &item.video_effects {
+            let mut effect = effect.clone();
+            if effect.effect == "timecode" {
+                effects::in_pixels(&mut effect, &["position"], self.src.width, self.src.height);
+            }
+            clip.effects.push(effect);
+        }
+        if item.text_layers.is_empty() {
+            // A source tree from before text layers carried their style.
+            if let Some(text) = &item.text {
+                clip.effects.push(filmcraft_project::graphic::new_text_layer(text, Vec2::new(self.src.width as f64 / 2.0, self.src.height as f64 / 2.0), 54.0));
+            }
+        }
+        for layer in &item.text_layers {
+            let mut layer = layer.clone();
+            effects::in_pixels(&mut layer, &["position", "anchor"], self.src.width, self.src.height);
+            clip.effects.push(layer);
         }
         for (key, raw) in &item.motion {
             let param = match key.as_str() {
@@ -2172,6 +2320,11 @@ mod tests {
             motion: BTreeMap::new(),
             motion_keys: BTreeMap::new(),
             transitions: vec![],
+            text_layers: vec![],
+            opacity: None,
+            blend: None,
+            scale_to_frame: false,
+            conform: None,
         };
         let mut seqs = Vec::new();
         for i in 0..65 {
@@ -2184,6 +2337,7 @@ mod tests {
                 frame_rate: None,
                 sample_rate: None,
                 work_out: Tick::ZERO,
+                open: false,
                 markers: Vec::new(),
                 tracks: vec![Track { kind: "video".into(), index: 0, muted: false, name: None, locked: false, items }],
             });
@@ -2302,6 +2456,183 @@ mod tests {
         let (_, tree, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
         assert_eq!(tree.sequences[0].tracks[0].items[0].text.as_deref(), Some("WHY I STREAM"));
         assert!(!report.mentions("Source Text"), "{report:?}");
+    }
+    /// The fixture with a component chain on its clip, and `objects` added to the document.
+    fn with_components(components: &str, objects: &str) -> String {
+        fixture()
+            .replace("<SubClip ObjectRef=\"21\"/>", "<SubClip ObjectRef=\"21\"/><ComponentOwner><Components ObjectRef=\"chain\"/></ComponentOwner>")
+            .replace(
+                "</PremiereData>",
+                &format!("<VideoComponentChain ObjectID=\"chain\"><Components>{components}</Components></VideoComponentChain>{objects}</PremiereData>"),
+            )
+    }
+    /// A parameter object with a static `StartKeyframe` value.
+    fn stored(id: &str, parameter: u32, value: &str) -> String {
+        format!(
+            r#"<VideoComponentParam ObjectID="{id}"><ParameterID>{parameter}</ParameterID><StartKeyframe>-91445760000000000,{value},0,0,0,0,0,0</StartKeyframe></VideoComponentParam>"#
+        )
+    }
+    #[test]
+    fn opacity_and_blend_mode_are_imported() {
+        // Hand-written, after a user-owned project: the blend mode is a position in a menu of 27
+        // modes and 5 separators (0..=31), so 10 is Screen.
+        let objects = format!(
+            r#"<VideoFilterComponent ObjectID="opacity"><Component><Params><Param ObjectRef="o1"/><Param ObjectRef="o2"/><Param ObjectRef="o3"/></Params></Component><MatchName>AE.ADBE Opacity</MatchName></VideoFilterComponent>
+<VideoComponentParam ObjectID="o1"><ParameterID>1</ParameterID><StartKeyframe>-91445760000000000,40.,0,0,0,0,0,0</StartKeyframe><Keyframes>0,100.,0,0,0,0,0,0;{TPS},25.,0,0,0,0,0,0;</Keyframes></VideoComponentParam>{}{}"#,
+            stored("o2", 2, "22"),
+            stored("o3", 3, "10")
+        );
+        let xml = with_components(r#"<Component ObjectRef="opacity"/>"#, &objects);
+        let (fragment, tree, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert_eq!(tree.sequences[0].tracks[0].items[0].blend, Some(8));
+        let clip = &fragment.project.sequence(fragment.sequences[0]).unwrap().video_tracks[0].items[0];
+        let opacity = clip.effect("opacity").unwrap();
+        assert_eq!(filmcraft_project::effect::BLEND_MODES[8], "Screen");
+        assert!(matches!(opacity.params["blend"].value, ParamValue::Choice(8)));
+        assert!(matches!(opacity.params["opacity"].value, ParamValue::Float(v) if v == 40.0));
+        assert_eq!(opacity.params["opacity"].keyframes.len(), 2);
+        assert!(!report.mentions("effect Opacity"), "{report:?}");
+        assert_eq!([0, 1, 3, 7, 9, 13, 15, 21, 23, 26, 28, 31].map(effects::blend_mode), [0, 1, 2, 6, 7, 11, 12, 18, 19, 22, 23, 26].map(Some));
+        assert_eq!([2, 8, 14, 22, 27, 32].map(effects::blend_mode), [None; 6]);
+        // A separator is not a mode: Normal is kept, and said.
+        let xml = xml.replace(",10,0,0,0,0,0,0", ",8,0,0,0,0,0,0");
+        let (_, tree, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert_eq!(tree.sequences[0].tracks[0].items[0].blend, None);
+        assert!(report.mentions("blend mode 8"), "{report:?}");
+    }
+    #[test]
+    fn timecode_and_warp_stabilizer_settings_are_imported() {
+        let objects = format!(
+            r#"<VideoFilterComponent ObjectID="tc"><Component><Params><Param ObjectRef="t1"/><Param ObjectRef="t2"/><Param ObjectRef="t3"/></Params></Component><MatchName>AE.ADBE PPro Timecode</MatchName></VideoFilterComponent>
+<PointComponentParam ObjectID="t1"><ParameterID>1</ParameterID><StartKeyframe>-91445760000000000,0.5:0.88,0,0,0,0,0,0,5,4,0,0,0,0</StartKeyframe></PointComponentParam>{}{}
+<VideoFilterComponent ObjectID="ws"><Component><Params><Param ObjectRef="w19"/><Param ObjectRef="w20"/><Param ObjectRef="w28"/><Param ObjectRef="w22"/><Param ObjectRef="w44"/></Params></Component><MatchName>AE.ADBE SubspaceStabilizer</MatchName></VideoFilterComponent>{}{}{}{}{}"#,
+            stored("t2", 2, "120."),
+            stored("t3", 3, "40."),
+            stored("w19", 19, "1"),
+            stored("w20", 20, "10."),
+            stored("w28", 28, "3"),
+            stored("w22", 22, "9"),
+            stored("w44", 44, "true"),
+        );
+        let xml = with_components(r#"<Component ObjectRef="tc"/><Component ObjectRef="ws"/>"#, &objects);
+        let (fragment, _, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        let seq = fragment.project.sequence(fragment.sequences[0]).unwrap();
+        let clip = &seq.video_tracks[0].items[0];
+        let timecode = clip.effect("timecode").unwrap();
+        let (w, h) = (f64::from(seq.settings.width), f64::from(seq.settings.height));
+        assert!(matches!(timecode.params["position"].value, ParamValue::Vec2(p) if (p.x - 0.5 * w).abs() < 1e-6 && (p.y - 0.88 * h).abs() < 1e-6));
+        assert!(matches!(timecode.params["opacity"].value, ParamValue::Float(v) if v == 40.0));
+        // Size is another measure in FilmCraft: its default stays.
+        assert!(matches!(timecode.params["size"].value, ParamValue::Float(v) if v == 15.0));
+        let warp = clip.effect("warp_stabilizer").unwrap();
+        assert!(matches!(warp.params["result"].value, ParamValue::Choice(1)));
+        assert!(matches!(warp.params["smoothness"].value, ParamValue::Float(v) if v == 10.0));
+        assert!(matches!(warp.params["method"].value, ParamValue::Choice(3)));
+        assert!(matches!(warp.params["preserve_scale"].value, ParamValue::Bool(true)));
+        // A choice FilmCraft does not have keeps the default, and is reported.
+        assert!(matches!(warp.params["framing"].value, ParamValue::Choice(2)));
+        assert!(report.mentions("framing could not be read") && report.mentions("stored analysis"), "{report:?}");
+        assert!(!report.mentions("effect Warp Stabilizer") && !report.mentions("retained in provenance"), "{report:?}");
+    }
+    #[test]
+    fn styled_text_layers_keep_their_font_size_alignment_box_and_transform() {
+        // Hand-written, after user-owned projects.
+        let payload = |json: &str| {
+            let body: Vec<u8> = json.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut bytes = (body.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(body);
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let title = payload(
+            r#"{"mTextParam":{"mAlignment":2,"mHeight":397,"mWidth":3013,"mLeading":0,"mShadowVisible":false,"mStyleSheet":{"mFontName":{"mParamValues":[[0,"GoudyOldStyleT-Regular"]]},"mFontSize":{"mParamValues":[[0,382.5],[3,383]]},"mFillColor":{"mParamValues":[[0,16777215]]},"mFillVisible":{"mParamValues":[[0,true]]},"mStrokeVisible":{"mParamValues":[[0,true]]},"mStrokeWidth":{"mParamValues":[[0,6]]},"mStrokeColor":{"mParamValues":[[0,255]]},"mText":"WHY I STREAM"}},"mVersion":1}"#,
+        );
+        let credit = payload(
+            r#"{"mTextParam":{"mAlignment":0,"mHeight":0,"mWidth":0,"mStyleSheet":{"mFontName":{"mParamValues":[[0,"RussoOne"]]},"mFontSize":{"mParamValues":[[0,90],[5,140]]},"mText":"Ronit"}}}"#,
+        );
+        let layer = |id: &str, value: &str, transform: &str| {
+            format!(
+                r#"<VideoFilterComponent ObjectID="c-{id}"><Component><Params><Param ObjectRef="s-{id}"/>{transform}</Params></Component><MatchName>AE.ADBE Text</MatchName></VideoFilterComponent>
+<ArbVideoComponentParam ObjectID="s-{id}"><ParameterID>1</ParameterID><StartKeyframeValue Encoding="base64">{value}</StartKeyframeValue></ArbVideoComponentParam>"#
+            )
+        };
+        let objects = format!(
+            r#"{}{}<PointComponentParam ObjectID="pos"><ParameterID>3</ParameterID><StartKeyframe>-91445760000000000,0.5:0.75,0,0,0,0,0,0,5,4,0,0,0,0</StartKeyframe></PointComponentParam>
+<PointComponentParam ObjectID="anchor"><ParameterID>9</ParameterID><StartKeyframe>-91445760000000000,0.25:0.125,0,0,0,0,0,0,5,4,0,0,0,0</StartKeyframe></PointComponentParam>{}"#,
+            layer("title", &title, r#"<Param ObjectRef="pos"/><Param ObjectRef="anchor"/><Param ObjectRef="op"/>"#),
+            layer("credit", &credit, ""),
+            stored("op", 8, "50."),
+        );
+        let xml = with_components(r#"<Component ObjectRef="c-title"/><Component ObjectRef="c-credit"/>"#, &objects);
+        let (fragment, tree, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert_eq!(tree.sequences[0].tracks[0].items[0].text.as_deref(), Some("WHY I STREAM\nRonit"));
+        let seq = fragment.project.sequence(fragment.sequences[0]).unwrap();
+        let (w, h) = (f64::from(seq.settings.width), f64::from(seq.settings.height));
+        let layers: Vec<_> = seq.video_tracks[0].items[0].effects.iter().filter(|e| e.effect == "graphic_text").collect();
+        assert_eq!(layers.len(), 2);
+        let text = |e: &filmcraft_project::EffectInstance, key: &str| match &e.params[key].value {
+            ParamValue::Text(t) => t.clone(),
+            other => panic!("{other:?}"),
+        };
+        let number = |e: &filmcraft_project::EffectInstance, key: &str| e.params[key].value.as_f64().unwrap();
+        let title = layers[0];
+        assert_eq!((text(title, "text"), text(title, "font"), text(title, "font_style")), ("WHY I STREAM".into(), "GoudyOldStyleT".into(), "Regular".into()));
+        assert_eq!((number(title, "size"), number(title, "box_width"), number(title, "box_height"), number(title, "opacity")), (382.5, 3013.0, 397.0, 50.0));
+        assert!(matches!(title.params["align"].value, ParamValue::Choice(1)));
+        assert!(matches!(title.params["position"].value, ParamValue::Vec2(p) if (p.x - 0.5 * w).abs() < 1e-6 && (p.y - 0.75 * h).abs() < 1e-6));
+        assert!(matches!(title.params["anchor"].value, ParamValue::Vec2(p) if (p.x - 0.25 * w).abs() < 1e-6 && (p.y - 0.125 * h).abs() < 1e-6));
+        assert!(matches!(title.params["fill_color"].value, ParamValue::Color(c) if c == [1.0, 1.0, 1.0, 1.0]));
+        // A stroke is on with its width; 0x0000FF does not say whether it is red or blue.
+        assert!(matches!(title.params["stroke"].value, ParamValue::Bool(true)));
+        assert_eq!(number(title, "stroke_width"), 6.0);
+        assert!(report.mentions("a text colour could not be read"), "{report:?}");
+        let credit = layers[1];
+        assert_eq!((text(credit, "font"), number(credit, "size"), number(credit, "box_width")), ("RussoOne".into(), 90.0, 0.0));
+        assert!(matches!(credit.params["align"].value, ParamValue::Choice(0)));
+        assert!(matches!(credit.params["position"].value, ParamValue::Vec2(p) if (p.x - 0.5 * w).abs() < 1e-6 && (p.y - 0.5 * h).abs() < 1e-6));
+        assert!(report.mentions("first character's style") && !report.mentions("default font/style"), "{report:?}");
+    }
+    #[test]
+    fn scale_to_frame_size_and_an_interpreted_frame_rate_are_imported() {
+        // Hand-written, after a user-owned project: 119.88 fps footage interpreted as 23.976 plays
+        // at a fifth of its speed, and its clip's range is in the interpreted time.
+        let xml = fixture()
+            .replace("<Media>", "<Media ObjectUID=\"media\"><VideoStream ObjectRef=\"stream\"/>")
+            .replace(&format!("<InPoint>{}", 4 * TPS), &format!("<Source ObjectRef=\"source\"/><InPoint>{}", 5 * TPS))
+            .replace("<PlaybackSpeed>2</PlaybackSpeed></Clip>", "<PlaybackSpeed>1</PlaybackSpeed></Clip><ScaleToFramePolicy>1</ScaleToFramePolicy>")
+            .replace(
+                "</PremiereData>",
+                r#"<VideoMediaSource ObjectID="source"><MediaSource><Media ObjectURef="media"/></MediaSource></VideoMediaSource><VideoStream ObjectID="stream"><FrameRate>2118916800</FrameRate><IsFrameRateOverridden>true</IsFrameRateOverridden><OveriddenFrameRate>10594584000</OveriddenFrameRate></VideoStream></PremiereData>"#,
+            );
+        let (fragment, tree, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        let item = &tree.sequences[0].tracks[0].items[0];
+        assert_eq!((item.source_in, item.source_out, item.conform), (Tick(TPS), Tick(2 * TPS), Some(0.2)));
+        assert!((item.speed - 0.2).abs() < 1e-12 && item.scale_to_frame);
+        let clip = &fragment.project.sequence(fragment.sequences[0]).unwrap().video_tracks[0].items[0];
+        assert!(clip.scale_to_frame && (clip.speed - 0.2).abs() < 1e-12 && clip.source_in == Tick(TPS));
+        assert!(report.mentions("frame rate is interpreted"), "{report:?}");
+        // Not interpreted: the stored rate alone changes nothing.
+        let (_, tree, _) =
+            import(xml.replace("<IsFrameRateOverridden>true", "<IsFrameRateOverridden>false").as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert_eq!((tree.sequences[0].tracks[0].items[0].source_in, tree.sequences[0].tracks[0].items[0].conform), (Tick(5 * TPS), None));
+    }
+    #[test]
+    fn sequences_open_in_the_project_are_marked_and_lumetri_luts_are_named() {
+        let xml = fixture().replace(
+            "</PremiereData>",
+            r#"<Project ObjectID="project"><Node><Properties><MZ.PrefixKey.OpenSequenceGuidList.1>sequence</MZ.PrefixKey.OpenSequenceGuidList.1></Properties></Node></Project></PremiereData>"#,
+        );
+        let (_, tree, _) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert!(tree.sequences[0].open);
+        let (_, tree, _) = import(fixture().as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert!(!tree.sequences[0].open);
+        let state = base64::engine::general_purpose::STANDARD.encode(r#"<Lumetri><shader><parameters><LUT>""</LUT></parameters></shader><shader><parameters><LUT>"Film Look.cube"</LUT></parameters></shader></Lumetri>"#);
+        let objects = format!(
+            r#"<VideoFilterComponent ObjectID="grade"><Component><Params><Param ObjectRef="blob"/></Params></Component><MatchName>AE.ADBE Lumetri</MatchName></VideoFilterComponent>
+<ArbVideoComponentParam ObjectID="blob"><ParameterID>1</ParameterID><StartKeyframeValue Encoding="base64" BinaryHash="state"/></ArbVideoComponentParam>
+<ArbVideoComponentParam ObjectID="holder"><StartKeyframeValue Encoding="base64" BinaryHash="state">{state}</StartKeyframeValue></ArbVideoComponentParam>"#
+        );
+        let (_, _, report) = import(with_components(r#"<Component ObjectRef="grade"/>"#, &objects).as_bytes(), &ImportOptions::default(), None).unwrap();
+        assert!(report.mentions("Lumetri LUT \"Film Look.cube\""), "{report:?}");
     }
     #[test]
     fn disabled_clips_import_disabled() {

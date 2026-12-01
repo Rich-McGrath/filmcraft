@@ -450,7 +450,8 @@ pub(super) fn import_with_io(s: &mut Session, p: &Value, file_io: &FileIo) -> Re
             .enumerate()
             .max_by_key(|(_, seq)| {
                 let items = seq.tracks.iter().filter(|t| t.kind == "video").flat_map(|t| &t.items);
-                (items.clone().count(), seq.name == "Sequence 01", items.map(|i| i.end).max().unwrap_or_default())
+                // A sequence the project was saved with open comes before any that was closed.
+                (seq.open, items.clone().count(), seq.name == "Sequence 01", items.map(|i| i.end).max().unwrap_or_default())
             })
             .map(|(index, _)| index)
             .unwrap_or(0)

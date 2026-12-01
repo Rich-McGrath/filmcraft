@@ -22,7 +22,9 @@ directory`). As with other documents, the project's items go into `bin` (File �
 own `bin`), or the root when it is absent or no longer exists, in the import's one undo step.
 `sequence` optionally chooses the active sequence by ObjectUID or unique
 name; an ambiguous requested name requires its ObjectUID. All sequences
-are imported. Without it, the sequence with the most video items wins; “Sequence 01” is only
+are imported. Without it, a sequence the project was saved with open in a Timeline panel
+(`MZ.PrefixKey.OpenSequenceGuidList`) comes before one that was closed, and among those
+the sequence with the most video items wins; “Sequence 01” is only
 a tie-break, followed by the latest video end time.
 
 The result has the new `sequences`, the `destination`, `sourceSha256`, `mediaMode`,
@@ -96,7 +98,17 @@ is not read: it imports black, with a warning; unknown codes stay offline placeh
 layers (a video clip whose `SubClip/MasterClip` has `IsAdjustmentLayer`, over generated black video) as
 one FilmCraft adjustment layer per master clip, exact tick ranges, constant positive speed, nested
 sequences, still media, caption text, plain text graphics, editable Motion scale/position/rotation,
-intrinsic audio controls, scalar Lumetri controls, and named native transitions. Legacy transition
+intrinsic audio controls, scalar Lumetri controls, and named native transitions.
+Also read: Opacity with its keyframes and the blend mode (stored as a position in the Blend Mode
+menu, separators counted); Scale to Frame Size (`ScaleToFramePolicy` 1); media whose frame rate is
+interpreted (`IsFrameRateOverridden`), whose clips are in the interpreted time and import at the
+matching speed from the file's own time; a text layer's font (its PostScript name), size, fill,
+stroke, shadow, alignment, text box and layer transform, one FilmCraft text layer per layer with
+text (a text colour is read only when its first and third bytes are equal, since no project
+observed settles their order; per-character styles take the first character's); the Timecode
+effect's position and opacity; and the Warp Stabilizer's settings, without its stored analysis.
+A LUT a Lumetri effect names is reported by name: it is a file outside the project.
+An audio effect that stores only normalised 0–1 values (Hard Limiter) is not recreated. Legacy transition
 records without absolute timing retain clip-edge fades. Unknown effects remain
 in the original snapshot and are reported once per distinct effect name with an occurrence count,
 rather than silently recreated with guessed parameters.
