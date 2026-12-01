@@ -159,8 +159,13 @@ Other Motion parameter IDs are not mapped. These fixes address the name/referenc
 [issue #978](https://github.com/storytold/filmcraft/issues/978#issuecomment-6254913542). See the fidelity sections below for audio and animation limits.
 
 Text graphics match the text component's `MatchName` and Source Text ParameterID 1, then decode
-the static base64 `StartKeyframeValue` using the bounded length-prefixed UTF-8 envelope heuristic
-also used for captions. This is based on structural observations of user-owned XML, not a complete
+the static base64 `StartKeyframeValue`. A payload that is a little-endian 64-bit byte count
+followed by that many bytes of UTF-16LE JSON gives the text in `mTextParam.mStyleSheet.mText`;
+any other payload goes through the bounded length-prefixed UTF-8 envelope heuristic
+also used for captions. A payload is stored once: an empty `StartKeyframeValue` with a
+`BinaryHash` is read from the element with that `BinaryHash` that holds the payload. A graphic
+with several text layers imports their texts joined by a newline, in component order; a layer
+whose text is empty adds nothing and is not reported. This is based on structural observations of user-owned XML, not a complete
 text-format specification. `InstanceName` is a layer label and is never substituted for visible text.
 Missing, unreadable or animated Source Text is reported and left unresolved; fonts, styling and
 text animation are not reconstructed.
@@ -180,8 +185,12 @@ timeline duration, non-finite speed or speed outside 0.001–1000, or inverted/u
 ranges are skipped with a warning naming the clip. Other clips keep their original timeline
 positions; skipped clips can leave gaps. A transition whose end precedes its start is skipped with
 a warning, preserving its clip and any valid transition. A clip slipped before its source's first
-frame (a negative in point) starts at the source start, with a warning naming the clip.
-DTD/entity expansion, duplicate IDs, negative/non-integer timeline ticks, negative out points, non-integer source ticks, non-numeric speeds, cyclic nesting and nesting deeper than 64 levels
+frame (a negative in point) starts at the source start and keeps its out point, with a warning
+naming the clip. A range stored wholly before the source start (both points negative, seen in a
+project converted from an older version) moves to the source start and keeps its length, with the
+same warning. A negative out point with an in point at or after the source start, or one further
+back than its in point, is an inverted range: that clip is skipped.
+DTD/entity expansion, duplicate IDs, negative/non-integer timeline ticks, non-integer source ticks, non-numeric speeds, cyclic nesting and nesting deeper than 64 levels
 still produce errors. The referenced graph is validated before unsupported clips are removed,
 so skipping a clip does not bypass the corruption or resource-limit checks. A failed import removes only
 its newly created destination and leaves the editor project unchanged.

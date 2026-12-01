@@ -461,15 +461,26 @@ fn sequence_rate(value: &str) -> Result<FrameRate> {
         .ok_or_else(|| error("no supported sequence frame rates"))
 }
 
-/// The Python reader's bounded, length-prefixed UTF-8 caption envelope heuristic.
-fn caption_text(encoded: &str) -> Option<String> {
+/// The bytes of a base64 text payload of at most 1 MiB; `None` for a longer or malformed one.
+fn text_payload(encoded: &str) -> Option<Vec<u8>> {
     if encoded.len() > 1024 * 1024 {
         return None;
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()).ok()?;
-    if let Some(text) = styled_source_text(&bytes) {
-        return (!text.trim().is_empty()).then_some(text);
+    base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()).ok()
+}
+
+/// A caption or text payload's visible text: the styled JSON's text unless it is empty, else the
+/// length-prefixed text [`envelope_text`] finds.
+fn caption_text(encoded: &str) -> Option<String> {
+    let bytes = text_payload(encoded)?;
+    match styled_source_text(&bytes) {
+        Some(text) => (!text.trim().is_empty()).then_some(text),
+        None => envelope_text(&bytes),
     }
+}
+
+/// The Python reader's bounded, length-prefixed UTF-8 caption envelope heuristic.
+fn envelope_text(bytes: &[u8]) -> Option<String> {
     let mut found = None;
     for i in 0..bytes.len().saturating_sub(4) {
         let len = u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?) as usize;
@@ -508,13 +519,10 @@ fn styled_source_text(bytes: &[u8]) -> Option<String> {
 }
 
 /// A text layer's Source Text payload: the styled JSON's text, which is empty for a layer with
-/// no text, else the length-prefixed text [`caption_text`] finds. `None` when neither reads.
+/// no text, else the length-prefixed text [`envelope_text`] finds. `None` when neither reads.
 fn layer_source_text(encoded: &str) -> Option<String> {
-    if encoded.len() > 1024 * 1024 {
-        return None;
-    }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.chars().filter(|c| !c.is_whitespace()).collect::<String>()).ok()?;
-    styled_source_text(&bytes).or_else(|| caption_text(encoded))
+    let bytes = text_payload(encoded)?;
+    styled_source_text(&bytes).or_else(|| envelope_text(&bytes))
 }
 
 /// The byte limit for gzip or plain input, and the error that names it.
@@ -562,10 +570,11 @@ pub fn read(bytes: &[u8], base_dir: Option<&str>, report: &mut Report) -> Result
     if root.tag_name().name() != "PremiereData" {
         return Err(error("expected PremiereData root"));
     }
-    let objects = Objects::index(root, base_dir)?;
+    let mut objects = Objects::index(root, base_dir)?;
     // Scale with real document structure, not repeated references. Every visit still spends
     // subtree nodes and bytes, so a small document cannot request unbounded repeated decoding.
     let mut work_left = doc.descendants().len().saturating_mul(64).max(5_000_000);
+    objects.index_payloads(root, &mut work_left)?;
     let links = link_groups(root, &mut work_left)?;
     let mut reader = Reader {
         objects: &objects,
@@ -647,13 +656,6 @@ impl<'a, 'i> Objects<'a, 'i> {
             ambiguous: BTreeSet::new(),
             payloads: std::collections::HashMap::new(),
         };
-        for n in root.descendants() {
-            if let Some(hash) = n.attribute("BinaryHash")
-                && n.text().is_some_and(|t| !t.trim().is_empty())
-            {
-                objects.payloads.entry(hash).or_insert(n);
-            }
-        }
         let mut sequence_count = 0usize;
         for n in root.children().filter(Node::is_element) {
             for (attr, map) in [("ObjectID", &mut objects.ids), ("ObjectUID", &mut objects.uids)] {
@@ -680,6 +682,20 @@ impl<'a, 'i> Objects<'a, 'i> {
             objects.media.remove(title);
         }
         Ok(objects)
+    }
+
+    /// Index the element holding each `BinaryHash` payload: one pass over the whole document. It
+    /// reads no payload, so it charges the work budget one unit per node.
+    fn index_payloads(&mut self, root: Node<'a, 'i>, work_left: &mut usize) -> Result<()> {
+        *work_left = work_left.checked_sub(root.descendants().len()).ok_or_else(|| error("object graph traversal exceeds import work limit"))?;
+        for n in root.descendants() {
+            if let Some(hash) = n.attribute("BinaryHash")
+                && n.text().is_some_and(|t| !t.trim().is_empty())
+            {
+                self.payloads.entry(hash).or_insert(n);
+            }
+        }
+        Ok(())
     }
 
     /// A `Media` object's title and path, and the project-relative fallback for its path.
@@ -967,9 +983,14 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             spend(self.work, clip)?;
         }
         let mut source_in = signed_ticks(clip.and_then(|s| value(s, "InPoint")), Tick::ZERO)?;
-        // A slip past the source's first frame stores a negative in point, and a project converted
-        // from an older version can store a whole range before a media start it recomputed: both
-        // points negative. The range keeps its length and starts at the source start.
+        // A source point can be stored before the source start (negative):
+        // - only the in point, by a slip past the source's first frame: the clip starts at the
+        //   source start and keeps its out point;
+        // - both points, in a project converted from an older version that recomputed the media
+        //   start: the range moves to the source start and keeps its length;
+        // - only the out point, or an out point further back than the in point: not a range. The
+        //   out point stays negative and the clip is skipped below as an inverted range.
+        // `before_start` is how far the stored in point lies before the source start.
         let before_start = Tick((-source_in.0).max(0));
         if source_in < Tick::ZERO {
             warning(self.report, format!("{label}: in point precedes the source start; clip starts at the source start"));
@@ -978,7 +999,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         let source_out = match clip.and_then(|s| value(s, "OutPoint")) {
             Some(raw) => {
                 let out = signed_ticks(Some(raw), Tick::ZERO)?;
-                if out < Tick::ZERO { Tick(out.0.saturating_add(before_start.0).max(-1)) } else { out }
+                // Both operands are within the tick bounds, a quarter of `i64`'s range.
+                if out < Tick::ZERO { Tick(out.0 + before_start.0) } else { out }
             }
             None => Tick(source_in.0.checked_add((end.0 - start.0).max(0)).ok_or_else(|| error("source time overflow"))?),
         };
@@ -2290,7 +2312,7 @@ mod tests {
         let holders = format!(
             r#"<ArbVideoComponentParam ObjectID="first-title"><StartKeyframeValue Encoding="base64" BinaryHash="hash-title">{}</StartKeyframeValue></ArbVideoComponentParam>
 <ArbVideoComponentParam ObjectID="first-empty"><StartKeyframeValue Encoding="base64" BinaryHash="hash-empty">{}</StartKeyframeValue></ArbVideoComponentParam>"#,
-            payload("WHY I STREAM"),
+            payload("Placeholder title"),
             payload("")
         );
         let shared = layer("shared", r#"<StartKeyframeValue Encoding="base64" BinaryHash="hash-title"/>"#);
@@ -2300,7 +2322,7 @@ mod tests {
             .replace("<SubClip ObjectRef=\"21\"/>", "<SubClip ObjectRef=\"21\"/><ComponentOwner><Components ObjectRef=\"text-chain\"/></ComponentOwner>")
             .replace("</PremiereData>", &format!("{chain}\n{shared}{empty}{holders}</PremiereData>"));
         let (_, tree, report) = import(xml.as_bytes(), &ImportOptions::default(), None).unwrap();
-        assert_eq!(tree.sequences[0].tracks[0].items[0].text.as_deref(), Some("WHY I STREAM"));
+        assert_eq!(tree.sequences[0].tracks[0].items[0].text.as_deref(), Some("Placeholder title"));
         assert!(!report.mentions("Source Text"), "{report:?}");
     }
     #[test]
