@@ -467,7 +467,8 @@ fn composite(dst: &mut Image, src: &Image, x: i64, y: i64, opacity: f32) {
     });
 }
 
-/// Load a PNG / JPEG overlay as premultiplied linear light, `width` pixels wide.
+/// Load a PNG / JPEG overlay as premultiplied linear light, `width` pixels wide, turned upright
+/// by its EXIF Orientation as imported stills are (a logo or photo saved sideways by a phone).
 fn load_overlay(path: &str, width: f32) -> Result<Image> {
     let bytes = filmcraft_media::reader::read_regular_file(std::path::Path::new(path)).map_err(|e| ExportError::Io(format!("image overlay {path}: {e}")))?;
     let mut reader = image::ImageReader::new(Cursor::new(bytes));
@@ -476,8 +477,14 @@ fn load_overlay(path: &str, width: f32) -> Result<Image> {
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some((MAX_OVERLAY_PIXELS * 4) as u64);
     reader.limits(limits);
-    let reader = reader.with_guessed_format().map_err(|e| ExportError::Unsupported(format!("image overlay {path}: {e}")))?;
-    let rgba = reader.decode().map_err(|e| ExportError::Unsupported(format!("image overlay {path}: {e}")))?.to_rgba8();
+    let unsupported = |e: image::ImageError| ExportError::Unsupported(format!("image overlay {path}: {e}"));
+    let mut decoder =
+        reader.with_guessed_format().map_err(|e| ExportError::Unsupported(format!("image overlay {path}: {e}")))?.into_decoder().map_err(unsupported)?;
+    // A missing, unknown or unreadable tag means no transform: a damaged tag never fails an export.
+    let orientation = image::ImageDecoder::orientation(&mut decoder).unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder).map_err(unsupported)?;
+    picture.apply_orientation(orientation);
+    let rgba = picture.to_rgba8();
     let (iw, ih) = (rgba.width() as usize, rgba.height() as usize);
     bounded_overlay_dimensions(iw, ih)?;
     let mut img = Image::new(iw, ih);
@@ -621,6 +628,35 @@ mod overlay_budget_tests {
         let a = resample_axis(&resample_axis(&src, 5, true), 7, false);
         let b = resample_axis(&resample_axis(&src, 7, false), 5, true);
         assert!(a.px.iter().zip(&b.px).all(|(x, y)| (x - y).abs() < 1e-5));
+    }
+
+    /// A phone JPEG stored sideways (EXIF Orientation 6, "turn 90° clockwise") is drawn upright:
+    /// the overlay is taller than wide and the stored left edge is its top.
+    #[test]
+    fn overlay_follows_exif_orientation() {
+        use image::ImageEncoder;
+        // 32 x 16 stored: left half red, right half blue
+        let (w, h) = (32u32, 16u32);
+        let rgb: Vec<u8> = (0..w * h).flat_map(|i| if i % w < w / 2 { [230, 20, 20] } else { [20, 20, 230] }).collect();
+        // little-endian TIFF header, one IFD with Orientation (0x0112, SHORT, 1) = 6
+        let mut exif = b"II*\0".to_vec();
+        exif.extend(8u32.to_le_bytes());
+        exif.extend(1u16.to_le_bytes());
+        exif.extend([0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        exif.extend(0u32.to_le_bytes());
+        let mut jpeg = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100);
+        enc.set_exif_metadata(exif).unwrap();
+        enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+        let path = std::env::temp_dir().join(format!("filmcraft-overlay-orientation-{}.jpg", std::process::id()));
+        std::fs::write(&path, jpeg).unwrap();
+        let out = load_overlay(path.to_str().unwrap(), h as f32);
+        std::fs::remove_file(&path).ok();
+        let out = out.unwrap();
+        assert!(out.h > out.w, "turned onto its side: {} x {}", out.w, out.h);
+        let px = |x: usize, y: usize| &out.px[(y * out.w + x) * 4..][..3];
+        let (top, bottom) = (px(out.w / 2, out.h / 4), px(out.w / 2, out.h * 3 / 4));
+        assert!(top[0] > top[2] && bottom[2] > bottom[0], "the stored left (red) is on top, the right (blue) below: {top:?} {bottom:?}");
     }
 
     #[test]
