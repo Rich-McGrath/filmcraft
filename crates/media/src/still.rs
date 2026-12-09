@@ -95,8 +95,21 @@ fn check_pixel_count(name: &str, bytes: &[u8]) -> Result<()> {
 /// decoded; the probe's copy of the file is gone before the real decode starts). A missing,
 /// unknown or unreadable value means no transform: a damaged tag never fails an import.
 fn exif_orientation(bytes: &[u8]) -> Orientation {
-    let probe = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?.orientation().ok();
+    let probe = || Some(decoder_orientation(&mut image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?));
     probe().unwrap_or(Orientation::NoTransforms)
+}
+
+/// The EXIF Orientation `dec` reports. A PNG `eXIf` or WebP `EXIF` chunk should start with the
+/// TIFF header itself, but some writers keep the `Exif\0\0` prefix of a JPEG APP1 segment in front
+/// of it, which the image crate does not read past; such a chunk is read without the prefix. A
+/// missing, unknown or unreadable value means no transform.
+fn decoder_orientation<D: image::ImageDecoder + ?Sized>(dec: &mut D) -> Orientation {
+    match dec.orientation() {
+        Ok(Orientation::NoTransforms) | Err(_) => {}
+        Ok(o) => return o,
+    }
+    let prefixed = dec.exif_metadata().ok().flatten();
+    prefixed.as_deref().and_then(|chunk| chunk.strip_prefix(b"Exif\0\0")).and_then(Orientation::from_exif_chunk).unwrap_or(Orientation::NoTransforms)
 }
 
 /// Whether `orientation` turns the picture onto its side (the four transposing EXIF
@@ -240,7 +253,7 @@ pub fn probe_geometry_reader(name: &str, r: &dyn crate::ByteReader) -> Option<(u
     if u64::from(w) * u64::from(h) > MAX_PIXELS {
         return None;
     }
-    let orientation = dec.orientation().ok().unwrap_or(Orientation::NoTransforms);
+    let orientation = decoder_orientation(&mut dec);
     let (w, h) = if transposes(orientation) { (h, w) } else { (w, h) };
     Some((w, h, orientation))
 }

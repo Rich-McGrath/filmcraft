@@ -10,8 +10,9 @@
 
 use std::sync::Arc;
 
+use filmcraft_media::reader::MemReader;
 use filmcraft_media::sequence::{FrameLoader, ImageSequenceSource};
-use filmcraft_media::still::{Raster, decode_raster, probe_geometry};
+use filmcraft_media::still::{Raster, decode_raster, probe_geometry, probe_geometry_reader};
 use filmcraft_media::{FrameRequest, MediaSource, open_bytes};
 use filmcraft_time::{FrameRate, Tick};
 use image::ImageEncoder;
@@ -94,17 +95,25 @@ fn jpeg(exif: Option<Vec<u8>>) -> Vec<u8> {
 }
 
 fn png(o: u16) -> Vec<u8> {
+    png_with_exif(orientation_exif(o))
+}
+
+fn png_with_exif(exif: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = image::codecs::png::PngEncoder::new(&mut out);
-    enc.set_exif_metadata(orientation_exif(o)).unwrap();
+    enc.set_exif_metadata(exif).unwrap();
     enc.write_image(&picture(1), W, H, image::ExtendedColorType::Rgb8).unwrap();
     out
 }
 
 fn webp(o: u16) -> Vec<u8> {
+    webp_with_exif(orientation_exif(o))
+}
+
+fn webp_with_exif(exif: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
-    enc.set_exif_metadata(orientation_exif(o)).unwrap();
+    enc.set_exif_metadata(exif).unwrap();
     enc.write_image(&picture(1), W, H, image::ExtendedColorType::Rgb8).unwrap();
     out
 }
@@ -196,6 +205,23 @@ fn png_exif_chunk_orientation_is_applied() {
 fn webp_exif_chunk_orientation_is_applied() {
     for o in 1..=8 {
         assert_oriented(&decode_raster("shot.webp", &webp(o)).unwrap(), o, 1, 0, &format!("WebP orientation {o}"));
+    }
+}
+
+/// Some writers keep the JPEG APP1 `Exif\0\0` prefix in front of the TIFF header of a PNG
+/// `eXIf` or WebP `EXIF` chunk. The orientation behind it is applied all the same, and both
+/// header probes (from bytes and from a reader) report what the decode does.
+#[test]
+fn exif_chunk_with_the_jpeg_prefix_is_read_too() {
+    for o in 1..=8 {
+        let exif = [b"Exif\0\0".as_slice(), &orientation_exif(o)].concat();
+        for (name, bytes) in [("shot.png", png_with_exif(exif.clone())), ("shot.webp", webp_with_exif(exif))] {
+            let r = decode_raster(name, &bytes).unwrap();
+            assert_oriented(&r, o, 1, 0, &format!("{name} prefixed orientation {o}"));
+            let want = Some((r.width, r.height, r.orientation));
+            assert_eq!(probe_geometry(name, &bytes), want, "{name} prefixed orientation {o}: probe");
+            assert_eq!(probe_geometry_reader(name, &MemReader(bytes.into())), want, "{name} prefixed orientation {o}: reader probe");
+        }
     }
 }
 

@@ -218,8 +218,8 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
   video (#402); Sony start timecode in `rtmd` (#460); stereo 3D flag (#500); MKV multi-audio (#601);
   EXIF Orientation on DNG stills and on the export image
   overlay (`load_overlay` in `crates/export/src/pipeline.rs`); JPEG, PNG, WebP and other TIFF stills
-  apply it since #1583, except a WebP or PNG whose EXIF chunk starts with an `Exif\0\0` prefix
-  (decoded unturned). Projects saved before #1583 kept the stored size of a portrait still, so
+  apply it since #1583, a WebP or PNG whose EXIF chunk starts with an `Exif\0\0` prefix
+  included. Projects saved before #1583 kept the stored size of a portrait still, so
   one already placed in a sequence showed upright but scaled up by the photo's aspect ratio
   (4/3 for a 4:3 shot) and off-centre; opening such a project now swaps the stored size to the
   oriented one and turns the placed clips' Motion anchor points with it (#4613). A still that
