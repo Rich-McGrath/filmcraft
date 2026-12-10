@@ -46,6 +46,9 @@ not implemented yet (it develops like `Clip`). `Dng::as_shot_temperature_tint` g
 white as kelvin and tint, the starting point of a white-balance control; temperature and tint
 are a point on the Planckian locus (Krystek 1985) and a CIE 1960 Δuv (tint 150 = Δuv +0.05, a
 greener white, so a more magenta picture; D65 is about tint +10).
+`Dng::orientation` reads the Orientation tag of IFD 0 (the TIFF / EXIF value 1 to 8); the
+developed picture is never turned by it here. `filmcraft-media` turns DNG stills upright with it
+and develops CinemaDNG frames as stored.
 
 `writer` (feature `writer`, tests only) writes synthetic DNGs: uncompressed at any depth, lossy JPEG (through `image`'s encoder) or
 lossless JPEG with any predictor, strips or tiles, either byte order, an optional preview IFD with

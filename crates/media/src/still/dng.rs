@@ -8,6 +8,10 @@
 //!
 //! A numbered folder of `.dng` frames imports as an image sequence (CinemaDNG); the first frame's
 //! CinemaDNG FrameRate and TimeCodes tags give the sequence its frame rate and start time code.
+//!
+//! A DNG still is turned upright by its Orientation tag (IFD 0), as JPEG, PNG, WebP and TIFF
+//! stills are by their EXIF Orientation: a portrait photo stored sideways develops with its size
+//! swapped. CinemaDNG frames (in a numbered folder or in MXF) are developed as stored.
 
 use std::sync::Arc;
 
@@ -48,6 +52,9 @@ pub struct Decoded {
     /// For the media info, e.g. "Bayer 12-bit raw (lossless JPEG)".
     pub pixel_format: String,
     pub info: filmcraft_dng::Info,
+    /// The Orientation applied to turn the developed picture upright (`NoTransforms` for
+    /// CinemaDNG frames, which are never turned, and for a still without the tag).
+    pub orientation: Orientation,
 }
 
 fn error(name: &str, e: filmcraft_dng::Error) -> MediaError {
@@ -81,7 +88,38 @@ pub fn decode(name: &str, bytes: &[u8]) -> Result<Decoded> {
 
 /// Develop a DNG file with raw `settings` at reduced-resolution `level` ([`raw::scale_level`]: the
 /// picture may be smaller than the file's, never smaller than 1 / 2^level of it).
+/// The picture is not turned by its Orientation tag (CinemaDNG frames are developed as stored).
 pub fn decode_with(name: &str, bytes: &[u8], settings: &RawSettings, level: u8) -> Result<Decoded> {
+    develop(name, bytes, settings, level, false)
+}
+
+/// Like [`decode_with`], turning a still upright by its Orientation tag.
+fn decode_still_with(name: &str, bytes: &[u8], settings: &RawSettings, level: u8) -> Result<Decoded> {
+    develop(name, bytes, settings, level, true)
+}
+
+/// The Orientation tag of a parsed DNG, as the image crate's transform (none when absent).
+fn file_orientation(dng: &filmcraft_dng::Dng<'_>) -> Orientation {
+    dng.orientation().and_then(|v| u8::try_from(v).ok()).and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms)
+}
+
+/// Turn a `w` x `h` RGBA float picture by `o`, returning its new size and samples.
+fn turn(w: u32, h: u32, rgba: Vec<f32>, o: Orientation) -> Option<(u32, u32, Vec<f32>)> {
+    if o == Orientation::NoTransforms {
+        return Some((w, h, rgba));
+    }
+    let mut img = image::DynamicImage::ImageRgba32F(image::Rgba32FImage::from_raw(w, h, rgba)?);
+    img.apply_orientation(o);
+    // turning keeps the float buffer; the match avoids a conversion copy
+    let img = match img {
+        image::DynamicImage::ImageRgba32F(b) => b,
+        other => other.into_rgba32f(),
+    };
+    let (w, h) = img.dimensions();
+    Some((w, h, img.into_raw()))
+}
+
+fn develop(name: &str, bytes: &[u8], settings: &RawSettings, level: u8, upright: bool) -> Result<Decoded> {
     let dng = filmcraft_dng::Dng::parse(bytes).map_err(|e| error(name, e))?;
     let target = if level == 0 {
         None
@@ -97,16 +135,22 @@ pub fn decode_with(name: &str, bytes: &[u8], settings: &RawSettings, level: u8) 
     let (w, h) = (u32::try_from(img.width), u32::try_from(img.height));
     let (Ok(w), Ok(h)) = (w, h) else { return Err(MediaError::Decode(format!("{name}: picture too large"))) };
     let pixel_format = pixel_format(&img.info);
-    let mut frame = VideoFrame::rgba_f32(w, h, img.rgba);
+    let orientation = if upright { file_orientation(&dng) } else { Orientation::NoTransforms };
+    let (w, h, rgba) = turn(w, h, img.rgba, orientation).ok_or_else(|| MediaError::Decode(format!("{name}: developed picture has the wrong size")))?;
+    let mut frame = VideoFrame::rgba_f32(w, h, rgba);
     frame.color = LINEAR_709;
-    Ok(Decoded { frame, pixel_format, info: img.info })
+    Ok(Decoded { frame, pixel_format, info: img.info, orientation })
 }
 
-/// The developed still's default-crop size, read without developing the picture.
-/// DNG ignores EXIF orientation.
+/// The developed still's default-crop size, turned by its Orientation tag as a still develops,
+/// and that orientation, read without developing the picture.
 pub fn geometry(bytes: &[u8]) -> Option<(u32, u32, Orientation)> {
-    let info = filmcraft_dng::Dng::parse(bytes).ok()?.info().ok()?;
-    Some((u32::try_from(info.width).ok()?, u32::try_from(info.height).ok()?, Orientation::NoTransforms))
+    let dng = filmcraft_dng::Dng::parse(bytes).ok()?;
+    let info = dng.info().ok()?;
+    let (w, h) = (u32::try_from(info.width).ok()?, u32::try_from(info.height).ok()?);
+    let orientation = file_orientation(&dng);
+    let (w, h) = if super::transposes(orientation) { (h, w) } else { (w, h) };
+    Some((w, h, orientation))
 }
 
 /// The as-shot white balance of a DNG as (temperature in kelvin, tint), when it has the colour
@@ -128,7 +172,7 @@ pub struct DngStill {
 impl DngStill {
     /// Develop `bytes` at full resolution with `settings` (an error if it cannot be developed).
     pub fn open(name: &str, bytes: Arc<[u8]>, settings: RawSettings) -> Result<Self> {
-        let d = decode_with(name, &bytes, &settings, 0)?;
+        let d = decode_still_with(name, &bytes, &settings, 0)?;
         let info = MediaInfo {
             name: name.to_string(),
             kind: MediaKind::Still,
@@ -166,7 +210,7 @@ impl MediaSource for DngStill {
         if let Some(f) = self.cache.get(&level) {
             return Ok(f);
         }
-        let f = Arc::new(decode_with(&self.info.name, &self.bytes, &self.settings, level)?.frame);
+        let f = Arc::new(decode_still_with(&self.info.name, &self.bytes, &self.settings, level)?.frame);
         self.cache.insert(level, f.clone());
         Ok(f)
     }
@@ -347,6 +391,11 @@ mod tests {
 
     /// A 64 x 48 RGGB DNG with a sharp vertical edge at x = 32 and a horizontal ramp on each side.
     fn edge_dng() -> Vec<u8> {
+        edge_dng_with(vec![])
+    }
+
+    /// [`edge_dng`] with `extra` tags in IFD 0.
+    fn edge_dng_with(extra: Vec<(u16, Value)>) -> Vec<u8> {
         let (w, h) = (64usize, 48usize);
         let neutral = [0.5, 1.0, 0.5];
         let pat = [0usize, 1, 1, 2];
@@ -363,11 +412,57 @@ mod tests {
             bits: 12,
             compression: Compression::LosslessJpeg { predictor: 1, components: 2, restart_lines: 0, pt: 0 },
             raw_tags: vec![(tags::WHITE_LEVEL, Value::Short(vec![4095]))],
-            main_tags: vec![(tags::AS_SHOT_NEUTRAL, Value::rationals(&neutral))],
+            main_tags: [vec![(tags::AS_SHOT_NEUTRAL, Value::rationals(&neutral))], extra].concat(),
             preview: true,
             ..Default::default()
         };
         write(&px, &o)
+    }
+
+    /// The TIFF / EXIF Orientation tag.
+    const ORIENTATION: u16 = 274;
+
+    /// A portrait photo stored sideways (Orientation 6: turn 90 degrees clockwise to view)
+    /// develops upright: its size swaps and the stored left edge (the dark side) becomes the top.
+    #[test]
+    fn a_dng_still_turns_upright_by_its_orientation_tag() {
+        let bytes = edge_dng_with(vec![(ORIENTATION, Value::Short(vec![6]))]);
+        let stored = (64, 48);
+        let src = crate::open_bytes("portrait.dng", bytes.clone().into(), &[]).unwrap();
+        let v = src.info().video.as_ref().unwrap();
+        assert_eq!((v.width, v.height), (stored.1, stored.0));
+        let f = src.video_frame(FrameRequest::full(filmcraft_time::Tick(0))).unwrap();
+        assert_eq!((f.width, f.height), (v.width, v.height));
+        assert!(red_at(&f, 24, 4) < red_at(&f, 24, 60), "top {} bottom {}", red_at(&f, 24, 4), red_at(&f, 24, 60));
+        // reduced-resolution development is turned the same way
+        let half = src.video_frame(FrameRequest { time: filmcraft_time::Tick(0), scale: 0.5 }).unwrap();
+        assert!(half.height > half.width, "{}x{}", half.width, half.height);
+        // new raw settings develop it upright too
+        let bright = src.with_raw_settings(&RawSettings { exposure: 1.0, ..Default::default() }).unwrap();
+        assert_eq!(bright.info().video.as_ref().map(|v| (v.width, v.height)), Some((v.width, v.height)));
+    }
+
+    /// The header probe the load-time still migration relies on reports the size and
+    /// orientation the still opens with, for every Orientation value and without the tag.
+    #[test]
+    fn dng_geometry_agrees_with_the_developed_still() {
+        for o in [None, Some(1u16), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), Some(8), Some(0), Some(9)] {
+            let bytes = edge_dng_with(o.map(|o| (ORIENTATION, Value::Short(vec![o]))).into_iter().collect());
+            let src = DngStill::open("a.dng", bytes.clone().into(), RawSettings::default()).unwrap();
+            let f = src.video_frame(FrameRequest::full(filmcraft_time::Tick(0))).unwrap();
+            let expected = o.and_then(|o| u8::try_from(o).ok()).and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms);
+            assert_eq!(geometry(&bytes), Some((f.width, f.height, expected)), "orientation {o:?}");
+            assert_eq!(crate::still::probe_geometry("a.dng", &bytes), geometry(&bytes), "orientation {o:?}");
+        }
+    }
+
+    /// CinemaDNG frames are developed as stored, whatever their Orientation tag says.
+    #[test]
+    fn cinemadng_frames_are_not_turned() {
+        let bytes = edge_dng_with(vec![(ORIENTATION, Value::Short(vec![6]))]);
+        let d = decode_with("A_0000.dng", &bytes, &RawSettings::default(), 0).unwrap();
+        assert!(d.frame.width > d.frame.height, "{}x{}", d.frame.width, d.frame.height);
+        assert_eq!(d.orientation, Orientation::NoTransforms);
     }
 
     /// The picture is as sharp as developing the full frame and then averaging it down: at 1/2 and

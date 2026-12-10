@@ -492,20 +492,46 @@ fn dng_with_orientation(o: u16) -> Vec<u8> {
 }
 
 #[test]
-fn a_dng_with_an_orientation_tag_is_not_migrated() {
-    // DNG ignores EXIF Orientation: the raw develops at its unturned size, so a DNG
-    // with Orientation 6 keeps that size and its anchors on reopen.
+fn a_dng_imports_turned_by_its_orientation_tag_and_reopens_unchanged() {
+    // A DNG still develops upright by its Orientation tag, like the other stills: a 16 x 12
+    // raw with Orientation 6 imports at 12 x 16, anchored at that centre, and a reopen
+    // finds nothing to migrate.
     let dir = tmp_dir("still-migration-dng");
     let dng = dir.join("frame.dng");
     std::fs::write(&dng, dng_with_orientation(6)).unwrap();
     let mut s = Session::default();
     let proj = dir.join("dng.fcproj");
     let item = import_place_save(&mut s, &dng, &proj);
-    assert_eq!(stored_size(&s, item), (16, 12), "a DNG import stores the raw size, whatever its Orientation tag says");
-    assert_eq!(placed_anchor(&s, item), (8.0, 6.0));
+    assert_eq!(stored_size(&s, item), (12, 16), "a DNG import stores the size its Orientation tag turns it to");
+    assert_eq!(placed_anchor(&s, item), (6.0, 8.0));
     let s = reopen(&proj);
-    assert_eq!(stored_size(&s, item), (16, 12), "the migration leaves a DNG alone");
-    assert_eq!(placed_anchor(&s, item), (8.0, 6.0));
+    assert_eq!(stored_size(&s, item), (12, 16), "a fresh import is not migrated");
+    assert_eq!(placed_anchor(&s, item), (6.0, 8.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dng_placed_before_dngs_were_turned_is_migrated_on_open() {
+    // A project saved while DNG stills ignored their Orientation tag stored the raw size
+    // and baked the anchor from it; reopening it turns both, as for the other stills.
+    let dir = tmp_dir("still-migration-dng-legacy");
+    let dng = dir.join("frame.dng");
+    std::fs::write(&dng, dng_with_orientation(6)).unwrap();
+    let mut s = Session::default();
+    let r = s.execute("file.import", json!({"paths": [dng.to_string_lossy()]})).unwrap();
+    let item = ItemId(r["items"][0].as_u64().unwrap());
+    s.edit("legacy size", |p, _| {
+        let v = p.item_mut(item).and_then(|i| i.as_media_mut()).and_then(|m| m.info.video.as_mut()).unwrap();
+        (v.width, v.height) = (16, 12);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("file.newSequence", json!({"video": 1, "audio": 0})).unwrap();
+    s.execute("timeline.place", json!({"item": item.0, "track": "V1", "seconds": 0.0})).unwrap();
+    assert_eq!(placed_anchor(&s, item), (8.0, 6.0), "the legacy placement bakes the unturned centre");
+    let s = save_and_reopen(&mut s, &dir.join("legacy-dng.fcproj"));
+    assert_eq!(stored_size(&s, item), (12, 16), "the stored size is swapped to the turned one");
+    assert_eq!(placed_anchor(&s, item), (6.0, 8.0), "the anchor turns with the size");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
