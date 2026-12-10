@@ -4,8 +4,8 @@
 //!
 //! JPEG, PNG, WebP and TIFF stills (including the uncompressed / PackBits YCbCr TIFFs read by our
 //! own decoder) are turned upright by their EXIF Orientation (a phone photo stored sideways
-//! decodes with its size swapped), so everything downstream sees the picture as the camera meant
-//! it. DNG and the other formats ignore it.
+//! decodes with its size swapped), and DNG stills by their Orientation tag ([`dng`]), so
+//! everything downstream sees the picture as the camera meant it. The other formats ignore it.
 
 use std::sync::Arc;
 

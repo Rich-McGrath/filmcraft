@@ -94,6 +94,9 @@ pub struct Image {
     pub rgba: Vec<f32>,
 }
 
+/// The TIFF / EXIF Orientation tag (IFD 0).
+const ORIENTATION: u16 = 274;
+
 /// A parsed DNG file.
 pub struct Dng<'a> {
     tiff: Tiff<'a>,
@@ -178,6 +181,15 @@ impl<'a> Dng<'a> {
             as_shot_white_xy: c.as_shot_white_xy,
             baseline_exposure: c.baseline_exposure,
         })
+    }
+
+    /// The Orientation tag of IFD 0, the TIFF / EXIF value (1 to 8; 1 is upright) that says how
+    /// the developed picture should be turned for display. `None` when the tag is absent,
+    /// unreadable or out of range. [`Self::develop`] never applies it: the picture comes out as
+    /// the sensor stored it.
+    pub fn orientation(&self) -> Option<u16> {
+        let v = self.tiff.uint(self.ifd0().get(ORIENTATION)?).ok()?;
+        u16::try_from(v).ok().filter(|v| (1..=8).contains(v))
     }
 
     /// Size, depth and CinemaDNG metadata.
