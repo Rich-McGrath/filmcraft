@@ -278,13 +278,15 @@ fn a_batch_rendered_ahead_with_missing_media_is_never_encoded() {
 /// like a web reader whose bytes arrive while the export runs; pictures are always ready.
 struct AudioLate<'a> {
     inner: &'a SourceMap,
-    late: AtomicUsize,
+    late: std::sync::Mutex<usize>,
 }
 
 impl SourceProvider for AudioLate<'_> {
     fn source(&self, item: ItemId) -> Option<SharedSource> {
         let s = self.inner.source(item)?;
-        if s.info().video.is_none() && self.late.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+        let mut late = self.late.lock().unwrap();
+        if s.info().video.is_none() && *late > 0 {
+            *late -= 1;
             filmcraft_media::pending::mark();
             return None;
         }
@@ -299,7 +301,7 @@ fn a_retried_step_keeps_the_audio_of_a_source_that_was_still_loading() {
     let (reference, _) = export_overlapped(1, 1, false, &settings("audio-late-ref.mov"));
     for late in [1, 3] {
         let (p, seq, m) = project();
-        let provider = AudioLate { inner: &m, late: AtomicUsize::new(late) };
+        let provider = AudioLate { inner: &m, late: std::sync::Mutex::new(late) };
         let s = settings(&format!("audio-late-{late}.mov"));
         let pendings = pool(1).install(|| {
             let prog = Progress::default();
