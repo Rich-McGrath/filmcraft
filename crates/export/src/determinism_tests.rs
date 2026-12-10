@@ -274,6 +274,53 @@ fn a_batch_rendered_ahead_with_missing_media_is_never_encoded() {
     assert!(std::fs::read(&s.path).unwrap() == reference, "frames rendered without their media were encoded");
 }
 
+/// A provider whose audio-only sources (the tone) are still loading for their first `late` calls,
+/// like a web reader whose bytes arrive while the export runs; pictures are always ready.
+struct AudioLate<'a> {
+    inner: &'a SourceMap,
+    late: AtomicUsize,
+}
+
+impl SourceProvider for AudioLate<'_> {
+    fn source(&self, item: ItemId) -> Option<SharedSource> {
+        let s = self.inner.source(item)?;
+        if s.info().video.is_none() && self.late.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            filmcraft_media::pending::mark();
+            return None;
+        }
+        Some(s)
+    }
+}
+
+#[test]
+fn a_retried_step_keeps_the_audio_of_a_source_that_was_still_loading() {
+    let settings = |name: &str| ExportSettings { format: Format::Mjpeg, path: tmp(name), ..Default::default() };
+    // one frame per step and no rendering ahead, as on the web
+    let (reference, _) = export_overlapped(1, 1, false, &settings("audio-late-ref.mov"));
+    for late in [1, 3] {
+        let (p, seq, m) = project();
+        let provider = AudioLate { inner: &m, late: AtomicUsize::new(late) };
+        let s = settings(&format!("audio-late-{late}.mov"));
+        let pendings = pool(1).install(|| {
+            let prog = Progress::default();
+            let mut ex = Exporter::new(p, seq, &s, &prog).unwrap();
+            ex.set_batch(1);
+            ex.set_overlap(false);
+            let mut pendings = 0;
+            for _ in 0..1000 {
+                match ex.step(&provider, &prog).unwrap() {
+                    Step::Done(_) => return pendings,
+                    Step::Pending => pendings += 1,
+                    Step::Progress => {}
+                }
+            }
+            panic!("the export did not finish");
+        });
+        assert!(pendings > 0, "the loading audio was never noticed");
+        assert!(std::fs::read(&s.path).unwrap() == reference, "{late} late call(s): the retried audio differs from an export that never waited");
+    }
+}
+
 #[test]
 fn cancelling_drops_the_batch_rendered_ahead() {
     let s = ExportSettings { format: Format::Mjpeg, path: tmp("cancel.mov"), ..Default::default() };

@@ -10,8 +10,9 @@
 //!
 //! When a source's bytes are not available yet (asynchronous web reads mark
 //! [`filmcraft_media::pending`]), the video batch is rendered again on the next call: nothing is encoded
-//! from frames with missing media. Known, pre-existing web issue (TODO, separate fix): the audio pull
-//! has already advanced its position when it hits a pending source, so a retried group loses its audio.
+//! from frames with missing media, and the audio of a retried group is mixed again from the same
+//! position: it is only staged ([`crate::audio_out::AudioOut::stage`]) until the step knows every
+//! source was ready.
 //!
 //! The file does not depend on how many frames a step renders (one per core natively, one on the
 //! web): packets go to the muxer in fixed groups of [`INTERLEAVE`] output frames, each followed by
@@ -40,9 +41,9 @@
 //!   flag after every frame, on whatever thread drew it, and a batch that saw it is discarded:
 //!   a prefetched batch that hit pending is dropped and rendered again by the next step, and
 //!   nothing is ever encoded from it. The audio pull checks the flag on the encoding thread right
-//!   after pulling, before a frame is encoded (the batch is then not encoded; its audio is not
-//!   recovered, see the known issue above) and the prefetched batch is dropped too, because the step
-//!   did not advance `next`.
+//!   after mixing, before a frame is encoded (the batch is then not encoded, the staged audio is
+//!   dropped without moving the audio position or the limiter) and the prefetched batch is dropped
+//!   too, because the step did not advance `next`.
 //! * **Cancellation** is checked at the start of every step, which drops the prefetched frames;
 //!   the prefetch is not started once it is set.
 //! * **Panics.** The prefetch runs under `catch_unwind` and becomes an [`ExportError`]; a panic of
@@ -534,10 +535,11 @@ impl Exporter {
             return Ok(Step::Progress);
         }
         let finishing = web_time::Instant::now();
-        let mixed = self.audio.as_mut().and_then(|a| a.rest(sources));
+        let staged = self.audio.as_ref().and_then(|a| a.stage_rest(sources));
         if filmcraft_media::pending::take() {
             return Ok(Step::Pending);
         }
+        let mixed = staged.and_then(|s| self.audio.as_mut().map(|a| a.deliver(s, sources)));
         if self.mux.is_none() && self.mxf.is_none() {
             self.open_mux()?;
         }
@@ -658,21 +660,25 @@ impl Exporter {
         }
         let end = f.saturating_add(i64::try_from(frames.len()).unwrap_or(0));
         // the audio of every interleave group that ends in this batch, mixed before encoding so a
-        // pending source stops the step before any frame of the batch is encoded (the audio position has
-        // already moved though: known web issue, see the module docs)
+        // pending source stops the step before any frame of the batch is encoded; the mix is only
+        // staged until then, so the retried step mixes the same samples again
         let cuts: Vec<i64> = (f + 1..=end).filter(|&g| (g - self.f0) % INTERLEAVE == 0).collect();
-        let mut mixed = Vec::with_capacity(cuts.len());
+        let mut staged = Vec::new();
         if let Some(sr) = self.audio.as_ref().map(|a| a.sr) {
             let t = web_time::Instant::now();
-            for &g in &cuts {
-                let until = self.sample_at_frame(g, sr);
-                mixed.push(self.audio.as_mut().and_then(|a| a.pull(until, sources)));
-            }
+            let untils: Vec<i64> = cuts.iter().map(|&g| self.sample_at_frame(g, sr)).collect();
+            staged = self.audio.as_ref().map(|a| a.stage(&untils, sources)).unwrap_or_default();
             note_stage(Stage::Audio, t.elapsed());
         }
-        // taken right here, on the thread that pulled, before other work can touch the flag
+        // taken right here, on the thread that mixed, before other work can touch the flag
         if filmcraft_media::pending::take() {
             return Ok(Encoded::Pending);
+        }
+        let mut mixed = Vec::with_capacity(staged.len());
+        if let Some(a) = self.audio.as_mut() {
+            let t = web_time::Instant::now();
+            mixed.extend(staged.into_iter().map(|s| s.map(|s| a.deliver(s, sources))));
+            note_stage(Stage::Audio, t.elapsed());
         }
         let mut mixed = mixed.into_iter();
         for (k, frame) in frames.into_iter().enumerate() {
