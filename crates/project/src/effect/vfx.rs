@@ -27,6 +27,8 @@ pub const FRAME_LAYOUTS: &[&str] = &["Monoscopic", "Stereoscopic - Over/Under", 
 /// Easing for the animated Transform presets (Grow, Shrink, Move, Spin).
 pub const EASINGS: &[&str] = &["Linear", "Ease In", "Ease Out", "Ease In and Out"];
 pub const ECHO_OPERATORS: &[&str] = &["Add", "Maximum", "Minimum", "Screen", "Composite In Back", "Composite In Front", "Blend"];
+/// Radial Blur: Spin smears along circles round the centre, Zoom along lines towards it.
+pub const RADIAL_BLUR_TYPES: &[&str] = &["Spin", "Zoom"];
 pub const SIMPLE_BLEND: &[&str] = &["Normal", "Add", "Screen", "Multiply", "Overlay"];
 
 const LIGHT_TYPES: &[&str] = &["None", "Directional", "Omni", "Spotlight"];
@@ -265,6 +267,12 @@ pub(super) fn defs() -> Vec<EffectDef> {
                 px("amount", "Blur Amount", 20.0, 500.0, 100.0),
                 b("show", "Show Focus Area", false),
             ],
+        ),
+        video(
+            "radial_blur_effect",
+            "Radial Blur",
+            BLUR,
+            vec![pct("amount", "Amount", 10.0), pt("center", "Center", f64::NAN, f64::NAN), ch("type", "Type", RADIAL_BLUR_TYPES, 0)],
         ),
         video("reduce_interlace_flicker", "Reduce Interlace Flicker", BLUR, vec![fs("softness", "Softness", 0.0, (0.0, 10.0), (0.0, 10.0), "", 2)]),
         // ---- Color Correction ----
@@ -1257,10 +1265,13 @@ mod tests {
         "Twirl (Legacy)",
     ];
 
+    /// Effects Premiere added to the Video Effects bin after 26 that FilmCraft has too.
+    const ADDED_AFTER_26: &[(&str, &[&str])] = &[("Blur & Sharpen", &["Radial Blur"])];
+
     #[test]
     fn premiere_26_video_effects_catalogue() {
         let mut n = 0;
-        for (folder, names) in CATALOGUE {
+        for (folder, names) in CATALOGUE.iter().chain(ADDED_AFTER_26) {
             for name in *names {
                 let d = find_effect_by_name(name).unwrap_or_else(|| panic!("missing {name}"));
                 assert_eq!(d.kind, EffectKind::Video, "{name}");
@@ -1269,7 +1280,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 93);
+        assert_eq!(n, 93 + 1);
         assert_eq!(CATALOGUE.len(), 16);
         // nothing else sits in the current folders
         for d in effect_defs().iter().filter(|d| d.kind == EffectKind::Video && d.category.first() == Some(&"Video Effects")) {
@@ -1277,7 +1288,7 @@ mod tests {
             if f == "Obsolete" {
                 continue;
             }
-            let listed = CATALOGUE.iter().any(|(cf, names)| *cf == f && names.contains(&d.name));
+            let listed = CATALOGUE.iter().chain(ADDED_AFTER_26).any(|(cf, names)| *cf == f && names.contains(&d.name));
             assert!(listed, "{} in {f} is not in Premiere's list", d.name);
         }
         for name in LEGACY_NAMES {
