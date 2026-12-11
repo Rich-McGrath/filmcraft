@@ -385,7 +385,7 @@ pub(super) fn settings_column(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
                     |ui| section(ui, open, "effects", tl!("Effects"), |ui| effects_section(ui, s)),
                 );
             }
-            if matches!(s.format, Format::H264 | Format::Hevc | Format::Av1 | Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg) {
+            if matches!(s.format, Format::H264 | Format::Hevc | Format::Av1 | Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg | Format::Mp3) {
                 section(ui, &mut ex.open_sections, "metadata", tl!("Metadata"), |ui| {
                     let m = &mut s.metadata;
                     for (key, label, v) in [
