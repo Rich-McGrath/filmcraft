@@ -5,6 +5,7 @@ use rayon::prelude::*;
 
 use super::{Affine, FxCtx, Image, Vec2, bv, chv, enc, fv, luma, over, pv, smoothstep};
 use crate::effects::gaussian;
+use crate::transitions::{spin_blur, zoom_blur};
 
 /// Radius of a regular `n`-gon (circumradius 1, rotated by `rot`) in direction `theta`;
 /// `n == 0` is a circle.
@@ -222,4 +223,38 @@ pub fn focus(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
 pub fn interlace_flicker(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let s = fv(e, "softness", cx) * cx.px_scale.max(0.25);
     gaussian(img, 0.0, s, true);
+}
+
+/// The widest turn of a Spin Radial Blur, at Amount 100 %, in degrees.
+const RADIAL_SPIN_MAX_DEG: f32 = 90.0;
+
+/// Radial Blur: every pixel averages the picture along a path through it about the Center. Spin
+/// follows the circle round the centre, over an arc of up to 90° (Amount 100 %), centred on the
+/// pixel; Zoom follows the line towards the centre, up to the whole way. The centre itself stays
+/// sharp, and the blur grows with the distance from it.
+pub fn radial(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let amount = fv(e, "amount", cx).clamp(0.0, 100.0) / 100.0;
+    if amount <= 0.0 || img.w == 0 || img.h == 0 {
+        return;
+    }
+    let c = pv(e, "center", cx, img);
+    let (ccx, ccy) = (c.x as f32, c.y as f32);
+    let zoom = chv(e, "type") == 1;
+    let spin = (RADIAL_SPIN_MAX_DEG * amount).to_radians();
+    // the farthest corner's path sets how many samples keep the streaks smooth
+    let reach = [(0.0, 0.0), (img.w as f32, 0.0), (0.0, img.h as f32), (img.w as f32, img.h as f32)]
+        .iter()
+        .map(|&(x, y): &(f32, f32)| (x - ccx).hypot(y - ccy))
+        .fold(0.0, f32::max);
+    let len = if zoom { reach * amount } else { reach * spin };
+    let n = ((len * 0.75).ceil() as usize).clamp(2, 96);
+    let src = img.clone();
+    let w = img.w;
+    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let v = if zoom { zoom_blur(&src, px, py, ccx, ccy, amount, n) } else { spin_blur(&src, px, py, ccx, ccy, spin, n) };
+            row[x * 4..x * 4 + 4].copy_from_slice(&v);
+        }
+    });
 }

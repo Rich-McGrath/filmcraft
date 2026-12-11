@@ -67,6 +67,7 @@ const NEW_IDS: &[&str] = &[
     "channel_blur",
     "compound_blur",
     "focus_blur",
+    "radial_blur_effect",
     "reduce_interlace_flicker",
     "asc_cdl",
     "video_limiter",
@@ -231,6 +232,7 @@ fn neutral_parameters_are_identity() {
         ("linear_wipe_legacy", vec![]),
         ("channel_blur", vec![]),
         ("bokeh_blur", vec![("amount", ParamValue::Float(0.0))]),
+        ("radial_blur_effect", vec![("amount", ParamValue::Float(0.0))]),
         ("reduce_interlace_flicker", vec![]),
         ("vr_blur", vec![]),
         ("vr_sharpen", vec![]),
@@ -1592,4 +1594,58 @@ fn lengths_past_the_picture_keep_their_fade_and_weighting() {
     assert!(shadow_320 < shadow_far, "the fade still follows the requested length: {shadow_320} vs {shadow_far}");
     let (glint_32, glint_320) = (total(&render("glint", 32.0)), total(&render("glint", 320.0)));
     assert!((glint_32 - glint_320).abs() > 0.01 * glint_32.abs(), "glint weighting follows the requested length: {glint_32} vs {glint_320}");
+}
+
+/// Radial Blur smears along circles about the centre (Spin) or along lines through it (Zoom): a
+/// picture that only changes with the distance from the centre (rings) survives Spin and is smeared
+/// by Zoom, and one that only changes with the angle (spokes) survives Zoom and is smeared by Spin.
+/// The centre stays sharp.
+#[test]
+fn radial_blur_follows_its_type() {
+    let (w, h) = (96usize, 96usize);
+    let (c, tau) = (48.0f32, std::f32::consts::TAU);
+    let paint = |f: &dyn Fn(f32, f32) -> f32| {
+        let mut img = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = f(x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+                img.px[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[v, v, v, 1.0]);
+            }
+        }
+        img
+    };
+    let rings = paint(&|dx, dy| 0.5 + 0.5 * (dx.hypot(dy) * tau / 8.0).sin());
+    let spokes = paint(&|dx, dy| 0.5 + 0.5 * (dy.atan2(dx) * 12.0).sin());
+    // the mean change in a band of distances from the centre
+    let change = |a: &Image, b: &Image, r0: f32, r1: f32| {
+        let (mut sum, mut n) = (0.0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (x as f32 + 0.5 - c).hypot(y as f32 + 0.5 - c);
+                if (r0..r1).contains(&r) {
+                    sum += (a.get(x, y)[0] - b.get(x, y)[0]).abs();
+                    n += 1;
+                }
+            }
+        }
+        sum / n as f32
+    };
+    let blur = |img: &Image, ty: u32| {
+        let mut e = inst("radial_blur_effect");
+        setf(&mut e, "amount", 30.0);
+        set(&mut e, "type", ParamValue::Choice(ty));
+        run("radial_blur_effect", &e, img, &cx())
+    };
+    let (spin, zoom) = (0, 1);
+    let (outer, inner) = ((24.0, 44.0), (0.0, 3.0));
+    let spun_rings = change(&blur(&rings, spin), &rings, outer.0, outer.1);
+    let zoomed_rings = change(&blur(&rings, zoom), &rings, outer.0, outer.1);
+    assert!(zoomed_rings > 4.0 * spun_rings, "rings: zoom {zoomed_rings} spin {spun_rings}");
+    let spun_spokes = blur(&spokes, spin);
+    let zoomed_spokes = change(&blur(&spokes, zoom), &spokes, outer.0, outer.1);
+    let outer_spin = change(&spun_spokes, &spokes, outer.0, outer.1);
+    assert!(outer_spin > 4.0 * zoomed_spokes, "spokes: spin {outer_spin} zoom {zoomed_spokes}");
+    // the centre stays (close to) sharp
+    let centre = change(&blur(&rings, zoom), &rings, inner.0, inner.1);
+    assert!(centre < zoomed_rings / 3.0, "centre {centre} outer {zoomed_rings}");
 }
