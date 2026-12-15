@@ -32,6 +32,17 @@ pub struct LoudnessReport {
     pub gain_db: f64,
 }
 
+/// Input mixed by [`AudioOut::stage`] for one pull, waiting for [`AudioOut::deliver`].
+pub(crate) struct Staged {
+    /// The output and input cursors it was mixed from.
+    from_out: i64,
+    from_in: i64,
+    /// Output samples it ends at, and the input cursor after it.
+    until: i64,
+    want_in: i64,
+    buf: Vec<Vec<f32>>,
+}
+
 pub(crate) struct AudioOut {
     project: Arc<Project>,
     /// The sequence with the output sample rate.
@@ -255,13 +266,46 @@ impl AudioOut {
 
     /// Output samples up to `until` (exclusive), planar; None when there is nothing new.
     pub fn pull(&mut self, until: i64, sources: &dyn SourceProvider) -> Option<Vec<Vec<f32>>> {
-        let until = until.min(self.end);
-        if until <= self.out {
-            return None;
+        let staged = self.stage(&[until], sources).pop().flatten()?;
+        Some(self.deliver(staged, sources))
+    }
+
+    /// Mix the input that [`Self::pull`] would mix for each of `untils` in turn, without moving
+    /// the output cursor or touching the limiter: a caller that finds a source was not ready
+    /// (see [`filmcraft_media::pending`]) drops the result and stages the same samples again
+    /// later; otherwise it hands each one, in order, to [`Self::deliver`]. `None` where a pull
+    /// would have nothing new.
+    pub fn stage(&self, untils: &[i64], sources: &dyn SourceProvider) -> Vec<Option<Staged>> {
+        let (mut out, mut next_in) = (self.out, self.next_in);
+        untils
+            .iter()
+            .map(|&until| {
+                let until = until.min(self.end);
+                if until <= out {
+                    return None;
+                }
+                let want_in = until + self.latency;
+                let n_in = (want_in - next_in).max(0) as usize;
+                let buf = self.mix(next_in, n_in, sources);
+                let staged = Staged { from_out: out, from_in: next_in, until, want_in, buf };
+                (out, next_in) = (until, want_in);
+                Some(staged)
+            })
+            .collect()
+    }
+
+    /// Pass input [staged](Self::stage) from the current cursor through the gain and the
+    /// limiter, and move the cursor past it. Input staged from anywhere else (out of order,
+    /// or before another pull) is mixed again from the cursor instead, so the output never
+    /// skips or repeats samples.
+    pub fn deliver(&mut self, staged: Staged, sources: &dyn SourceProvider) -> Vec<Vec<f32>> {
+        let Staged { from_out, from_in, mut until, mut want_in, mut buf } = staged;
+        if (from_out, from_in) != (self.out, self.next_in) {
+            until = until.max(self.out);
+            want_in = until + self.latency;
+            buf = self.mix(self.next_in, (want_in - self.next_in).max(0) as usize, sources);
         }
-        let want_in = until + self.latency;
-        let n_in = (want_in - self.next_in).max(0) as usize;
-        let mut buf = self.mix(self.next_in, n_in, sources);
+        let n_in = buf.first().map_or(0, Vec::len);
         // the first call also fills the limiter's look-ahead
         let drop = (self.latency - (self.next_in - self.out)).clamp(0, n_in as i64) as usize;
         self.next_in = want_in;
@@ -282,7 +326,7 @@ impl AudioOut {
             // delivery is done: free the temporary file now
             self.store = None;
         }
-        Some(buf)
+        buf
     }
 
     /// Output samples still to come (per channel).
@@ -291,8 +335,14 @@ impl AudioOut {
     }
 
     /// Everything still to come (to the end of the range).
+    #[cfg(test)]
     pub fn rest(&mut self, sources: &dyn SourceProvider) -> Option<Vec<Vec<f32>>> {
         self.pull(self.end, sources)
+    }
+
+    /// [`Self::stage`] everything still to come.
+    pub fn stage_rest(&self, sources: &dyn SourceProvider) -> Option<Staged> {
+        self.stage(&[self.end], sources).pop().flatten()
     }
 }
 
