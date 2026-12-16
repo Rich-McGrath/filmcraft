@@ -478,7 +478,7 @@ impl ExportEffects {
     }
 }
 
-/// Export ▸ Metadata (written to the MP4 / QuickTime `udta`).
+/// Export ▸ Metadata (written to the MP4 / QuickTime `udta`, and to an MP3 export's ID3v2 tag).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportMetadata {

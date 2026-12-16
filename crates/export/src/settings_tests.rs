@@ -796,6 +796,45 @@ fn mp3_export_writes_layer_iii_frames() {
 }
 
 #[test]
+fn mp3_export_writes_metadata_as_an_id3_tag() {
+    let (p, seq, m) = matte([0.0, 0.0, 0.0, 1.0], 64, 36, Some(-6.0));
+    let dir = Scratch::new("mp3-id3");
+    let range = Some(TimeRange::new(Tick::ZERO, Tick(TICKS_PER_SECOND)));
+    let bare = dir.path("bare.mp3");
+    export(&p, seq, &ExportSettings { format: Format::Mp3, path: bare.clone(), range, ..Default::default() }, &m, &Progress::default()).unwrap();
+    let path = dir.path("tagged.mp3");
+    let mut s = ExportSettings { format: Format::Mp3, path: path.clone(), range, ..Default::default() };
+    s.metadata = ExportMetadata {
+        title: "Café Title".into(),
+        creator: "FilmCraft Tests".into(),
+        copyright: "CC0".into(),
+        description: "A short tone".into(),
+        comment: "Mixed at -6 dB".into(),
+    };
+    export(&p, seq, &s, &m, &Progress::default()).unwrap();
+    let (bare_bytes, tagged) = (std::fs::read(&bare).unwrap(), std::fs::read(&path).unwrap());
+    // the tag sits in front of the same audio frames; its syncsafe size covers what follows the header
+    assert_eq!(&tagged[..5], b"ID3\x04\0");
+    let size = tagged[6..10].iter().fold(0usize, |n, &b| (n << 7) | usize::from(b));
+    assert_eq!(&tagged[10 + size..], &bare_bytes[..], "frames unchanged after the tag");
+    // our own reader skips the tag and decodes the same tone
+    let (rate, pcm) = decode_mp3(&path);
+    assert_eq!((rate, pcm.len()), (48_000, 2));
+    assert!((0.2..0.5).contains(&rms(&pcm)), "rms {}", rms(&pcm));
+    if let Some(j) = ffprobe_json(&["-show_format"], &path) {
+        let tags = &j["format"]["tags"];
+        assert_eq!(tags["title"], "Café Title");
+        assert_eq!(tags["artist"], "FilmCraft Tests");
+        assert_eq!(tags["copyright"], "CC0");
+        assert_eq!(tags["description"], "A short tone");
+        assert_eq!(tags["comment"], "Mixed at -6 dB");
+        assert!(tags["encoder"].as_str().is_some_and(|e| e.starts_with("FilmCraft")), "{tags}");
+    }
+    // blank fields write no tag at all
+    assert!(mp3_out::id3v2_tag(&ExportMetadata { title: "  ".into(), ..Default::default() }).is_empty());
+}
+
+#[test]
 fn mp3_settings_and_names() {
     assert_eq!(Format::from_name("MP3"), Some(Format::Mp3));
     assert_eq!(Format::from_name(Format::Mp3.id()), Some(Format::Mp3));
