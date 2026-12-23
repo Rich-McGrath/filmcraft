@@ -1,0 +1,17 @@
+# Native text and rectangles in imported graphics
+
+The native path expands the earlier scope of [EffectCraft issue 1542](https://github.com/storytold/effectcraft/issues/1542), which deferred Premiere-authored graphics. T2 is a user-directed original graphic made in a blank project. It establishes a single graphic with text and a solid rectangle. This branch prepares the mapping. Installing and applying a package requires the separate shared reader and engine integration.
+
+## Mapping boundary
+
+The package reader supplies the compressed project in `Project::Prproj`. Once FilmCraft pins the shared reader, pass that payload to `craft_prproj::read_graphic` and compare the returned canvas and duration with the package metadata. Report discrepancies and keep the original package. No XML, archive or binary component parsing belongs in FilmCraft.
+
+Pass the package's revision-specific ID and display name plus the returned canvas, duration and front-first layers to `filmcraft_interchange::native_graphic`. Each layer carries its label, pixel position, scale percentage and text or rectangle content. Reject unknown content. The mapper builds a validated `GraphicsTemplate` in paint order. Its `instantiate` method fits the destination sequence and clones editable parameters for each placement. The engine can reuse `graphics.template.apply` and its undo boundary. Keep the package with the project when the library entry is removed.
+
+The Properties panel can edit both resulting layer types. Only text gets a template text control. A hidden layer label never becomes a control. Preserve source text including whitespace. Carry the referenced face without activating or installing a font.
+
+## Fidelity and verification
+
+Show every mapping warning alongside the package report in the UI, CLI and automation results. Text uses a white fill and a 100 px size, as observed in T2. Other styles, missing fonts, layout and rasterization may differ. A solid rectangle carries editable pre-scale dimensions, scale and fill. Additional appearance, strokes, shadows, animation, arbitrary paths and other effects are outside this tested subset. Report a failed conversion instead of producing an empty graphic or treating preview media as a render.
+
+The focused mapping test exercises layer order, placement on a different canvas, editable control binding and independent edits. The local T2 package remains outside version control.

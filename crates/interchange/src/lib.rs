@@ -32,7 +32,9 @@ pub mod essence;
 #[cfg(test)]
 #[allow(dead_code, reason = "Legacy parser fixtures retained for their regression tests")]
 mod fcpxml;
+mod native_graphic;
 pub mod omf;
+pub use native_graphic::{NativeContent, NativeGraphic, NativeGraphicInput, NativeLayer, native_graphic};
 
 mod common;
 mod comp;
