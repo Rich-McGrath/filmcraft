@@ -3,7 +3,7 @@
 //! Template and Replace Fonts in Projects dialogs (M10.7).
 //!
 //! The library lists the built-in templates (original FilmCraft designs) and the user's
-//! `.fcgt` templates with thumbnails rendered by the engine, a search field and a category
+//! `.fcgt` templates and `.mogrt` packages with thumbnails, a search field and a category
 //! filter. Click selects, double-click (or Apply) places the template at the playhead, dragging a
 //! card onto the timeline places it there. Everything runs engine commands
 //! (`graphics.template.*`, `graphics.setRoll`, `graphics.setResponsiveTime`, `graphics.pin`,
@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection, SelectionChange};
 use craft::color_ui::ui::{ColorPopover, PickedColor};
+use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
@@ -36,9 +37,10 @@ use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::sections::Panel;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::{FieldLook, NumberField, TextField};
+use craft::ui::tile_grid::{BadgeKind, BadgeSlot, TileBadge};
 use craft::ui::value_drag::Slider;
 use egui::Rect;
-use filmcraft_engine::graphic_templates::{self, LibraryEntry, thumbnail_cached};
+use filmcraft_engine::graphic_templates::{self, LibraryEntry};
 use filmcraft_project::graphic::{self, layer_display_name, layer_indices};
 use filmcraft_project::gtemplate::ControlKind;
 use filmcraft_project::{ClipId, ParamValue, RollMode, TrackItem};
@@ -81,39 +83,59 @@ fn library_rows(input: &LibraryRows, _: &Env) -> Vec<PresetRow<String>> {
             let template = &entry.template;
             let translate = |text: &str| crate::i18n::I18N.t(crate::i18n::lang(), text).to_string();
             let category = translate(&template.category);
-            let caption = if entry.path.is_some() { tlf!("{category} · My Template", category) } else { category };
+            let (name, caption, hint) = if entry.browse_only() {
+                let duration = if template.duration > Tick::ZERO {
+                    tlf!("{value} s", value = format!("{:.2}", template.duration.seconds()))
+                } else {
+                    tl!("Unknown duration").to_string()
+                };
+                (template.name.clone(), duration, tl!("Timeline placement is unsupported for this package.").to_string())
+            } else {
+                let caption = if entry.path.is_some() { tlf!("{category} · My Template", category) } else { category };
+                (translate(&template.name), caption, translate(&template.description))
+            };
             let mut words = vec![template.category.clone(), translate(&template.category), template.description.clone(), translate(&template.description)];
             for tag in &template.tags {
                 words.push(tag.clone());
                 words.push(translate(tag));
             }
-            let pixels = thumbnail_cached(template, THUMB_W);
+            let row = PresetRow::item(template.id.clone(), name, 0)
+                .caption(caption)
+                .tooltip(hint)
+                .keywords(words)
+                .automation_key(format!("gfxTemplates.item.{}", template.id));
+            let row = if entry.browse_only() {
+                row.badge(TileBadge::new(
+                    BadgeSlot::EndTop,
+                    BadgeKind::Text(tl!("Browse only").into()),
+                    Tone::Neutral,
+                    Some(tl!("Timeline placement is unsupported for this package.").into()),
+                ))
+            } else {
+                row
+            };
+            let Some(pixels) = entry.preview(THUMB_W) else { return row };
             let mut hash = std::collections::hash_map::DefaultHasher::new();
             template.id.hash(&mut hash);
             (Arc::as_ptr(&pixels) as usize).hash(&mut hash);
             let identity = hash.finish();
-            PresetRow::item(template.id.clone(), translate(&template.name), 0)
-                .caption(caption)
-                .tooltip(translate(&template.description))
-                .keywords(words)
-                .automation_key(format!("gfxTemplates.item.{}", template.id))
-                .preview_face(
-                    ThumbAspect::new(16, 9),
-                    FacePaint::new(identity, move |cx, rect| {
-                        cx.with_draw(|draw| {
-                            let texture = draw.cached_texture(("gfx-template", identity), || {
-                                egui::ColorImage::from_rgba_unmultiplied([pixels.0 as usize, pixels.1 as usize], &pixels.2)
-                            });
-                            let size = egui::vec2(pixels.0 as f32, pixels.1 as f32);
-                            let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                            let picture = Rect::from_center_size(rect.center(), size * scale);
-                            // A template's frame is transparent: it stands on the canvas surface, as on the Program
-                            // monitor's canvas, so its white titles read.
-                            draw.fill(&craft::ui::primitives::PaintShape::Rect(rect, egui::CornerRadius::ZERO), draw.role(|c| c.surface.canvas));
-                            draw.texture(picture, texture, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)));
+            row.preview_face(
+                ThumbAspect::new(16, 9),
+                FacePaint::new(identity, move |cx, rect| {
+                    cx.with_draw(|draw| {
+                        let texture = draw.cached_texture(("gfx-template", identity), || {
+                            egui::ColorImage::from_rgba_unmultiplied([pixels.0 as usize, pixels.1 as usize], &pixels.2)
                         });
-                    }),
-                )
+                        let size = egui::vec2(pixels.0 as f32, pixels.1 as f32);
+                        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                        let picture = Rect::from_center_size(rect.center(), size * scale);
+                        // A template's frame is transparent: it stands on the canvas surface, as on the Program
+                        // monitor's canvas, so its white titles read.
+                        draw.fill(&craft::ui::primitives::PaintShape::Rect(rect, egui::CornerRadius::ZERO), draw.role(|c| c.surface.canvas));
+                        draw.texture(picture, texture, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)));
+                    });
+                }),
+            )
         })
         .collect()
 }
@@ -190,6 +212,7 @@ fn browse(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     let mut install = false;
     let state = &mut app.ui.gfx_templates;
     let category = &mut state.category;
+    let drag_library = Arc::clone(&library);
     // The category filter and Install share the search's row, after the search field.
     let out = PresetBrowser::new(tl!("Templates").to_string(), Bind::bound(&mut state.browser), &source)
         .selection(Bind::given(selection))
@@ -205,12 +228,17 @@ fn browse(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         .tools(|ui| {
             Select::new(tl!("Category").to_string(), Bind::bound(&mut *category), &choices).automation_key("gfxTemplates.category").show(ui);
             install = Button::new(tl!("Install…").to_string())
-                .tooltip(tl!("Install Motion Graphics Template (.fcgt)").to_string())
+                .tooltip(tl!("Install a graphics template (.fcgt or .mogrt)").to_string())
                 .automation_key("gfxTemplates.install")
                 .show(ui)
                 .clicked();
         })
-        .drag_payload(|drag| Some(crate::drag::DragPayload::Template(drag.grabbed.clone())))
+        .drag_payload(move |drag| {
+            drag_library
+                .iter()
+                .find(|entry| entry.template.id == drag.grabbed && !entry.browse_only())
+                .map(|_| crate::drag::DragPayload::Template(drag.grabbed.clone()))
+        })
         .show(ui);
     let mut apply = None;
     for event in out.events {
@@ -230,12 +258,21 @@ fn browse(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     let user = selected_entry.is_some_and(|entry| entry.path.is_some());
     let mut remove = false;
     Row::new().show(ui, |ui, _| {
-        if Button::new(tl!("Apply").to_string()).enabled(selected.is_some()).automation_key("gfxTemplates.apply").show(ui).clicked() {
+        if Button::new(tl!("Apply").to_string())
+            .enabled(selected_entry.is_some_and(|e| !e.browse_only()))
+            .automation_key("gfxTemplates.apply")
+            .show(ui)
+            .clicked()
+        {
             apply = selected.clone();
         }
         remove = Button::new(tl!("Remove").to_string()).enabled(user).automation_key("gfxTemplates.remove").show(ui).clicked();
         if let Some(entry) = selected_entry {
-            Text::new(tlf!("{n} editable properties", n = entry.template.controls.len())).shade(Shade::Faint).show(ui);
+            if entry.browse_only() {
+                Text::new(tl!("Timeline placement is unsupported for this package.").to_string()).show(ui);
+            } else {
+                Text::new(tlf!("{n} editable properties", n = entry.template.controls.len())).shade(Shade::Faint).show(ui);
+            }
         }
     });
     if install && let Some(Err(error)) = route(app, ui.ctx(), "graphics.template.install", &json!({})) {

@@ -234,9 +234,22 @@ on a 1920×1080 sequence scales both axes by 0.5. Keyframe times and interpolati
 Imported layers that omit either scale parameter use its definition default before fitting;
 explicit values and keyframes are retained and scaled.
 
-**FilmCraft never reads or imports Adobe `.mogrt` files** (or any other application's template
-packages): Install refuses `.mogrt` paths without opening them, and the reader rejects ZIP
-archives. Built-in templates are original designs made for FilmCraft in code (no image, font or
+**Installing a .mogrt package.** Install routes these files to a dedicated package reader,
+separately from the native JSON reader. This changes the earlier blanket refusal
+([FilmCraft #3453](https://github.com/storytold/filmcraft/issues/3453),
+[EffectCraft #1542](https://github.com/storytold/effectcraft/issues/1542)).
+This branch still needs the shared reader. Until it is connected, Install reports that
+the reader is unavailable and leaves the library unchanged. Renaming a ZIP archive to
+`.fcgt` still fails. Export continues to write only FilmCraft templates.
+
+For a readable package, the library keeps the original bytes under a content digest.
+Installing identical bytes twice keeps one copy. Packages with matching display names
+and different contents have distinct IDs. Browse uses the package poster, name and
+duration. A **Browse only** label means placement is unsupported. The install and list
+results expose `partial`, `canApply`, `issues` and `omitted`. Unknown dimensions or
+durations are null. A missing poster is reported, and never used as a timeline frame.
+
+Built-in templates are original designs made for FilmCraft in code (no image, font or
 template files): lower thirds (Slab, Rule, Ticker crawl), titles (Centered, Boxed), end credits
 (Roll) and callouts (Pointer, Tag), with the bundled Inter font. Thumbnails are rendered by the
 engine at runtime.
@@ -247,7 +260,7 @@ engine at runtime.
 | `graphics.template.apply` | Browse tab: drag or double-click | `template` (id, name or `.fcgt` path), `values` {control: value}, `time`, `track` |
 | `graphics.template.export` | Graphics ▸ Export As Motion Graphics Template… | `clip`, `name`, `category`, `description`, `controls` [{`layer`, `param`, `name`, `kind`, `min`, `max`}], `path` (default: the user folder), `embedFonts` |
 | `file.exportGraphicsTemplate` | File ▸ Export ▸ Motion Graphics Template… | as above |
-| `graphics.template.install` | Graphics ▸ Install Motion Graphics Template… | `path` (a `.fcgt`) |
+| `graphics.template.install` | Graphics ▸ Install Motion Graphics Template… | `path` (`.fcgt` or `.mogrt`, subject to reader availability) |
 | `graphics.template.remove` | Browse tab | `template` (user templates) |
 | `graphics.template.set` / `graphics.template.controls` | Essential Graphics ▸ Edit | `clip`, `control`, `value` / `values` |
 | `graphics.template.thumbnail` | (query) | `template`, `width`, `path` (PNG) |
@@ -257,7 +270,7 @@ User templates live in `<data dir>/Graphics Templates/`.
 **Essential Graphics panel.** *Browse* lists the built-in and user templates as cards with
 engine-rendered thumbnails, a search field and a category filter; click selects, double-click or
 Apply places the template at the playhead, dragging a card onto a video track places it there,
-Install… picks a `.fcgt`, Remove deletes a user template. *Edit* is the graphic editor; for a graphic
+Install… picks a `.fcgt` or `.mogrt`, Remove deletes a user template. *Edit* is the graphic editor; for a graphic
 made from a template it starts with **Template Properties** (one editor per control). With no layer
 selected it shows **Responsive Design – Time** (intro / outro, Roll with its options); with a layer
 selected, **Responsive Design – Position** (Pin To and the pinned edges). With characters selected

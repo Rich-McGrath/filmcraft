@@ -29,8 +29,8 @@
 //! - `resources.fonts` optionally embeds font files (base64) that the template needs; installing
 //!   the template registers them. Only embed fonts whose licence allows redistribution.
 //!
-//! FilmCraft never reads Adobe `.mogrt` files (or any other application's template format);
-//! [`GraphicsTemplate::from_bytes`] rejects ZIP archives with a message saying so.
+//! The engine routes `.mogrt` packages to a separate reader. The native JSON reader
+//! [`GraphicsTemplate::from_bytes`] rejects ZIP archives even when renamed to `.fcgt`.
 //!
 //! The built-in templates ([`builtin_templates`]) are original designs made for FilmCraft in code
 //! (no image, font or template files), under the project licence.
@@ -211,9 +211,7 @@ impl Default for GraphicsTemplate {
 /// Problems reading or validating a template.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum TemplateError {
-    #[error(
-        "this file is a ZIP archive (an Adobe .mogrt or another application's package?): FilmCraft does not read motion graphics templates from other applications, only its own .fcgt graphics templates"
-    )]
+    #[error("the .fcgt reader does not read ZIP archives. For a .mogrt package, keep its original extension.")]
     ForeignPackage,
     #[error("not a FilmCraft graphics template: {0}")]
     NotTemplate(String),

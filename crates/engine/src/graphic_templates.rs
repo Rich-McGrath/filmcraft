@@ -3,9 +3,8 @@
 //!
 //! - **Templates** (`graphics.template.*`): FilmCraft's own `.fcgt` format
 //!   ([`filmcraft_project::gtemplate`]). Built-in templates are original designs in code; user
-//!   templates live in `<data dir>/Graphics Templates/*.fcgt`. Export As Motion Graphics Template
-//!   makes one from a graphic clip with chosen editable properties; Install copies a `.fcgt` into
-//!   the user folder (Adobe `.mogrt` files are refused without being opened); Apply places a new
+//!   templates live in `<data dir>/Graphics Templates/`. Install routes `.mogrt` through the
+//!   package reader and preserves the original bytes. Export writes only `.fcgt`. Apply places a new
 //!   graphic clip; `graphics.template.set` edits a placed template's properties.
 //! - **Responsive design:** `graphics.setRoll` (roll / crawl options), `graphics.setResponsiveTime`
 //!   (protected intro / outro), `graphics.pin` (pin a layer's edges to another layer or the frame).
@@ -32,6 +31,8 @@ use serde_json::{Value, json};
 use crate::commands::{CommandSpec, always, bad, bool_p, f64_p, has_seq, merge_key_p, str_p, u64_p};
 use crate::graphics::{layer_effect_index, place_video_clip, set_props, target_clip};
 use crate::{EngineError, Result, Session};
+
+mod mogrt;
 
 type Run = fn(&mut Session, &Value) -> Result<Value>;
 type Enabled = fn(&Session) -> std::result::Result<(), String>;
@@ -72,21 +73,35 @@ pub struct LibraryEntry {
     pub template: GraphicsTemplate,
     /// None for built-in templates.
     pub path: Option<String>,
+    /// For packages, `template` is only a library card. Never instantiate it as an empty graphic.
+    package: Option<mogrt::Package>,
+}
+
+impl LibraryEntry {
+    pub fn browse_only(&self) -> bool {
+        self.package.is_some()
+    }
+
+    /// A missing package poster must not be mistaken for a rendered frame.
+    pub fn preview(&self, width: u32) -> Option<Arc<(u32, u32, Vec<u8>)>> {
+        match &self.package {
+            Some(package) => package.preview(width).map(Arc::new),
+            None => Some(thumbnail_cached(&self.template, width)),
+        }
+    }
 }
 
 /// Built-in and user templates (user files that fail to read are skipped).
 pub fn library(s: &Session) -> Vec<LibraryEntry> {
-    let mut v: Vec<LibraryEntry> = builtin_templates().into_iter().map(|t| LibraryEntry { template: t, path: None }).collect();
+    let mut v: Vec<LibraryEntry> = builtin_templates().into_iter().map(|t| LibraryEntry { template: t, path: None, package: None }).collect();
     if let Some(dir) = user_templates_dir(s)
         && let Some(Ok(mut names)) = s.services.list_dir(&dir.to_string_lossy())
     {
         names.sort();
-        for n in names.into_iter().filter(|n| n.to_ascii_lowercase().ends_with(&format!(".{TEMPLATE_EXTENSION}"))) {
+        for n in names.into_iter().filter(|n| is_mogrt(n) || n.to_ascii_lowercase().ends_with(&format!(".{TEMPLATE_EXTENSION}"))) {
             let path = dir.join(&n).to_string_lossy().to_string();
-            if let Ok(b) = s.services.read_file(&path)
-                && let Ok(t) = GraphicsTemplate::from_bytes(&b)
-            {
-                v.push(LibraryEntry { template: t, path: Some(path) });
+            if let Ok(entry) = read_entry(s, &path) {
+                v.push(entry);
             }
         }
     }
@@ -116,19 +131,29 @@ fn is_mogrt(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".mogrt")
 }
 
-const MOGRT: &str = "FilmCraft does not open Adobe .mogrt files (or other applications' template packages); it reads only its own .fcgt graphics templates";
-
-/// Find a template by id, name (case-insensitive) or `.fcgt` path.
-pub fn find_template(s: &Session, key: &str) -> Result<LibraryEntry> {
-    if is_mogrt(key) {
-        return Err(EngineError::Other(MOGRT.into()));
+fn read_entry(s: &Session, path: &str) -> Result<LibraryEntry> {
+    if is_mogrt(path) {
+        return mogrt::load(s, path).map(|(entry, _)| entry);
     }
-    if key.to_ascii_lowercase().ends_with(&format!(".{TEMPLATE_EXTENSION}")) || key.contains('/') || key.contains('\\') {
-        let b = s.services.read_file(key).map_err(|e| EngineError::Other(format!("{key}: {e}")))?;
-        let t = GraphicsTemplate::from_bytes(&b).map_err(|e| EngineError::Other(format!("{key}: {e}")))?;
-        return Ok(LibraryEntry { template: t, path: Some(key.to_string()) });
+    let b = s.services.read_file(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let template = GraphicsTemplate::from_bytes(&b).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    Ok(LibraryEntry { template, path: Some(path.to_string()), package: None })
+}
+
+/// Find a template by id, name (case-insensitive) or path.
+pub fn find_template(s: &Session, key: &str) -> Result<LibraryEntry> {
+    if is_mogrt(key) || key.to_ascii_lowercase().ends_with(&format!(".{TEMPLATE_EXTENSION}")) || key.contains('/') || key.contains('\\') {
+        return read_entry(s, key);
     }
     let lib = library(s);
+    // A native template can claim any id. The package namespace must only resolve
+    // to the content digest computed by the package reader, even after removal.
+    if key.starts_with("mogrt:") {
+        return lib
+            .into_iter()
+            .find(|e| e.package.is_some() && e.template.id == key)
+            .ok_or_else(|| bad("graphics.template", "No installed .mogrt matches this ID"));
+    }
     lib.iter()
         .find(|e| e.template.id == key)
         .or_else(|| lib.iter().find(|e| e.template.name.eq_ignore_ascii_case(key)))
@@ -157,6 +182,9 @@ fn control_json(c: &TemplateControl) -> Value {
 
 fn entry_json(e: &LibraryEntry) -> Value {
     let t = &e.template;
+    if let Some(package) = &e.package {
+        return package.json(e);
+    }
     json!({
         "id": t.id, "name": t.name, "category": t.category, "description": t.description, "author": t.author,
         "license": t.license, "tags": t.tags, "source": if e.path.is_some() { "user" } else { "builtin" }, "path": e.path,
@@ -338,6 +366,9 @@ fn apply_template(s: &mut Session, p: &Value) -> Result<Value> {
 fn place_template(s: &mut Session, p: &Value) -> Result<Value> {
     let key = str_p(p, "template").or_else(|| str_p(p, "id")).or_else(|| str_p(p, "name")).ok_or_else(|| bad("graphics.template.apply", "need `template`"))?;
     let entry = find_template(s, key)?;
+    if entry.browse_only() {
+        return Err(bad("graphics.template.apply", "This .mogrt is available for browsing only. Timeline placement is unsupported."));
+    }
     let t = entry.template;
     register_fonts(&t);
     let (w, h) = s.active_sequence().map(|q| (q.settings.width, q.settings.height)).ok_or(EngineError::NoSequence)?;
@@ -555,7 +586,7 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
 fn install_template(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("graphics.template.install", "need `path`"))?.to_string();
     if is_mogrt(&path) {
-        return Err(EngineError::Other(MOGRT.into()));
+        return mogrt::install(s, &path);
     }
     let b = s.services.read_file(&path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut t = GraphicsTemplate::from_bytes(&b).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
@@ -576,7 +607,10 @@ fn remove_template(s: &mut Session, p: &Value) -> Result<Value> {
     let key = str_p(p, "template").ok_or_else(|| bad("graphics.template.remove", "need `template`"))?;
     // Only an entry of the library is removed, and only when the key names exactly one: a template's
     // id is its document's own claim, so a duplicate or path-shaped id must not pick another file.
-    let lib = library(s);
+    let mut lib = library(s);
+    if key.starts_with("mogrt:") {
+        lib.retain(|e| e.package.is_some() && e.template.id == key);
+    }
     let mut hits: Vec<&LibraryEntry> = lib.iter().filter(|e| e.path.as_deref() == Some(key)).collect();
     if hits.is_empty() {
         hits = lib.iter().filter(|e| e.template.id == key).collect();
@@ -590,7 +624,7 @@ fn remove_template(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad("graphics.template.remove", format!("more than one library template is named `{key}`: remove it by its file path"))),
     };
     let path = e.path.ok_or_else(|| bad("graphics.template.remove", "built-in templates cannot be removed"))?;
-    std::fs::remove_file(&path).map_err(|x| EngineError::Other(format!("{path}: {x}")))?;
+    s.services.remove_file(&path).map_err(|x| EngineError::Other(format!("{path}: {x}")))?;
     library_changed(s);
     Ok(json!({"removed": e.template.id}))
 }
@@ -598,7 +632,11 @@ fn remove_template(s: &mut Session, p: &Value) -> Result<Value> {
 fn template_thumbnail(s: &mut Session, p: &Value) -> Result<Value> {
     let key = str_p(p, "template").ok_or_else(|| bad("graphics.template.thumbnail", "need `template`"))?;
     let e = find_template(s, key)?;
-    let (w, h, rgba) = thumbnail(&e.template, u64_p(p, "width").unwrap_or(320) as u32);
+    let width = u64_p(p, "width").unwrap_or(320).min(u64::from(MAX_THUMBNAIL_DIMENSION)) as u32;
+    let (w, h, rgba) = match &e.package {
+        Some(package) => package.preview(width).ok_or_else(|| bad("graphics.template.thumbnail", "No usable .mogrt poster"))?,
+        None => thumbnail(&e.template, width),
+    };
     let png = filmcraft_export::encode_png(rgba, w, h).map_err(|x| EngineError::Other(x.to_string()))?;
     if let Some(path) = str_p(p, "path") {
         s.services.write_file(path, &png).map_err(|x| EngineError::Other(format!("{path}: {x}")))?;
@@ -1274,7 +1312,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "graphics.template.install",
             "Install Motion Graphics Template…",
             G,
-            r#"{"path":str (a .fcgt file; Adobe .mogrt files are refused)}"#,
+            r#"{"path":str (.fcgt or .mogrt, subject to package reader availability)}"#,
             always,
             install_template,
         ),

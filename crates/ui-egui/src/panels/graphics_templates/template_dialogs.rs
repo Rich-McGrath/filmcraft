@@ -271,9 +271,8 @@ pub(crate) fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, param
     let empty = params.as_object().is_none_or(|m| m.is_empty());
     match id {
         "graphics.template.install" if params.get("path").is_none() => {
-            let request = craft::host::PickRequest::open("graphicsTemplate")
-                .title(tl!("FilmCraft Graphics Template"))
-                .filter(tl!("FilmCraft Graphics Template"), &["fcgt"]);
+            let request =
+                craft::host::PickRequest::open("graphicsTemplate").title(tl!("Graphics Template")).filter(tl!("Graphics Template"), &["fcgt", "mogrt"]);
             Some(app.pick(request, |app, picked| {
                 if let craft::host::Picked::Paths(paths) = picked
                     && let Some(path) = paths.first()

@@ -164,8 +164,51 @@ fn template_export_install_apply_round_trip() {
     assert!(s2.execute("graphics.template.list", json!({"source": "user"})).unwrap().as_array().unwrap().is_empty());
 }
 
+// The reader is stubbed for this branch only. This opaque input exercises library policy,
+// not archive recognition. FilmCraft #3453 and EffectCraft #1542 supersede blanket refusal.
+pub(super) const STUB_PACKAGE: &[u8] = b"opaque test input for the package reader";
+
 #[test]
-fn mogrt_files_are_never_read() {
+fn mogrt_install_preserves_the_package_and_browses_without_placing_a_blank_clip() {
+    let mut s = demo("gt-package");
+    let path = tmp_dir("gt-package-original").join("incoming.MOGRT");
+    std::fs::write(&path, STUB_PACKAGE).unwrap();
+    let (revision, _) = super::shared_library(&mut s);
+    let installed = s.execute("graphics.template.install", json!({"path": path})).unwrap();
+    assert_ne!(revision, super::shared_library(&mut s).0);
+    let dest = std::path::Path::new(installed["path"].as_str().unwrap());
+    assert_eq!(dest.parent(), super::user_templates_dir(&s).as_deref());
+    assert_eq!(std::fs::read(dest).unwrap(), STUB_PACKAGE);
+    assert!(s.execute("graphics.template.remove", json!({"template": path})).is_err());
+    assert!(path.exists());
+    s.execute("graphics.template.install", json!({"path": path})).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let cards = s.execute("graphics.template.list", json!({"source":"user","query":"card"})).unwrap();
+    assert_eq!(cards, json!([installed]));
+    assert_eq!(installed["seconds"], 7.5);
+    assert_eq!(installed["canApply"], false);
+    assert!(installed["issues"].as_array().unwrap().contains(&json!("UnknownControl")));
+    let key = json!({"template": installed["id"], "width": 80});
+    let thumbnail = s.execute("graphics.template.thumbnail", key.clone()).unwrap();
+    assert_eq!((thumbnail["width"].as_u64(), thumbnail["height"].as_u64()), (Some(80), Some(40)));
+    let png = filmcraft_project::gtemplate::base64_decode(thumbnail["pngBase64"].as_str().unwrap()).unwrap();
+    assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(0, 0).0, [255, 0, 0, 255]);
+    let before = s.history.undo.len();
+    assert!(s.execute("graphics.template.apply", key.clone()).is_err());
+    assert!(s.execute("graphics.template.apply", json!({"template":dest})).is_err());
+    assert_eq!(before, s.history.undo.len());
+    std::fs::write(dest, b"other content").unwrap();
+    let original = tmp_dir("gt-package-collision").join("again.mogrt");
+    std::fs::write(&original, STUB_PACKAGE).unwrap();
+    assert!(s.execute("graphics.template.install", json!({"path": original})).is_err());
+    assert_eq!(std::fs::read(dest).unwrap(), b"other content");
+    std::fs::write(dest, STUB_PACKAGE).unwrap();
+    s.execute("graphics.template.remove", key).unwrap();
+    assert!(!dest.exists());
+}
+
+#[test]
+fn malformed_packages_and_renamed_archives_are_refused_without_installation() {
     let mut s = demo("gt-mogrt");
     let d = tmp_dir("gt-mogrt-files");
     let m = d.join("fancy.mogrt");
@@ -177,6 +220,8 @@ fn mogrt_files_are_never_read() {
     std::fs::write(&z, b"PK\x03\x04whatever").unwrap();
     let e = s.execute("graphics.template.install", json!({"path": z.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("does not read"), "{e}");
+    assert!(s.execute("graphics.template.list", json!({"source":"user"})).unwrap().as_array().unwrap().is_empty());
+    assert!(!super::user_templates_dir(&s).unwrap().exists());
 }
 
 #[test]
