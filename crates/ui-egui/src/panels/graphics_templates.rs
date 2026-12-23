@@ -25,7 +25,7 @@ use craft::color_ui::ui::{ColorPopover, PickedColor};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, FieldLayout, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, FieldLayout, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _, announce};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -246,7 +246,16 @@ fn browse(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
             PresetEvent::Select { key, .. } => app.ui.gfx_templates.selected = Some(key),
             PresetEvent::Activate { key, .. } => {
                 app.ui.gfx_templates.selected = Some(key.clone());
-                apply = Some(key);
+                // Enter and double-click keep focus on the card when Apply is disabled.
+                if let Some(entry) = library.iter().find(|entry| entry.template.id == key) {
+                    if entry.browse_only() {
+                        let reason = tl!("Timeline placement is unsupported for this package.");
+                        app.ui.status = reason.to_string();
+                        announce(ui.ctx(), reason, Politeness::Polite);
+                    } else {
+                        apply = Some(key);
+                    }
+                }
             }
             PresetEvent::Selection(SelectionChange::Set(keys)) => app.ui.gfx_templates.selected = keys.last().cloned(),
             PresetEvent::Selection(SelectionChange::Clear) => app.ui.gfx_templates.selected = None,
