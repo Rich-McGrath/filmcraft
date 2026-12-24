@@ -273,3 +273,64 @@ fn package_cards_only_offer_placement_for_supported_graphics() {
         d.exec("graphics.template.remove", json!({"template":id}));
     }
 }
+
+#[test]
+fn reviewed_compositions_drop_edit_and_start_playback() {
+    let Some(mappings) = std::env::var_os("CRAFT_MOGRT_MAPPINGS").map(std::path::PathBuf::from) else { return };
+    let corpus = std::path::PathBuf::from(std::env::var_os("CRAFT_MOGRT").unwrap());
+    for (name, count) in [("01-lower-third", 4), ("03-font-test", 1), ("04-no-controls", 0)] {
+        let (mut d, files) = Driver::demo_with_files("mapped-compositions");
+        let file = format!("{name}.mogrt");
+        let path = corpus.join(&file);
+        let id = filmcraft_project::template_packages::package_id(&std::fs::read(&path).unwrap());
+        let hash = id.strip_prefix("mogrt:").unwrap();
+        assert!(include_str!("../../../engine/src/graphic_templates/local.tsv").lines().any(|row| row.split_once('\t') == Some((hash, file.as_str()))));
+        let dir = filmcraft_engine::graphic_templates::user_templates_dir(&d.app().session).unwrap().join("Mappings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = format!("{hash}.json");
+        std::fs::copy(mappings.join(&map), dir.join(&map)).unwrap();
+        d.ok("ui.set", json!({"workspace":"Captions and Graphics"}));
+        d.ok("ui.menu.invoke", json!({"id":"window.panel.EssentialGraphics"}));
+        d.ok("ui.set", json!({"gfxTemplates":{"tab":"browse","browser":{"filter":name}}}));
+        d.frames(3);
+        d.ok("ui.click", json!({"id":"gfxTemplates.install"}));
+        files.answer_next(craft::host::Picked::Paths(vec![path])).unwrap();
+        d.frames(4);
+        let key = format!("gfxTemplates.item.{id}");
+        d.ok("ui.drag", json!({"from":{"id":key},"to":{"id":"timeline.tracks","fx":0.85,"fy":0.08},"steps":16}));
+        d.frames(5);
+        let clips = d.clips_named(name);
+        assert_eq!(clips.len(), 1, "{name}");
+        let controls = d.ids("gfxTemplates.control.");
+        let values = d.exec("graphics.template.controls", json!({"clip":clips[0]}));
+        // Compound widgets also register child elements under the control key.
+        let authored = values["controls"].as_array().unwrap();
+        assert_eq!(authored.len(), count, "{name}");
+        let mut roots: Vec<_> = controls.iter().filter(|key| key.matches('.').count() == 2).cloned().collect();
+        let mut expected: Vec<_> = authored.iter().map(|c| format!("gfxTemplates.control.{}", c["id"].as_str().unwrap())).collect();
+        roots.sort();
+        expected.sort();
+        assert_eq!(roots, expected, "{name}: {controls:?}");
+        if count > 0 {
+            let text_id = values["controls"][0]["id"].as_str().unwrap();
+            d.ok("ui.click", json!({"id":format!("gfxTemplates.control.{text_id}")}));
+            d.ok("ui.key", json!({"key":"Cmd+A"}));
+            d.ok("ui.type", json!({"text":"Local edit"}));
+            d.frames(3);
+            let edited = d.exec("graphics.template.controls", json!({"clip":clips[0]}));
+            assert_eq!(edited["controls"][0]["value"], "Local edit");
+            d.ok("ui.key", json!({"key":"Enter"}));
+        }
+        let q = d.exec("sequence.inspect", json!({}));
+        let start = q["video"].as_array().unwrap().iter().flat_map(|v| v["items"].as_array().unwrap()).find(|it| it["clip"] == clips[0]).unwrap()["start"]
+            .as_i64()
+            .unwrap();
+        // Target the program monitor even when a text field has keyboard focus.
+        d.exec("playhead.set", json!({"time":start}));
+        d.ok("ui.menu.invoke", json!({"id":"playback.toggle","params":{"monitor":"program"}}));
+        assert!(d.app().playback.playing, "{name}");
+        d.frames(4);
+        d.ok("ui.menu.invoke", json!({"id":"playback.toggle","params":{"monitor":"program"}}));
+        assert!(!d.app().playback.playing, "{name}");
+    }
+}
