@@ -251,6 +251,8 @@ fn mogrt_aep_reports_groups_and_font_references_without_faking_placement() {
         let card = s.execute("graphics.template.install", json!({"path":path})).unwrap();
         assert_eq!(card["canApply"], false);
         assert_eq!(card["fonts"], json!(["SourceCodePro-Bold"]));
+        assert_eq!(card["embeddedFonts"], json!([]));
+        assert_eq!(card["fontsRegistered"], 0);
         assert_eq!(card["controls"][0]["font"]["face"], card["fonts"][0]);
         if name.starts_with("01") {
             assert_eq!(card["items"][0]["name"], "Identity");

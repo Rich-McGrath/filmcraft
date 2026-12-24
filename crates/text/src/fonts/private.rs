@@ -23,7 +23,7 @@ impl PrivateFonts {
             let (Some(names), None) = (names.next(), names.next()) else { continue };
             // Global indices grow up. Private indices grow down and are never
             // recycled since outlines and glyph masks are cached by FaceId.
-            let Ok(id) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| (v > usize::MAX / 2).then_some(v - 1)) else { break };
+            let Ok(id) = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| (v > usize::MAX / 2).then_some(v - 1)) else { break };
             let info = info_from(names, FaceData::Shared(Arc::new(bytes.to_vec())), "template");
             let face = Arc::new(Face { id, info, bytes: OnceLock::new(), shaper: OnceLock::new() });
             if face.font().is_some() {
