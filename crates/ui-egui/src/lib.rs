@@ -103,6 +103,8 @@ mod app;
 mod audio;
 mod gpu;
 mod hooks;
+#[cfg(windows)]
+mod live_titles;
 
 use audio::shuttle_mix_rate;
 pub use audio::{AUDIO_RETRY_S, AUDIO_STALL_S, playback_mix};
@@ -210,6 +212,8 @@ pub enum ControlNotice {
 }
 
 pub struct FilmcraftApp {
+    #[cfg(windows)]
+    live_titles: live_titles::Live,
     pub session: Session,
     /// Help's practice script and its private example monitor while Lined Script shows Help (#5364).
     pub(crate) script_practice: Option<panels::script::Practice>,

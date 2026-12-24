@@ -359,6 +359,10 @@ pub(crate) fn template_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip:
         .show(ui, |ui, _| {
             super::graphics::section_rows(ui, |ui| {
                 Text::new(tlf!("Template: {name}", name = link.name)).role(craft::ui::style::TypeRole::Caption).shade(Shade::Faint).show(ui);
+                #[cfg(windows)]
+                if let Some(note) = &app.live_titles.notice {
+                    Text::new(note.clone()).role(craft::ui::style::TypeRole::Caption).show(ui);
+                }
                 for control in &link.controls {
                     let Some(effect) =
                         it.effects.iter().find(|effect| graphic::is_layer(effect) && filmcraft_project::gtemplate::layer_uid(effect) == control.layer)

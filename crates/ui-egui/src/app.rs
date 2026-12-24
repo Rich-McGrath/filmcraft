@@ -47,6 +47,8 @@ impl FilmcraftApp {
         Self {
             session,
             script_practice: None,
+            #[cfg(windows)]
+            live_titles: Default::default(),
             fired: Vec::new(),
             cut_chords: [false; 2],
             edit_marks: Default::default(),
@@ -564,6 +566,8 @@ impl eframe::App for FilmcraftApp {
     /// Eframe's hidden logic callback: run the logic pass. The root window's close path runs last.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.logic_inner(ctx);
+        #[cfg(windows)]
+        crate::live_titles::poll(self, ctx);
         crate::framework::close_path(ctx, self);
     }
 
