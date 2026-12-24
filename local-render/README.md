@@ -24,6 +24,12 @@ The session keeps 32 recent request records. It rechecks file sizes and modifica
 
 For the private desktop benchmark, run stack14.py with the case, run group, executable basename, quoted test text and number of passes. Use fresh with new text to exercise both Adobe hosts. Run duplicate with an extra reuse argument after fresh in the same group to check independent edits against known movies. The pp and ae cases each place two titles, mixed places four, and heavy repeats those four on eight tracks. Use a new group for each comparison. Results include a saved timeline, a program frame, times from first placement through observed movie links, playback counters and decoder statistics. Timing includes polling and excludes installation. Close unrelated workloads for meaningful comparisons.
 
+## Wave 15 full-resolution playback
+
+Run stack15.py against private saved Wave14/Final timelines. Supply the case (heavy, mixed, pp or ae), result group, local executable basename, number of load workers and passes. Use zero workers for idle tests. The load option creates short-lived CPU-intensive Python processes, capped at 18 and leaving at least two logical processors free of synthetic workers. Run only on an authorized test machine. Each worker exits after 110 seconds at most and the driver stops its own workers at teardown.
+
+The driver checks movie names, Full resolution, 1.0 scale and draft status. Windows GetSystemTimes measures system-wide busy time during playback. Compare counts with timeline length and elapsed time. A pass should show every frame at normal speed. Monitor counters do not measure physical display scanout. Worker load and sample timing can vary.
+
 ## Evidence
 
 Only original T2 and Style11 examples were used for format development. The temporary text writer uses the single-run string pointer and length, record size and binary object reference length observed in these examples. The bundled titles were private compatibility inputs only. Panel APIs are documented in Adobe's public [Premiere UXP reference](https://developer.adobe.com/premiere/uxp/).
