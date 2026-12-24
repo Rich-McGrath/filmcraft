@@ -30,6 +30,16 @@ Run stack15.py against private saved Wave14/Final timelines. Supply the case (he
 
 The driver checks movie names, Full resolution, 1.0 scale and draft status. Windows GetSystemTimes measures system-wide busy time during playback. Compare counts with timeline length and elapsed time. A pass should show every frame at normal speed. Monitor counters do not measure physical display scanout. Worker load and sample timing can vary.
 
+## Wave 16 UHD playback
+
+The private Windows build sets FILMCRAFT_STACK_CACHE_MIB to 7680 at compile time. Omit the variable to disable this optional feature on other machines. Budget for full RGBA8 output surfaces in addition to the application's working textures and the Adobe processes. One 3840 × 2160 output uses 33,177,600 bytes. This build can hold up to 242 frames, about eight seconds at 30 fps. The cap is per FilmCraft instance.
+
+With GPU compositing, select Full playback resolution and press Play at 1× where at least two live templates overlap. If the remaining timeline fits, the monitor prepares a full-size GPU composite for each frame before starting transport and audio. Watch the preparation count in the status bar. Playback starts from the prepared textures, retaining the real audio clock. An edit that advances the render revision invalidates the preview. The cache expires after 60 seconds of stopped inactivity on the next UI pass. Longer ranges, alternate resolutions and export use the ordinary path. Movie files on disk and title controls remain independent.
+
+The private harness needs prepare16.py and stack16.py alongside the configured workers, existing authorized installed titles and the engine multicam test recording in Wave16/recorder.wav. No project, audio or title asset is included. Prepare heavy, mixed, pp and ae under Projects. The playback script takes case, result group, local executable name, unique background text and pass count 2. It trims and attenuates the audio test fixture, links it to A1, saves a local project and requests Full resolution. The first pass builds the cache. The second launches fresh edits from a separate FilmCraft session and waits for both Adobe workers before starting playback. Use idle for a control. The optional pp relink mode reuses the original First-heavy run with Mountain View.
+
+The test records program frame counters, number of cached frames, actual signal callbacks, missing audio frames, audio clock selection, elapsed time and Adobe worker timestamps. Counts measure software presentation and audio-buffer delivery. Physical display and speaker output are outside the instrumentation.
+
 ## Evidence
 
 Only original T2 and Style11 examples were used for format development. The temporary text writer uses the single-run string pointer and length, record size and binary object reference length observed in these examples. The bundled titles were private compatibility inputs only. Panel APIs are documented in Adobe's public [Premiere UXP reference](https://developer.adobe.com/premiere/uxp/).
