@@ -24,6 +24,7 @@ pub(crate) struct Stack {
     reuse: reuse::Reuse,
     streaming: bool,
     recovering: Option<Instant>,
+    catching_up: bool,
     pub(crate) max_lag: i64,
     repaint: Option<Instant>,
     slow: Option<Instant>,
@@ -38,10 +39,25 @@ fn fits(frames: i64, width: u32, height: u32, mib: u64) -> bool {
     frames > 0 && bytes > 0 && bytes.saturating_mul(4).saturating_mul(frames as u64) <= mib.min(7680) * 1024 * 1024
 }
 
+fn within_recovery(since: &mut Option<Instant>, lag: i64, fps: f64, now: Instant) -> bool {
+    // Only time the excursion outside normal (100 ms) recovery.
+    // A one-frame backlog at the end of a stall is still safe to
+    // present, even if the first delayed refresh was a while ago.
+    if lag <= (fps * 0.1).floor() as i64 {
+        *since = None;
+    } else if now.duration_since(*since.get_or_insert(now)).as_millis() > 250 {
+        *since = None;
+        return false;
+    }
+
+    true
+}
+
 impl Stack {
     // Catch up only with committed pictures. Give a brief stall a bounded
     // recovery window, without shifting the clock or queuing work indefinitely.
     pub(crate) fn recover(&mut self, key: FrameKey, lag: i64, fps: f64) -> bool {
+        self.catching_up = false;
         if lag < 1 || !self.ready(key) {
             self.recovering = None;
             return false;
@@ -52,11 +68,10 @@ impl Stack {
             return false;
         }
         if self.on_disk() {
-            let began = self.recovering.get_or_insert_with(Instant::now);
-            if began.elapsed().as_millis() > 250 {
-                self.recovering = None;
+            if !within_recovery(&mut self.recovering, lag, fps, Instant::now()) {
                 return false;
             }
+            self.catching_up = true;
             self.max_lag = self.max_lag.max(lag);
         }
         true
@@ -71,7 +86,7 @@ impl Stack {
         }
         self.repaint = Some(now);
         let delay = if self.slow.is_some_and(|t| t.elapsed().as_millis() < 750) { 460 } else { 320 };
-        preroll || (self.recovering.is_none() && self.count() == self.committed() && self.progress.is_none_or(|t| t.elapsed().as_millis() >= delay))
+        preroll || (!self.catching_up && self.count() == self.committed() && self.progress.is_none_or(|t| t.elapsed().as_millis() >= delay))
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -142,6 +157,7 @@ impl FilmcraftApp {
             if !self.playback.playing {
                 c.preparing = false;
                 c.recovering = None;
+                c.catching_up = false;
             }
         }
     }
@@ -357,6 +373,17 @@ impl FilmcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn returning_to_normal_lag_resets_the_extended_window() {
+        let now = Instant::now();
+        let later = now + std::time::Duration::from_millis(251);
+        let mut since = None;
+        assert!(within_recovery(&mut since, 4, 30.0, now));
+        assert!(within_recovery(&mut since, 2, 30.0, later));
+        assert!(since.is_none());
+        assert!(within_recovery(&mut since, 4, 30.0, now));
+        assert!(!within_recovery(&mut since, 4, 30.0, later));
+    }
     #[test]
     fn bounded_uhd_storage() {
         assert!(fits(240, 3840, 2160, 7680));
