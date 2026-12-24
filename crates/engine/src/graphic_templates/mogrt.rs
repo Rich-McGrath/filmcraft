@@ -1,5 +1,5 @@
 //! Library policy for FilmCraft #3453 and EffectCraft #1542.
-//! Only craft-mogrt interprets the package. A poster is for browsing, never playback.
+//! Only craft-mogrt interprets the package. A poster never replaces a rendered frame.
 
 use std::io::{Cursor, ErrorKind};
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::{LibraryEntry, entry_json, library_changed, thumbnail_dimensions, user_templates_dir};
 use crate::{EngineError, Result, Session};
 
+mod fit;
 pub(super) mod mapping;
 pub(super) mod stage;
 
@@ -86,6 +87,12 @@ fn item_json(item: &Item) -> Value {
 }
 
 impl Package {
+    pub(super) fn adjust_title(&mut self, t: &mut GraphicsTemplate) {
+        if self.issues.iter().any(|v| v == "RecoveredTextOnly") && !self.issues.iter().any(|v| v == "StaticTextPlacement") && fit::fit(t, self).is_some() {
+            self.issues.push("EstimatedTextLayout".into());
+            self.warnings.push("Single-line text size, position and fill estimated from the library reference.".into());
+        }
+    }
     pub(super) fn preview(&self, width: u32) -> Option<(u32, u32, Vec<u8>)> {
         let image = self.poster.as_deref()?;
         let (w, h) = thumbnail_dimensions([image.width(), image.height()], width);
@@ -109,6 +116,14 @@ impl Package {
     }
 }
 
+// Container warnings alone do not rule out a well-formed T2-style graphic.
+// Unknown controls, ambiguous projects and incomplete diagnostics still do.
+pub(super) fn premiere_candidate(report: &craft_mogrt::ReadReport) -> bool {
+    use craft_mogrt::IssueCode as I;
+    report.omitted == 0
+        && report.issues.iter().all(|i| matches!(i.code, I::LegacyVersion | I::UnknownMember | I::ExternalFont | I::MissingPreview | I::LocaleFallback))
+}
+
 // T2 supplies one visible text field and one text layer. Match only a
 // unique exact default, never a guessed layer label or arbitrary ordering.
 fn native(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
@@ -119,21 +134,24 @@ fn native(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Opti
     }
     let layers = graphic.layers.into_iter().map(NativeLayer::try_from).collect::<std::result::Result<Vec<_>, _>>().ok()?;
     let mut result = native_graphic(NativeGraphicInput { id: id.to_owned(), name: source.name.clone(), canvas, duration, layers }).ok()?;
-    let mut properties = source.items.iter().filter(|item| !item.hidden && matches!(item.role, Role::Editable { .. }));
-    match (properties.next(), result.template.controls.as_mut_slice()) {
-        (None, []) => {}
-        (Some(item), [control]) if properties.next().is_none() => {
-            let Role::Editable { default: DefaultValue::Text(text), .. } = &item.role else { return None };
-            let layer = result.template.layers.iter().find(|layer| super::layer_uid(layer) == control.layer)?;
-            let super::ParamValue::Text(actual) = layer.params.get("text")?.value_at(Tick::ZERO) else { return None };
-            if actual != *text {
-                return None;
-            }
-            control.id.clone_from(&item.id);
-            control.name.clone_from(&item.label);
-        }
-        _ => return None,
+    let fields: Vec<_> = source.items.iter().filter(|item| !item.hidden && matches!(item.role, Role::Editable { .. })).collect();
+    if fields.len() != result.template.controls.len() {
+        return None;
     }
+    // Bind each exposed value once. Component order and display labels are
+    // independent of published IDs (T2), so neither can resolve duplicates.
+    for control in &mut result.template.controls {
+        let layer = result.template.layers.iter().find(|layer| super::layer_uid(layer) == control.layer)?;
+        let super::ParamValue::Text(actual) = layer.params.get("text")?.value_at(Tick::ZERO) else { return None };
+        let mut candidates = fields.iter().filter(|item| matches!(&item.role,Role::Editable{default:DefaultValue::Text(text),..} if *text==actual));
+        let item = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        control.id.clone_from(&item.id);
+        control.name.clone_from(&item.label);
+    }
+    result.template.validate().ok()?;
     Some(result)
 }
 
@@ -168,7 +186,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let id = package_id(&bytes);
     let canvas = source.frame.as_ref().map(|f| [f.width, f.height]).unwrap_or_default();
     let mapped = match source.kind {
-        Kind::Premiere if !report.partial => duration.and_then(|d| native(source, &id, d, canvas)),
+        Kind::Premiere if premiere_candidate(&report) => duration.and_then(|d| native(source, &id, d, canvas)),
         Kind::AfterEffects => duration.and_then(|d| match craft_mogrt::composition::decode(&report) {
             Ok(comp) => mapping::resolve(source, comp, &id, d, canvas),
             Err(reason) => {
@@ -196,7 +214,10 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let (template, warnings) = if let Some(v) = live {
         issues.push("AfterEffectsRender".into());
         (v.template, v.warnings)
-    } else if let Some(recovered) = recovered {
+    } else if let Some((recovered, placements)) = recovered {
+        if placements > 0 {
+            issues.push("StaticTextPlacement".into());
+        }
         issues.push("RecoveredTextOnly".into());
         (recovered.template, recovered.warnings)
     } else if let Some(mapped) = mapped {

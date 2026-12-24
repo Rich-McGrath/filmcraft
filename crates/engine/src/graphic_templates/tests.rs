@@ -1021,7 +1021,8 @@ fn ae_collections_use_installed_bytes_and_keep_repeat_installs_idempotent() {
 fn legacy_title_recovery_uses_only_visible_published_premiere_text() {
     let Some(bytes) = local_template("02-native-graphic.mogrt") else { return };
     let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
-    let recover = |src: &craft_mogrt::Template| super::mogrt::mapping::titles(src, "legacy", Tick::from_seconds_f64(2.), [1920, 1080]);
+    let recover =
+        |src: &craft_mogrt::Template| super::mogrt::mapping::titles(src, "legacy", Tick::from_seconds_f64(2.), [1920, 1080]).map(|(graphic, _)| graphic);
     let title = recover(&source).unwrap();
     assert_eq!(title.template.layers.len(), 1);
     assert_eq!(title.template.controls.iter().filter(|v| v.kind.name() == "text").count(), 1);
@@ -1029,4 +1030,21 @@ fn legacy_title_recovery_uses_only_visible_published_premiere_text() {
         i.hidden = true;
     }
     assert!(recover(&source).is_none());
+}
+
+#[test]
+fn premiere_container_warnings_and_unverified_controls_are_distinct() {
+    let Some(bytes) = local_template("02-native-graphic.mogrt") else { return };
+    let mut report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    report.partial = true;
+    let diagnostic = report.issues.first_mut().unwrap();
+    diagnostic.code = craft_mogrt::IssueCode::LegacyVersion;
+    assert!(super::mogrt::premiere_candidate(&report));
+    report.issues.first_mut().unwrap().code = craft_mogrt::IssueCode::UnknownMember;
+    assert!(super::mogrt::premiere_candidate(&report));
+    report.omitted = 1;
+    assert!(!super::mogrt::premiere_candidate(&report));
+    report.omitted = 0;
+    report.issues.first_mut().unwrap().code = craft_mogrt::IssueCode::UnknownControl;
+    assert!(!super::mogrt::premiere_candidate(&report));
 }

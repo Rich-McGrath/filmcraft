@@ -682,6 +682,21 @@ fn resolve_with(family: &str, style: &str, scanned: bool, scan: impl FnOnce()) -
 fn resolve_in(family: &str, style: &str) -> Option<(Resolved, bool)> {
     let faces = all_faces();
     let fam: Vec<&Arc<Face>> = faces.iter().filter(|f| f.info.family.eq_ignore_ascii_case(family)).collect();
+    // Imported graphics can store a PostScript reference rather than a
+    // family. Only accept an unambiguous family-style pair (T2).
+    if fam.is_empty()
+        && style.eq_ignore_ascii_case("Regular")
+        && let Some((name, weight)) = family.rsplit_once('-')
+    {
+        let compact =
+            |a: &str, b: &str| a.bytes().filter(|v| !v.is_ascii_whitespace()).map(|v| v.to_ascii_lowercase()).eq(b.bytes().map(|v| v.to_ascii_lowercase()));
+        let mut found = faces.iter().filter(|f| compact(&f.info.family, name) && compact(&f.info.style, weight));
+        if let Some(f) = found.next()
+            && found.next().is_none()
+        {
+            return Some((Resolved { face: f.id, synth_bold: false, synth_italic: false, missing: false }, true));
+        }
+    }
     if fam.is_empty() {
         return None;
     }
@@ -904,6 +919,14 @@ mod tests {
         assert!(f.data().is_some());
         assert!(f.bytes.get().is_some());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resolve_postscript_family_and_weight() {
+        let (bold, exact) = resolve_in("Inter-Bold", "Regular").unwrap();
+        assert!(exact);
+        assert_eq!(bold.face, resolve_in("Inter", "Bold").unwrap().0.face);
+        assert!(resolve_in("Inter-Invented", "Regular").is_none());
     }
 
     #[test]

@@ -25,7 +25,7 @@ impl FilmcraftApp {
                 it.enabled
                     && it.start <= self.session.playhead()
                     && self.session.playhead() < it.end()
-                    && filmcraft_engine::graphic_templates::live_id(it).is_some()
+                    && it.graphic.as_ref().and_then(|m| m.template.as_ref()).is_some_and(|v| v.id.starts_with("mogrt:"))
             })
             && let Some(previous) = self.program_shown
             && previous.frame == current

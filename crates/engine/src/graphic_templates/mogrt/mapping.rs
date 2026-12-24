@@ -133,7 +133,7 @@ fn font_controls(controls: &mut Vec<TemplateControl>, item: &craft_mogrt::Item, 
 
 /// Recover visible source text as independent native titles. Never infer a
 /// connection between an unbound effect and a title or play a preview movie.
-pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
+pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<(NativeGraphic, usize)> {
     if !matches!(source.project, Some(craft_mogrt::Project::Aep { .. } | craft_mogrt::Project::Prproj { .. })) || duration <= Tick::ZERO || canvas.contains(&0)
     {
         return None;
@@ -149,6 +149,11 @@ pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration
     if fields.is_empty() || fields.len() > 24 || fields.iter().any(|(_, v, _)| v.len() > 4096) {
         return None;
     }
+    let placements = match &source.project {
+        Some(craft_mogrt::Project::Prproj { bytes }) => craft_prproj::read_text_placements(bytes, canvas).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut placed = 0;
     let [w, h] = canvas.map(f64::from);
     let line = h * 0.72 / fields.len() as f64;
     let mut layers = vec![];
@@ -166,6 +171,34 @@ pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration
         set(&mut l, "align", V::Choice(1));
         if let Some(face) = style.as_ref().and_then(|s| s.face.as_ref()) {
             set(&mut l, "font", V::Text(face.clone()))
+        }
+        let mut matches = placements.iter().filter_map(|layer| {
+            let craft_prproj::GraphicContent::Text { text, face } = &layer.content else { return None };
+            (text == *value).then_some((layer, face))
+        });
+        if let Some((layer, face)) = matches.next()
+            && matches.next().is_none()
+            && fields.iter().filter(|(_, s, _)| s == value).count() == 1
+        {
+            placed += 1;
+            let [x, y] = layer.position;
+            set(&mut l, "position", V::Vec2(Vec2::new(x, y)));
+            set(&mut l, "scale", V::Float(layer.scale));
+            set(&mut l, "align", V::Choice(0));
+            set(&mut l, "size", V::Float(style.as_ref().and_then(|s| s.size_px).unwrap_or(100.)));
+            if let Some(appearance) = layer.text_style {
+                let [r, g, b] = appearance.fill.map(|v| f32::from(v) / 255.);
+                set(&mut l, "size", V::Float(f64::from(appearance.size)));
+                set(&mut l, "align", V::Choice(appearance.alignment));
+                set(&mut l, "fill_color", V::Color([r, g, b, 1.]));
+            }
+            if !face.is_empty() {
+                set(&mut l, "font", V::Text(face.clone()));
+            }
+        } else if style.as_ref().and_then(|s| s.face.as_ref()).is_none()
+            && let [face] = source.fonts.as_slice()
+        {
+            set(&mut l, "font", V::Text(face.clone()));
         }
         layers.push(l);
     }
@@ -187,10 +220,13 @@ pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration
     }
     let template = GraphicsTemplate { id: id.into(), name: source.name.clone(), canvas, duration, layers, controls, ..Default::default() };
     template.validate().ok()?;
-    Some(NativeGraphic {
-        template,
-        warnings: vec!["Text only. Recovered title layers with FilmCraft controls. Original layout, animation, effects and media are unavailable.".into()],
-    })
+    Some((
+        NativeGraphic {
+            template,
+            warnings: vec![format!("Text only. Matched {placed} static text placements. Styling may differ. Animation, effects and media are unavailable.")],
+        },
+        placed,
+    ))
 }
 /// A live title has a single control carrier, never a poster or preview movie.
 /// Real controls remain on this clip after a rendered source is linked.

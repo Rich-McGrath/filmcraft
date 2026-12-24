@@ -31,6 +31,8 @@ pub struct NativeLayer {
     pub position: [f64; 2],
     pub scale: f64,
     pub content: NativeContent,
+    #[serde(default)]
+    pub text_style: Option<craft_prproj::TextAppearance>,
 }
 
 impl TryFrom<craft_prproj::GraphicLayer> for NativeLayer {
@@ -42,7 +44,7 @@ impl TryFrom<craft_prproj::GraphicLayer> for NativeLayer {
             GraphicContent::Rectangle { size, rgb } => NativeContent::Rectangle { size, rgb },
             _ => return Err(invalid()),
         };
-        Ok(Self { label: raw.label, position: raw.position, scale: raw.scale, content })
+        Ok(Self { label: raw.label, position: raw.position, scale: raw.scale, content, text_style: raw.text_style })
     }
 }
 
@@ -77,9 +79,17 @@ fn convert(layer: NativeLayer) -> Result<EffectInstance> {
     let pos = Vec2::new(x, y);
     let mut result = match layer.content {
         NativeContent::Text { text, face } => {
-            // T2's observed default. The shared reader cannot yet recover
-            // arbitrary run size and fill, so report the approximation below.
+            // T2 default for records without verified styling.
             let mut result = new_text_layer(&text, pos, 100.0);
+            if let Some(style) = layer.text_style {
+                if !(1.0..=2000.).contains(&style.size) || style.alignment > 2 {
+                    return Err(invalid());
+                }
+                let [r, g, b] = style.fill.map(|v| f32::from(v) / 255.);
+                set(&mut result, "size", ParamValue::Float(f64::from(style.size)));
+                set(&mut result, "align", ParamValue::Choice(style.alignment));
+                set(&mut result, "fill_color", ParamValue::Color([r, g, b, 1.]));
+            }
             if !face.is_empty() {
                 set(&mut result, "font", ParamValue::Text(face));
             }
@@ -126,7 +136,7 @@ pub fn native_graphic(input: NativeGraphicInput) -> Result<NativeGraphic> {
         }
     }
     if !controls.is_empty() {
-        warnings.push("Text uses a default size and fill. Font substitution and text layout may change its appearance.".into());
+        warnings.push("Unsupported runs use defaults. Font substitution and text layout may change appearance.".into());
     }
     warnings.push("Only static text and solid rectangles are supported. Strokes, shadows and additional styling are omitted.".into());
     let template = GraphicsTemplate { id: input.id, name: input.name, canvas: input.canvas, duration: input.duration, layers, controls, ..Default::default() };
@@ -148,12 +158,14 @@ mod tests {
             duration: Tick(42),
             layers: vec![
                 NativeLayer {
+                    text_style: None,
                     label: "Box".into(),
                     position: [100.0, 150.0],
                     scale: 40.0,
                     content: NativeContent::Rectangle { size: [60., 30.], rgb: [255, 128, 0] },
                 },
                 NativeLayer {
+                    text_style: Some(craft_prproj::TextAppearance { size: 72., alignment: 1, fill: [192, 64, 32] }),
                     label: "Title".into(),
                     position: [40.0, 30.0],
                     scale: 100.0,
@@ -172,7 +184,10 @@ mod tests {
         assert_eq!(link.controls[0].layer, layer_uid(&first[0]));
         set(&mut first[0], "text", ParamValue::Text("changed".into()));
         let text = eval_layer(&second[0], Tick::ZERO, frame).unwrap();
+        assert_eq!(text.appearance.fill, Some([192. / 255., 64. / 255., 32. / 255., 1.]));
         let LayerContent::Text(text) = text.content else { panic!("text must paint first") };
+        assert_eq!(text.size, 72.);
+        assert_eq!(text.align, 1);
         assert_eq!(text.text, "a  /  b");
         let rect = eval_layer(&second[1], Tick::ZERO, frame).unwrap();
         assert_eq!(rect.transform.position, Vec2::new(200., 300.));

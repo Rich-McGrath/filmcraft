@@ -377,7 +377,10 @@ fn apply_template(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn place_template(s: &mut Session, p: &Value) -> Result<Value> {
     let key = str_p(p, "template").or_else(|| str_p(p, "id")).or_else(|| str_p(p, "name")).ok_or_else(|| bad("graphics.template.apply", "need `template`"))?;
-    let entry = find_template(s, key)?;
+    let mut entry = find_template(s, key)?;
+    if let Some(package) = entry.package.as_mut() {
+        package.adjust_title(&mut entry.template);
+    }
     if entry.browse_only() {
         return Err(bad("graphics.template.apply", "This .mogrt is available for browsing only. Timeline placement is unsupported."));
     }
