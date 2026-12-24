@@ -119,6 +119,7 @@ fn appearance() -> Vec<ParamDef> {
         fl("background_size", "Background Size", 12.0, (0.0, 1000.0), (0.0, 100.0), "", A),
         fl("background_radius", "Background Corner Radius", 0.0, (0.0, 1000.0), (0.0, 100.0), "", A),
         bo("shadow", "Shadow", false, A),
+        bo("shadow_only", "Shadow Only", false, A),
         co("shadow_color", "Shadow Color", [0.0, 0.0, 0.0, 1.0], A),
         fl("shadow_opacity", "Shadow Opacity", 75.0, (0.0, 100.0), (0.0, 100.0), "%", A),
         p("shadow_angle", "Shadow Angle", ParamKind::Angle, ParamValue::Float(135.0), true, A),
@@ -253,6 +254,7 @@ impl StrokeStyle {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shadow {
+    pub only: bool,
     /// Colour with opacity in alpha.
     pub color: [f32; 4],
     /// Offset in layer pixels (from angle and distance; 135° casts down-right).
@@ -433,7 +435,13 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
         let d = val(e, "shadow_distance", t).as_f64().unwrap_or(0.0);
         let d = if d.is_finite() { d.clamp(0.0, f64::from(MAX_SHADOW_PX)) as f32 } else { 0.0 };
         let extent = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, MAX_SHADOW_PX) };
-        Shadow { color: c, offset: (a.cos() * d, a.sin() * d), size: extent(ff(e, "shadow_size", t)), blur: extent(ff(e, "shadow_blur", t)) }
+        Shadow {
+            only: bb(e, "shadow_only", t),
+            color: c,
+            offset: (a.cos() * d, a.sin() * d),
+            size: extent(ff(e, "shadow_size", t)),
+            blur: extent(ff(e, "shadow_blur", t)),
+        }
     });
     let pos = vv(e, "position", t);
     let position = if pos.x.is_nan() || pos.y.is_nan() { Vec2::new(frame.0 as f64 / 2.0, frame.1 as f64 / 2.0) } else { pos };

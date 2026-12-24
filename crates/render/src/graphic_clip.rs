@@ -507,6 +507,13 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
         let u = mask::offset(&u, shadow_dev.0.round() as i32, shadow_dev.1.round() as i32);
         let u = mask::blur(&u, sh.blur * s / 3.0);
         over_mask(&mut px, &u, premul_linear(sh.color));
+        if sh.only {
+            let opacity = spec.transform.opacity;
+            if opacity < 1.0 {
+                px.iter_mut().for_each(|v| *v *= opacity);
+            }
+            return Some(LayerRaster { x: x0, y: y0, img: Image { w, h, px } });
+        }
     }
     if let Some((bm, c)) = &bg {
         over_mask(&mut px, bm, premul_linear(*c));
