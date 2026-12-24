@@ -1,0 +1,20 @@
+const vm=require("vm"),assert=require("assert"),fs=require("fs");
+const code=fs.readFileSync(__dirname+"/Panel/main.js","utf8");
+async function check(opts){
+ const log=[],files={},dom={connect:{},stop:{},status:{}};
+ let tick,value="Hello";
+ const param={displayName:'Caption',getStartValue:()=>({value}),isTimeVarying:()=>false,createKeyframe:v=>v,createSetValueAction:v=>()=>{value=v}};
+ const clip={getComponentChain:()=>({getComponentCount:()=>1,getComponentAtIndex:()=>({getParamCount:()=>opts.missing?0:1,getParam:()=>param})})};
+ const editor={insertMogrtFromPath:()=>{log.push("insert");return [clip]},createRemoveItemsAction:()=>()=>log.push("cleanup")};
+ const proj={path:"Q:/Wave12/FilmCraftRender.prproj",lockedAccess:f=>f(),getActiveSequence:()=>({getVideoTrack:()=>({getTrackItems:()=>log.includes("cleanup")?[]:[clip]}),name:"FilmCraftRender",getEndTime:()=>({seconds:opts.full?1:log.includes("insert")?2/30:0})}),executeTransaction:f=>f({addAction:a=>a()})};
+ const p={Project:{getActiveProject:()=>proj},SequenceEditor:{getEditor:()=>editor},Constants:{TrackItemType:{CLIP:1},MediaType:{ANY:0},ExportType:{IMMEDIATELY:0}},TickTime:{createWithSeconds:x=>x},TrackItemSelection:{createEmptySelection:f=>f({addItem(){}})},Exporter:{exportSequenceFrame:(seq,t,n)=>{log.push(n);return true}},EncoderManager:{getManager:()=>({exportSequence:()=>{log.push("movie");return true}})}};
+ const createFile=async name=>({write:v=>files[name]=v});
+ const job={isFolder:true,name:"job-probe",nativePath:"Q:/Wave12/job-probe",getEntries:()=>[{name:"request.json"}],getEntry:n=>({read:()=>JSON.stringify({controls:[{initial:"Hello",value:"Changed",kind:"text",name:"Caption"}],frames:2})}),createFile};
+ const folder={nativePath:"Q:/Wave12",getEntries:()=>opts.mov?[job,{name:"Alpha.epr"}]:[job],createFile,getEntry:()=>({nativePath:"preset"})};
+ vm.runInNewContext(code,{require:n=>n==="premierepro"?p:{storage:{localFileSystem:{getFolder:()=>folder}}},setTimeout:f=>f(),setInterval:f=>tick=f,document:{getElementById:id=>dom[id]}});
+ await dom.connect.onclick();await tick();
+ if(opts.missing||opts.full){assert(files['failed.txt']);assert(!files['done.txt']);assert.equal(log.length,opts.full?0:2)}
+ else {assert(files['done.txt']);assert.equal(value,"Changed");assert.equal(log.length,opts.mov?3:6)}
+ if(!opts.full)assert.equal(log.at(-1),"cleanup")
+}
+(async()=>{for(const opts of [{},{mov:true},{missing:true},{full:true}])await check(opts);console.log("4 simulated UXP checks passed")})()

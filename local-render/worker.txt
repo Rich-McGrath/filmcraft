@@ -1,0 +1,126 @@
+(function(){
+ if(app.project && (app.project.file || app.project.numItems>0))return;
+ app.exitAfterLaunchAndEval=true;app.beginSuppressDialogs();app.exitCode=41;
+ var spec=JOB;function fail(n){app.exitCode=n;throw new Error('Stopped');}
+function setup(spec){
+ var p=app.open(File(spec.project)),roots=[];
+ for(var i=1;i<=p.numItems;i++){
+  var c=p.item(i);
+  if(c instanceof CompItem && c.motionGraphicsTemplateControllerCount>=Math.min(1,spec.controls.length) && Math.abs(c.duration-spec.seconds)<.05)roots.push(c);
+ }
+ if(roots.length>1){
+  var named=[];
+  for(var n=0;n<roots.length;n++)if(roots[n].name==spec.hint||roots[n].name==spec.name)named.push(roots[n]);
+  roots=named;
+ }
+ if(roots.length!=1)fail(43);
+ return roots[0];
+}
+function mixedCase(sub,field){
+ // Only the published subtitle and text matching the requested words in
+ // the private, unsaved render. Do not inspect expressions or save layers.
+ var source=field.essentialPropertySource;
+ try{
+  var doc=source.value;doc.text=sub;doc.font="Arial-Black";doc.fontCapsOption=FontCapsOption.FONT_NORMAL_CAPS;
+  source.setValue(doc);
+ }catch(ignore){}
+ for(var idx=1;idx<=app.project.numItems;idx++){
+  var comp=app.project.item(idx);
+  if(!(comp instanceof CompItem))continue;
+  for(var n=1;n<=comp.numLayers;n++){
+   var layer=comp.layer(n);
+   if(!(layer instanceof TextLayer))continue;
+   var locked=layer.locked;
+   try{
+    var prop=layer.property("ADBE Text Properties").property("ADBE Text Document");
+    var d=prop.valueAtTime(comp.duration/2,false);
+    if(d.text.toUpperCase()!=sub.toUpperCase())continue;
+    layer.locked=false;
+    if(prop.expressionEnabled)prop.expressionEnabled=false;
+    d.fontCapsOption=FontCapsOption.FONT_NORMAL_CAPS;
+    d.text=sub;d.font="Arial-Black";
+    if(prop.numKeys==0)prop.setValue(d);
+   }catch(ignore){}finally{if(layer.locked!=locked)layer.locked=locked;}
+  }
+ }
+}
+function build(src,controls,values){
+ // Apply the published case switch to the override too. An explicit source
+ // text override replaces the computed text in a nested instance.
+ values=values.slice(0);
+ for(var u=1;u<controls.length;u++){
+  if(controls[u].name!="Force Uppercase" || controls[u-1].kind!="text")continue;
+  if(values[u-1]===null && values[u]===null)continue;
+  var text=values[u-1]===null?controls[u-1].initial:values[u-1];
+  var force=values[u]===null?controls[u].initial:values[u];
+  values[u-1]=force?text.toUpperCase():text;
+ }
+ var cp=app.project.items.addComp("FilmCraft instance",src.width,src.height,src.pixelAspect,src.duration,src.frameRate);
+ var layer=cp.layers.add(src);layer.audioEnabled=false;
+ var fields=[];
+ function scan(group){
+  for(var j=1;group&&j<=group.numProperties;j++){
+   var f=group.property(j);
+   if(f.propertyType!=PropertyType.PROPERTY){scan(f);continue;}
+   fields.push(f);
+  }
+ }
+ scan(layer.essentialProperty);
+ var ordered=[],used=[];
+ for(var h=0;h<controls.length;h++){
+  var match=-1;
+  for(var m=0;m<fields.length;m++)if(!used[m]&&fields[m].name==controls[h].name){match=m;break;}
+  if(match<0)fail(44);
+  used[match]=true;ordered.push(fields[match]);
+ }
+ fields=ordered;
+ for(var i=0;i<fields.length;i++){
+   var p=fields[i],c=controls[i],v=values[i],t=p.propertyValueType;
+   if(p.name!=c.name)fail(101+i);
+   if(v===null)continue;
+   if(c.kind=="text" && t==PropertyValueType.TEXT_DOCUMENT){
+    var a=p.value;a.text=v;
+    if(i+1<controls.length && controls[i+1].name=="Force Uppercase"){
+     var caps=values[i+1]===null?controls[i+1].initial:values[i+1];
+     if(!caps){
+      try{a.fontCapsOption=FontCapsOption.FONT_NORMAL_CAPS;}catch(ignore){}
+      try{a.characterRange(0,-1).fontCapsOption=FontCapsOption.FONT_NORMAL_CAPS;}catch(ignore){}
+     }
+    }
+    if(spec.correct && c.name=="Subtitle" && v!=v.toUpperCase())a.font="Arial-Black";
+    p.setValue(a);
+    if(p.value.text.replace(/\r\n?/g,"\n")!=v.replace(/\r\n?/g,"\n"))fail(121+i);
+   }else if(c.kind=="color" && t==PropertyValueType.COLOR){
+    var rgba=[];for(var z=1;z<7;z+=2)rgba.push(parseInt(v.substr(z,2),16)/255);
+    rgba.push(1);p.setValue(rgba);
+   }else if((c.kind=="checkbox"||c.kind=="slider")&&t==PropertyValueType.OneD){
+    p.setValue(c.kind=="checkbox"?(v?1:0):v);
+   }else if(c.kind=="position" && (t==PropertyValueType.TwoD||t==PropertyValueType.TwoD_SPATIAL)){
+    p.setValue(v);
+   }else fail(141+i);
+ }
+ if(spec.correct){
+  for(var j=0;j+1<controls.length;j++){
+   if(controls[j].kind=="text"&&controls[j].name=="Subtitle"&&controls[j+1].name=="Force Uppercase"&&values[j]&&values[j]!=values[j].toUpperCase()){
+    mixedCase(values[j],fields[j]);
+   }
+  }
+ }
+ return cp;
+}
+function render(c,file){
+ var q=app.project.renderQueue;
+ for(var k=1;k<=q.numItems;k++)if(q.item(k).status==RQItemStatus.QUEUED)fail(47);
+ var r=q.items.add(c);
+ r.outputModule(1).applyTemplate("Lossless with Alpha");
+ r.outputModule(1).file=File(file);
+ r.timeSpanStart=0;r.timeSpanDuration=c.duration;
+ q.render();
+ if(r.status!=RQItemStatus.DONE)fail(49);
+}
+ try{var src=setup(spec);app.exitCode=42;
+var dirty=false;for(var j=0;j<spec.values.length;j++)if(spec.values[j]!==null)dirty=true;
+ render(dirty?build(src,spec.controls,spec.values):src,spec.movie);
+ var ok=File(File(spec.movie).parent.fsName+"/ok");ok.open("w");ok.write("done");ok.close();
+ app.exitCode=0;}catch(e){}finally{if(app.project)app.project.close(CloseOptions.DO_NOT_SAVE_CHANGES);app.endSuppressDialogs(false);}
+})();
