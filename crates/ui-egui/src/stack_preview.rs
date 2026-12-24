@@ -22,6 +22,11 @@ pub(crate) struct Stack {
     spool: Option<spool::Spool>,
     #[cfg(not(target_arch = "wasm32"))]
     reuse: reuse::Reuse,
+    streaming: bool,
+    recovering: Option<Instant>,
+    pub(crate) max_lag: i64,
+    repaint: Option<Instant>,
+    slow: Option<Instant>,
     failed: bool,
     progress: Option<Instant>,
     touched: Option<Instant>,
@@ -34,12 +39,64 @@ fn fits(frames: i64, width: u32, height: u32, mib: u64) -> bool {
 }
 
 impl Stack {
+    // Catch up only with committed pictures. Give a brief stall a bounded
+    // recovery window, without shifting the clock or queuing work indefinitely.
+    pub(crate) fn recover(&mut self, key: FrameKey, lag: i64, fps: f64) -> bool {
+        if lag < 1 || !self.ready(key) {
+            self.recovering = None;
+            return false;
+        }
+        let limit = if self.on_disk() { 0.17 } else { 0.1 };
+        if lag > (fps * limit).floor() as i64 || !self.ready(FrameKey { frame: key.frame + 1, ..key }) {
+            self.recovering = None;
+            return false;
+        }
+        if self.on_disk() {
+            let began = self.recovering.get_or_insert_with(Instant::now);
+            if began.elapsed().as_millis() > 250 {
+                self.recovering = None;
+                return false;
+            }
+            self.max_lag = self.max_lag.max(lag);
+        }
+        true
+    }
+    fn should_feed(&mut self, preroll: bool) -> bool {
+        // Keep presentation ahead of composition. Allow one outstanding
+        // picture. Back off after missed refresh deadlines, allowing time
+        // for the display to recover before requesting another decode.
+        let now = Instant::now();
+        if !preroll && self.repaint.is_some_and(|t| t.elapsed().as_millis() > 33) {
+            self.slow = Some(now);
+        }
+        self.repaint = Some(now);
+        let delay = if self.slow.is_some_and(|t| t.elapsed().as_millis() < 750) { 460 } else { 320 };
+        preroll || (self.recovering.is_none() && self.count() == self.committed() && self.progress.is_none_or(|t| t.elapsed().as_millis() >= delay))
+    }
+
     pub(crate) fn count(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(s) = &self.spool {
             return s.count();
         }
         self.views.len()
+    }
+    fn on_disk(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spool.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+    pub(crate) fn committed(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = &self.spool {
+            return s.committed();
+        }
+        self.count()
     }
     pub(crate) fn unique(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
@@ -62,7 +119,11 @@ impl Stack {
         self.first.is_some_and(|first| first == FrameKey { frame: first.frame, ..key } && (first.frame..self.end).contains(&key.frame))
     }
     pub(crate) fn ready(&self, key: FrameKey) -> bool {
-        self.contains(key) && self.first.is_some_and(|f| f.frame + self.count() as i64 == self.end)
+        self.contains(key)
+            && self.first.is_some_and(|f| {
+                let end = f.frame + self.committed() as i64;
+                end == self.end || (self.streaming && key.frame < end)
+            })
     }
 }
 
@@ -80,6 +141,7 @@ impl FilmcraftApp {
             }
             if !self.playback.playing {
                 c.preparing = false;
+                c.recovering = None;
             }
         }
     }
@@ -124,7 +186,9 @@ impl FilmcraftApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             let spool = if long {
-                let Ok(file) = spool::Spool::create() else {
+                let Ok(file) =
+                    spool::Spool::create((end - key.frame) as usize, gpu.render_state.adapter.get_info(), &gpu.render_state.device, &gpu.render_state.queue)
+                else {
                     *c = Stack { failed: true, ..Default::default() };
                     self.ui.status = "Could not create temporary storage for the 4K preview.".into();
                     return None;
@@ -150,7 +214,12 @@ impl FilmcraftApp {
         // Walk repeated sections without scheduling another decode, GPU
         // composition, readback or write. Bound work per repaint on long runs.
         #[cfg(not(target_arch = "wasm32"))]
-        if preroll && let Some(s) = &mut c.spool {
+        if let Some(s) = &mut c.spool {
+            if s.failed() {
+                *c = Stack { failed: true, ..Default::default() };
+                self.ui.status = "Could not finish the 4K preview. Check temporary storage.".into();
+                return None;
+            }
             let rate = self.session.sequence_rate();
             for i in 0..512 {
                 let frame = first.frame + s.count() as i64;
@@ -160,14 +229,15 @@ impl FilmcraftApp {
                 let Some(previous) = c.reuse.earlier(rate.tick_of(frame), s.count()) else { break };
                 s.reuse(previous);
                 c.progress = Some(Instant::now());
-                if i == 511 && frame + 1 < end {
+                if preroll && i == 511 && frame + 1 < end {
                     ctx.request_repaint();
                     return gpu.texture;
                 }
             }
         }
-        if !c.ready(key) {
-            if !preroll {
+        let feed = c.should_feed(preroll);
+        if feed && first.frame + (c.count() as i64) < end {
+            if !preroll && !c.streaming {
                 return None;
             }
             let next = FrameKey { frame: first.frame + c.count() as i64, ..first };
@@ -178,7 +248,7 @@ impl FilmcraftApp {
             for f in next.frame..(next.frame + 2).min(end) {
                 self.frames.request(FrameKey { frame: f, ..next }, rate.tick_of(f), 1.0, &self.session.project, 1);
             }
-            c.preparing = true;
+            c.preparing = preroll;
             ctx.request_repaint();
             if let Some(plan) = plan {
                 let device = &gpu.render_state.device;
@@ -186,43 +256,60 @@ impl FilmcraftApp {
                 if crate::gpu::plan_side(&plan.plan) > gpu.max_texture as usize {
                     return None;
                 }
-                let (view, size) = gpu.compositor.composite_prepared(&plan.plan, Some(&plan.prepared));
-                if size != (w, h) {
-                    return None;
-                }
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(s) = &mut c.spool {
-                    let saved = gpu.compositor.read_output().is_some_and(|(_, _, rgba)| s.push(rgba).is_ok());
-                    if !saved {
-                        *c = Stack { failed: true, ..Default::default() };
-                        self.ui.status = "Could not store the 4K preview. Check temporary disk space.".into();
+                if !c.views.is_empty()
+                    && let Some(s) = &mut c.spool
+                {
+                    s.submit(plan.clone());
+                }
+                if c.views.is_empty() || !c.on_disk() {
+                    let (view, size) = gpu.compositor.composite_prepared(&plan.plan, Some(&plan.prepared));
+                    if size != (w, h) {
                         return None;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(s) = &mut c.spool {
+                        let saved = gpu.compositor.read_output().is_some_and(|(_, _, rgba)| s.push(rgba).is_ok());
+                        if !saved {
+                            *c = Stack { failed: true, ..Default::default() };
+                            self.ui.status = "Could not store the 4K preview. Check temporary disk space.".into();
+                            return None;
+                        }
+                    }
+                    // Keep only the starting picture resident during a disk build.
+                    if c.count() == c.views.len() || c.views.is_empty() {
+                        let extent = view.texture().size();
+                        let tex = device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("FilmCraft UHD playback frame"),
+                            size: extent,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: view.texture().format(),
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        let mut encoder = device.create_command_encoder(&Default::default());
+                        encoder.copy_texture_to_texture(view.texture().as_image_copy(), tex.as_image_copy(), extent);
+                        queue.submit([encoder.finish()]);
+                        c.views.push(tex.create_view(&Default::default()));
                     }
                 }
                 c.progress = Some(Instant::now());
-                // Keep only the starting picture resident during a disk build.
-                if c.count() == c.views.len() || c.views.is_empty() {
-                    let extent = view.texture().size();
-                    let tex = device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("FilmCraft UHD playback frame"),
-                        size: extent,
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: view.texture().format(),
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    });
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    encoder.copy_texture_to_texture(view.texture().as_image_copy(), tex.as_image_copy(), extent);
-                    queue.submit([encoder.finish()]);
-                    c.views.push(tex.create_view(&Default::default()));
+                if preroll {
+                    self.ui.status = format!("Preparing 4K preview  {}/{}", c.committed(), end - first.frame);
                 }
-                self.ui.status = format!("Preparing 4K preview  {}/{}", c.count(), end - first.frame);
             }
         }
         let index = (key.frame - first.frame) as usize;
         let mut view = c.views.get(index).cloned();
+        #[cfg(not(target_arch = "wasm32"))]
+        if preroll && let Some(s) = &c.spool {
+            c.streaming = s.enough(index, self.session.sequence_rate().as_f64());
+            if !c.streaming {
+                ctx.request_repaint();
+            }
+        }
         let mut ready = c.ready(key);
         #[cfg(not(target_arch = "wasm32"))]
         if ready && let Some(s) = &mut c.spool {

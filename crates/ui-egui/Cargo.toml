@@ -106,6 +106,7 @@ toml = "1"
 # pumps (`craft::dialogs`) are native only.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tempfile = "3"
+pollster = "1"
 # Connected displays, to choose where Full Screen on Monitor opens (Apache-2.0).
 display-info = "0.5.10"
 # Agents in the open window (`automation-agents`): the agent link (control server, token, connection file), the

@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -68,86 +68,178 @@ fn unpack(mut src: &[u8], mut dst: &mut [u8]) -> Option<()> {
 
 type SharedFile = Arc<Mutex<File>>;
 struct Reader {
+    cancelled: Arc<AtomicBool>,
     next: usize,
     window: VecDeque<wgpu::TextureView>,
     incoming: mpsc::Receiver<wgpu::TextureView>,
 }
 
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    records: Vec<usize>,
+    offsets: Vec<(u64, usize)>,
+    committed: usize,
+}
+impl Index {
+    fn advance(&mut self) {
+        while self.records.get(self.committed).is_some_and(|&n| n < self.offsets.len()) {
+            self.committed += 1;
+        }
+    }
+}
+
+enum Job {
+    First(Vec<u8>),
+    Plan(Arc<crate::frames::GpuPlan>),
+}
+
 pub(super) struct Spool {
     file: SharedFile,
-    offsets: Arc<Vec<u64>>,
-    // Multiple timeline positions can address one immutable file record.
-    records: Arc<Vec<usize>>,
+    index: Arc<Mutex<Index>>,
     size: Arc<AtomicU64>,
-    writer: Option<Writer>,
+    tx: Option<mpsc::SyncSender<Job>>,
+    task: std::thread::JoinHandle<io::Result<()>>,
+    submitted: usize,
+    count: usize,
+    total: usize,
+    began: web_time::Instant,
     reader: Option<Reader>,
 }
 
-struct Writer {
-    tx: mpsc::SyncSender<Vec<u8>>,
-    task: std::thread::JoinHandle<io::Result<Vec<u64>>>,
-    submitted: usize,
+// Reserve three seconds for scheduling and the last upload. Discount measured
+// throughput because disk reads, GPU presentation and Adobe may compete.
+fn buffered(done: usize, total: usize, start: usize, seconds: f64, fps: f64) -> bool {
+    if done >= total {
+        return true;
+    }
+    let playable = done.saturating_sub(start) as f64 / fps;
+    let remaining = (total - done) as f64;
+    playable >= 5.0 && remaining <= (playable - 3.0) * (0.48 * done as f64 / seconds.max(0.001)).min(1.65)
+}
+
+// A readback waits for submissions on its device. Keep these waits off
+// the monitor device, matching the adapter and feature set of the prepared plans.
+fn preview_device(info: &wgpu::AdapterInfo, features: wgpu::Features) -> Option<(wgpu::Device, wgpu::Queue)> {
+    if info.backend == wgpu::Backend::Gl {
+        return None;
+    }
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = info.backend.into();
+    desc.flags = desc.flags.with_env();
+    desc.backend_options = desc.backend_options.with_env();
+    let instance = wgpu::Instance::new(desc);
+    let adapter = pollster::block_on(instance.enumerate_adapters(info.backend.into())).into_iter().find(|a| {
+        let id = a.get_info();
+        id.device == info.device && id.vendor == info.vendor && id.name == info.name
+    })?;
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features: features, ..Default::default() })).ok()
 }
 
 impl Spool {
-    pub(super) fn create() -> io::Result<Self> {
+    pub(super) fn create(total: usize, info: wgpu::AdapterInfo, device: &wgpu::Device, queue: &wgpu::Queue) -> io::Result<Self> {
         let file = Arc::new(Mutex::new(tempfile::tempfile()?));
+        let index = Arc::new(Mutex::new(Index::default()));
+        let progress = index.clone();
         let size = Arc::new(AtomicU64::new(0));
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (tx, rx) = mpsc::sync_channel::<Job>(1);
         let dest = file.clone();
         let bytes = size.clone();
+        let device = device.clone();
+        let queue = queue.clone();
         let task = std::thread::Builder::new().name("filmcraft-uhd-writer".into()).spawn(move || {
             let mut packed = Vec::new();
-            let mut offsets = vec![0_u64];
             let mut end = 0;
-            for rgba in rx {
+            let (device, queue) = preview_device(&info, device.features()).unwrap_or((device, queue));
+            let mut compositor = filmcraft_gpu::GpuCompositor::new(&device, &queue);
+            for job in rx {
+                let rgba = match job {
+                    Job::First(pixels) => pixels,
+                    Job::Plan(plan) => {
+                        let (_, size) = compositor.composite_prepared(&plan.plan, Some(&plan.prepared));
+                        if size != (WIDTH, HEIGHT) {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        compositor.read_output().ok_or(io::ErrorKind::Other)?.2
+                    }
+                };
+                if rgba.len() != BYTES {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 pack(&rgba, &mut packed);
-                dest.lock().map_err(|_| io::ErrorKind::Other)?.write_all(&packed)?;
+                {
+                    let mut f = dest.lock().map_err(|_| io::ErrorKind::Other)?;
+                    f.seek(SeekFrom::Start(end))?;
+                    f.write_all(&packed)?;
+                }
+                let mut map = progress.lock().map_err(|_| io::ErrorKind::Other)?;
+                map.offsets.push((end, packed.len()));
                 end += packed.len() as u64;
-                offsets.push(end);
                 bytes.store(end, Ordering::Relaxed);
+                map.advance();
             }
-            Ok(offsets)
+            Ok(())
         })?;
-        Ok(Self { file, size, writer: Some(Writer { tx, task, submitted: 0 }), offsets: Arc::default(), records: Arc::default(), reader: None })
+        Ok(Self { file, index, size, tx: Some(tx), task, submitted: 0, count: 0, total, began: web_time::Instant::now(), reader: None })
     }
-
     pub(super) fn count(&self) -> usize {
-        self.records.len()
+        self.count
+    }
+    pub(super) fn committed(&self) -> usize {
+        self.index.lock().map_or(0, |m| m.committed)
     }
     pub(super) fn bytes(&self) -> u64 {
         self.size.load(Ordering::Relaxed)
     }
     pub(super) fn unique(&self) -> usize {
-        self.writer.as_ref().map_or_else(|| self.offsets.len().saturating_sub(1), |w| w.submitted)
+        self.submitted
+    }
+    pub(super) fn enough(&self, start: usize, fps: f64) -> bool {
+        buffered(self.committed(), self.total, start, self.began.elapsed().as_secs_f64(), fps)
+    }
+    pub(super) fn failed(&self) -> bool {
+        self.task.is_finished() && self.committed() < self.total
+    }
+    fn append(&mut self, earlier: Option<usize>) {
+        let mut m = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let id = earlier.map_or(self.submitted, |i| m.records[i]);
+        m.records.push(id);
+        m.advance();
+        self.count += 1;
+        if earlier.is_none() {
+            self.submitted += 1;
+        }
+        if self.count == self.total {
+            self.tx = None;
+        }
     }
     pub(super) fn reuse(&mut self, earlier: usize) {
-        let record = self.records[earlier];
-        Arc::make_mut(&mut self.records).push(record);
+        self.append(Some(earlier));
     }
     pub(super) fn push(&mut self, pixels: Vec<u8>) -> io::Result<()> {
-        if pixels.len() != BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let writer = self.writer.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
-        writer.tx.send(pixels).map_err(|_| io::ErrorKind::BrokenPipe)?;
-        Arc::make_mut(&mut self.records).push(writer.submitted);
-        writer.submitted += 1;
+        self.tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?.try_send(Job::First(pixels)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        self.append(None);
         Ok(())
     }
-    fn finish(&mut self) -> io::Result<()> {
-        if let Some(writer) = self.writer.take() {
-            drop(writer.tx);
-            self.offsets = Arc::new(writer.task.join().map_err(|_| io::ErrorKind::Other)??);
+    pub(super) fn submit(&mut self, plan: Arc<crate::frames::GpuPlan>) {
+        if let Some(tx) = &self.tx
+            && tx.try_send(Job::Plan(plan)).is_ok()
+        {
+            self.append(None);
         }
-        Ok(())
     }
-
     fn start(&mut self, start: usize, device: &wgpu::Device, queue: &wgpu::Queue) -> io::Result<()> {
-        self.finish()?;
-        let records = self.records.clone();
+        let index = self.index.clone();
+        let total = self.total;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
         let file = self.file.clone();
-        let offsets = self.offsets.clone();
+
         let device = device.clone();
         let queue = queue.clone();
         let (tx, rx) = mpsc::sync_channel(TRANSFER);
@@ -156,12 +248,22 @@ impl Spool {
             let mut pixels = vec![0; BYTES];
             let extent = wgpu::Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 };
             let mut slots = Vec::with_capacity(SLOTS);
-            for (i, &record) in records[start..].iter().enumerate() {
-                let pair = &offsets[record..=record + 1];
-                packed.resize((pair[1] - pair[0]) as usize, 0);
+            for (i, n) in (start..total).enumerate() {
+                let (offset, length) = loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Ok(m) = index.lock() else { return };
+                    if n < m.committed {
+                        break m.offsets[m.records[n]];
+                    }
+                    drop(m);
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                };
+                packed.resize(length, 0);
                 {
                     let Ok(mut f) = file.lock() else { return };
-                    if f.seek(SeekFrom::Start(pair[0])).and_then(|_| f.read_exact(&mut packed)).is_err() {
+                    if f.seek(SeekFrom::Start(offset)).and_then(|_| f.read_exact(&mut packed)).is_err() {
                         return;
                     }
                 }
@@ -194,7 +296,7 @@ impl Spool {
                 }
             }
         })?;
-        self.reader = Some(Reader { next: start, window: VecDeque::new(), incoming: rx });
+        self.reader = Some(Reader { cancelled, next: start, window: VecDeque::new(), incoming: rx });
         Ok(())
     }
 
@@ -202,7 +304,7 @@ impl Spool {
         if self.reader.as_ref().is_none_or(|r| index < r.next || index > r.next + r.window.len()) {
             self.start(index, device, queue)?;
         }
-        let total = self.count();
+        let total = self.total;
         let r = self.reader.as_mut().ok_or(io::ErrorKind::Other)?;
         while r.next < index {
             r.window.pop_front();
@@ -223,6 +325,23 @@ impl Spool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_start_accounts_for_throughput_and_seeks() {
+        assert!(!buffered(600, 2100, 0, 30.0, 30.0));
+        assert!(!buffered(1800, 2100, 0, 90.0, 30.0));
+        assert!(buffered(2020, 2100, 0, 90.0, 30.0));
+        assert!(!buffered(1800, 2100, 1750, 90.0, 30.0));
+        assert!(buffered(2100, 2100, 2099, 100.0, 30.0));
+    }
+    #[test]
+    fn publication_waits_for_contiguous_writes() {
+        let mut m = Index { records: vec![0, 1, 0], offsets: vec![(0, 4)], committed: 0 };
+        m.advance();
+        assert_eq!(m.committed, 1);
+        m.offsets.push((4, 7));
+        m.advance();
+        assert_eq!(m.committed, 3);
+    }
     #[test]
     fn run_length_boundary_and_truncation() {
         let repeated = vec![15; BLOCK * 513];

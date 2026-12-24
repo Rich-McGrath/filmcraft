@@ -13,9 +13,10 @@ pub fn stats(app: &FilmcraftApp) -> Value {
     let (images, image_bytes, plans, plan_bytes) = app.frames.cache_entries();
     v["playback"] = json!({
         "playing": app.playback.playing,
+        "stackMaxCatchUpFrames": app.gpu.as_ref().map_or(0, |g|g.stack.max_lag),
         "stackUniqueFrames": app.gpu.as_ref().map_or(0, |g|g.stack.unique()),
         "stackDiskBytes": app.gpu.as_ref().map_or(0, |g|g.stack.disk_bytes()),
-        "stackFrames": app.gpu.as_ref().map_or(0, |g|g.stack.count()),
+        "stackFrames": app.gpu.as_ref().map_or(0, |g|g.stack.committed()),
         "audioClock": app.playback.audio_clock,
         "speed": app.playback.speed,
         "shown": shown,
