@@ -1468,6 +1468,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-aep"
+version = "0.1.0"
+
+[[package]]
 name = "craft-ai-agents"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-ai-integrations?rev=d94a3593adcff504eaaad9e5aee4c84fd2f07a72#d94a3593adcff504eaaad9e5aee4c84fd2f07a72"
@@ -2145,6 +2149,7 @@ dependencies = [
 name = "craft-mogrt"
 version = "0.1.0"
 dependencies = [
+ "craft-aep",
  "craft-zip",
  "serde",
  "serde_json",
@@ -4390,6 +4395,7 @@ name = "filmcraft-testkit"
 version = "0.21.1"
 dependencies = [
  "chrono",
+ "craft-zip",
  "png 0.18.1",
  "tempfile",
 ]

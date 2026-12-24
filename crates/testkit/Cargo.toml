@@ -13,6 +13,7 @@ workspace = true
 # Used only as a dev-dependency. No FilmCraft dependencies, so any crate (including L0 codecs) can
 # use it without creating dependency cycles.
 [dependencies]
+craft-zip.workspace = true
 png = "0.18"
 chrono = { workspace = true }
 

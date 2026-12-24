@@ -68,3 +68,17 @@ macro_rules! require_oracles {
         ($crate::require_ffmpeg!(), $crate::require_ffprobe!())
     };
 }
+
+/// Preserve a verified local package's panel and previews but remove the
+/// composition to exercise Browse-only behaviour with otherwise valid data.
+pub fn without_composition(bytes: &[u8]) -> Vec<u8> {
+    use craft_zip::{Archive, Compression, Limits, Writer};
+    let mut archive = Archive::open(bytes, Limits { max_entries: 8, max_total_bytes: 1 << 20 }).unwrap();
+    let mut writer = Writer::new();
+    for name in ["definition.json", "thumb.png", "thumb.mp4"] {
+        if let Some(data) = archive.read(name, 1 << 20).unwrap() {
+            writer.add(name, &data, Compression::Stored).unwrap();
+        }
+    }
+    writer.finish().unwrap()
+}

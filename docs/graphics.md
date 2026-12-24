@@ -258,18 +258,20 @@ the exact original package once per digest, including any metadata it contains.
 Removing the installed template does not remove that project copy. A package can be
 up to 64 MiB. Project storage is limited to 128 MiB of base64 package data in total.
 
-After Effects compositions default to **Browse only**. A reviewed local reconstruction
-can enable placement for one exact package revision. FilmCraft reads a bounded
-`Graphics Templates/Mappings/<sha256>.json` from the active profile. Version 1
-supports centred text with an optional drop shadow or a rectangle with uniform
-scale keys. It requires the package digest and explicit source control IDs.
-Missing or incompatible mappings leave placement disabled. Restart FilmCraft after
-changing a mapping. Removing a library card leaves the local mapping in the profile.
+For After Effects packages, FilmCraft tries to convert the embedded composition
+to editable native layers on installation and library discovery. This works
+without a mapping file or running EffectCraft. A NativeComposition diagnostic
+indicates a supported conversion. Font substitution and styling can change the result.
+The tested subset covers centred point text with a single style, optional Drop
+Shadow, and a stroked rectangle with linear uniform scale. The reader checks
+control IDs against composition, layer and property IDs. It does not infer
+controls from labels, defaults or order.
 
-The `LocalNativeMapping` diagnostic identifies these approximate native graphics.
-After placement the layers and controls live in the project. No external renderer,
-preview movie or mapping file is needed to play them. This does not enable general
-After Effects rendering. Use `graphics.template.list` to inspect `items` (the full
+Unsupported packages remain **Browse only**. This includes missing projects,
+unresolved bindings, external footage and unsupported animation. No preview
+becomes a timeline clip. A placed graphic plays from the saved layers even
+if the package is later removed from the library. Older local mapping files
+are ignored. Use `graphics.template.list` to inspect `items` (the full
 ordered panel including groups, notes and hidden items) and `controls` (the visible
 author properties and defaults). `canApply` determines whether the card can be placed.
 Command results include font references and warnings. Import does not install fonts.

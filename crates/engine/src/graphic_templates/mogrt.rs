@@ -138,7 +138,7 @@ pub(super) fn read_bytes(s: &Session, path: &str) -> Result<Vec<u8>> {
 pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)> {
     let bytes: Arc<[u8]> = read_bytes(s, path)?.into();
     let report = craft_mogrt::read(bytes.clone(), &Default::default()).map_err(|e| EngineError::Other(format!("Cannot read .mogrt: {e}")))?;
-    let source = report.template;
+    let source = &report.template;
     let mut issues = Vec::new();
     for issue in &report.issues {
         let code = format!("{:?}", issue.code);
@@ -162,24 +162,30 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let id = package_id(&bytes);
     let canvas = source.frame.as_ref().map(|f| [f.width, f.height]).unwrap_or_default();
     let mapped = match source.kind {
-        Kind::Premiere if !report.partial => duration.and_then(|d| native(&source, &id, d, canvas)),
-        Kind::AfterEffects => duration.and_then(|d| mapping::resolve(s, &source, &id, d, canvas)),
+        Kind::Premiere if !report.partial => duration.and_then(|d| native(source, &id, d, canvas)),
+        Kind::AfterEffects => duration.and_then(|d| match craft_mogrt::composition::decode(&report) {
+            Ok(comp) => mapping::resolve(source, comp, &id, d, canvas),
+            Err(reason) => {
+                issues.push(format!("Unsupported{reason:?}"));
+                None
+            }
+        }),
         _ => None,
     };
     let (template, warnings) = if let Some(mapped) = mapped {
         issues.push("NativeStylesApproximate".into());
         if source.kind == Kind::AfterEffects {
-            issues.push("LocalNativeMapping".into());
+            issues.push("NativeComposition".into());
         }
         (mapped.template, mapped.warnings)
     } else {
         let warning = match source.kind {
-            Kind::AfterEffects => "After Effects composition rendering is unavailable.",
+            Kind::AfterEffects => "This composition has unsupported layers, timing or controls. Browse only.",
             Kind::Premiere => "The native graphic cannot be mapped safely.",
             _ => "The package authoring format is unsupported.",
         };
         issues.push("PlacementUnsupported".into());
-        (GraphicsTemplate { id, name: source.name, canvas, duration: duration.unwrap_or(Tick::ZERO), ..Default::default() }, vec![warning.into()])
+        (GraphicsTemplate { id, name: source.name.clone(), canvas, duration: duration.unwrap_or(Tick::ZERO), ..Default::default() }, vec![warning.into()])
     };
     let mut items = Vec::new();
     let mut controls = Vec::new();
@@ -190,7 +196,17 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         }
         items.push(value);
     }
-    let package = Package { poster, author_app, items, controls, fonts: source.fonts, effects: source.effects, issues, warnings, omitted: report.omitted };
+    let package = Package {
+        poster,
+        author_app,
+        items,
+        controls,
+        fonts: report.template.fonts,
+        effects: report.template.effects,
+        issues,
+        warnings,
+        omitted: report.omitted,
+    };
     Ok((LibraryEntry { template, path: Some(path.to_owned()), package: Some(package) }, bytes))
 }
 fn poster(bytes: &[u8]) -> Option<Arc<RgbaImage>> {

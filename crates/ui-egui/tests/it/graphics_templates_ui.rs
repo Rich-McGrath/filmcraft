@@ -238,6 +238,17 @@ fn package_cards_only_offer_placement_for_supported_graphics() {
             include_str!("../../../engine/src/graphic_templates/local.tsv").lines().any(|row| row.split_once('\t') == Some((hash, file.as_str()))),
             "unrecognised local package"
         );
+        // A poster without a project must never produce a clip, including when
+        // the original package now supports native composition placement.
+        let (path, expected) = if name == "02-native-graphic" {
+            (path, expected)
+        } else {
+            let bytes = filmcraft_testkit::without_composition(&std::fs::read(path).unwrap());
+            let dir = d.app().session.prefs_path.clone().unwrap().parent().unwrap().to_owned();
+            let missing = dir.join(file);
+            std::fs::write(&missing, &bytes).unwrap();
+            (missing, filmcraft_project::template_packages::package_id(&bytes))
+        };
         d.ok("ui.set", json!({"gfxTemplates":{"tab":"browse","browser":{"filter":name}}}));
         d.frames(3);
         d.ok("ui.click", json!({"id":"gfxTemplates.install"}));
@@ -275,9 +286,11 @@ fn package_cards_only_offer_placement_for_supported_graphics() {
 }
 
 #[test]
-fn reviewed_compositions_drop_edit_and_start_playback() {
-    let Some(mappings) = std::env::var_os("CRAFT_MOGRT_MAPPINGS").map(std::path::PathBuf::from) else { return };
-    let corpus = std::path::PathBuf::from(std::env::var_os("CRAFT_MOGRT").unwrap());
+fn automatic_compositions_drop_edit_and_start_playback() {
+    let Some(corpus) = std::env::var_os("CRAFT_MOGRT").map(std::path::PathBuf::from) else {
+        assert!(std::env::var_os("CRAFT_MOGRT_REQUIRED").is_none());
+        return;
+    };
     for (name, count) in [("01-lower-third", 4), ("03-font-test", 1), ("04-no-controls", 0)] {
         let (mut d, files) = Driver::demo_with_files("mapped-compositions");
         let file = format!("{name}.mogrt");
@@ -285,10 +298,7 @@ fn reviewed_compositions_drop_edit_and_start_playback() {
         let id = filmcraft_project::template_packages::package_id(&std::fs::read(&path).unwrap());
         let hash = id.strip_prefix("mogrt:").unwrap();
         assert!(include_str!("../../../engine/src/graphic_templates/local.tsv").lines().any(|row| row.split_once('\t') == Some((hash, file.as_str()))));
-        let dir = filmcraft_engine::graphic_templates::user_templates_dir(&d.app().session).unwrap().join("Mappings");
-        std::fs::create_dir_all(&dir).unwrap();
-        let map = format!("{hash}.json");
-        std::fs::copy(mappings.join(&map), dir.join(&map)).unwrap();
+        assert!(!filmcraft_engine::graphic_templates::user_templates_dir(&d.app().session).unwrap().join("Mappings").exists());
         d.ok("ui.set", json!({"workspace":"Captions and Graphics"}));
         d.ok("ui.menu.invoke", json!({"id":"window.panel.EssentialGraphics"}));
         d.ok("ui.set", json!({"gfxTemplates":{"tab":"browse","browser":{"filter":name}}}));

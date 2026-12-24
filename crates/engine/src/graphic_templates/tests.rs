@@ -194,6 +194,7 @@ fn local_template(name: &str) -> Option<Vec<u8>> {
 #[test]
 fn mogrt_install_preserves_the_package_and_browses_without_placing_a_blank_clip() {
     let Some(bytes) = local_template("04-no-controls.mogrt") else { return };
+    let bytes = filmcraft_testkit::without_composition(&bytes);
     let mut s = demo("gt-package");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("incoming.MOGRT");
@@ -242,6 +243,7 @@ fn mogrt_aep_reports_groups_and_font_references_without_faking_placement() {
     s.prefs_path = Some(dir.path().join("prefs.json"));
     for name in ["01-lower-third.mogrt", "03-font-test.mogrt"] {
         let Some(bytes) = local_template(name) else { return };
+        let bytes = filmcraft_testkit::without_composition(&bytes);
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
         let card = s.execute("graphics.template.install", json!({"path":path})).unwrap();
