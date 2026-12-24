@@ -1,6 +1,6 @@
 //! In-memory ZIPs generated here from original test metadata and FilmCraft's
 //! unmodified JetBrains Mono Regular (OFL-1.1, assets/fonts/*.attribution).
-use super::tests::{clip_of, demo, item, local_template};
+use super::{clip_of, demo, item, local_template};
 use craft_zip::{Archive, Compression, Limits, Writer};
 use filmcraft_project::{Project, graphic::LayerContent, gtemplate::TemplateLink};
 use filmcraft_render::graphic_clip::{item_layer_specs, render_graphic_tight, template_fonts, text_layout, with_template_fonts};
@@ -47,7 +47,7 @@ fn mogrt_embedded_font_is_private_to_its_declared_template_even_on_a_warm_cache(
 
     let clip = clip_of(&s.execute("graphics.newText", json!({"text":"Mono","position":[20,80],"size":40})).unwrap());
     let mut title = item(&s, clip);
-    title.graphic.get_or_insert_with(Default::default).template = Some(TemplateLink { id: id.into(), ..Default::default() });
+    title.graphic.get_or_insert_default().template = Some(TemplateLink { id: id.into(), ..Default::default() });
     let layer = title.effects.iter_mut().find(|e| e.effect == filmcraft_project::graphic::TEXT_LAYER).unwrap();
     layer.params.insert("font".into(), filmcraft_project::Param::new(filmcraft_project::ParamValue::Text(FACE.into())));
     let canvas = (320, 160);
