@@ -26,7 +26,7 @@
 use egui::{Pos2, Rect, pos2};
 use filmcraft_engine::Session;
 use filmcraft_geom::{Affine, Vec2};
-use filmcraft_project::graphic::{self, LayerContent, LayerSpec, eval_layer, layer_display_name, layer_indices};
+use filmcraft_project::graphic::{self, LayerContent, LayerSpec, layer_display_name, layer_indices};
 use filmcraft_project::{ClipId, EffectInstance, ItemKind, ParamValue, TrackItem};
 use filmcraft_render::graphic_clip::{layer_local_bounds, layer_matrix, text_layout};
 use filmcraft_time::Tick;
@@ -69,6 +69,8 @@ pub struct LayerView {
     /// Graphic canvas → screen (the clip's Motion and the monitor fit).
     pub canvas_to_screen: Affine,
     pub local: [f32; 4],
+    // Reuse exactly the measured layout for hit testing and overflow.
+    layout: Option<std::sync::Arc<filmcraft_text::Layout>>,
 }
 
 impl LayerView {

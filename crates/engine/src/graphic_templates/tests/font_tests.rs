@@ -67,6 +67,22 @@ fn mogrt_embedded_font_is_private_to_its_declared_template_even_on_a_warm_cache(
     assert_eq!(glyph(), global);
     assert!(!fonts::all_faces().iter().any(|f| f.id == local));
     assert!(template_fonts(&s.project.template_packages, id).is_empty());
+
+    // The same text, even with the same template link, must not use a
+    // cached private face until the project owns that package.
+    s.edit_sequence("Link test title", |seq, _, _| {
+        *seq.find_item_mut(clip).unwrap().1 = title;
+        Ok(())
+    })
+    .unwrap();
+    let query = json!({"clip":clip.0});
+    assert_eq!(s.execute("graphics.list", query.clone()).unwrap()["layers"][0]["usesEmbeddedFont"], false);
+    std::sync::Arc::make_mut(&mut s.project).template_packages = project.template_packages;
+    assert_eq!(s.execute("graphics.list", query.clone()).unwrap()["layers"][0]["usesEmbeddedFont"], true);
+    s.execute("graphics.setTextType", json!({"clip":clip.0,"type":"paragraph"})).unwrap();
+    let paragraph = s.execute("graphics.list", query).unwrap();
+    assert_eq!(paragraph["layers"][0]["usesEmbeddedFont"], true);
+    assert_eq!(paragraph["layers"][0]["overflow"], false);
 }
 
 #[test]

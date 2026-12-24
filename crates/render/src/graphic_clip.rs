@@ -24,7 +24,7 @@ use crate::graphics::{premul_linear, premul_linear_lerp};
 use crate::image::Image;
 
 mod embedded;
-pub use embedded::{referenced_faces, template_fonts, with_template_fonts};
+pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
 
 /// f64 affine → the text crate's f32 transform.
 pub fn xform(a: &Affine) -> Xform {

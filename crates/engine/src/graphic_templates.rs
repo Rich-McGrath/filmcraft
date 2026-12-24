@@ -845,8 +845,9 @@ fn pin_layer(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(m) = rest.graphic.as_mut() {
         m.roll.mode = RollMode::Off;
     }
-    let shown = item_layer_specs(&rest, mt, size);
-    let bounds_of = |e: usize| shown.iter().find(|(x, _)| *x == e).map(|(_, sp)| layer_bounds(sp));
+    let fonts = filmcraft_render::graphic_clip::item_fonts(&s.project, &rest);
+    let shown = fonts.draw(|| item_layer_specs(&rest, mt, size));
+    let bounds_of = |e: usize| shown.iter().find(|(x, _)| *x == e).map(|(_, sp)| fonts.draw(|| layer_bounds(sp)));
     let own = bounds_of(ei).ok_or_else(|| bad("graphics.pin", "bad layer"))?;
     let pin = match target {
         None => None,

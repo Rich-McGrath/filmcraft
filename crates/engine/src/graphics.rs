@@ -12,7 +12,7 @@ use filmcraft_project::graphic::{
     self, LayerContent, SHAPE_OPTS, ensure_layer_uids, eval_layer, layer_display_name, layer_indices, new_shape_layer, new_text_layer,
 };
 use filmcraft_project::{ClipId, EffectInstance, ItemId, ItemKind, Label, Param, ParamValue, Sequence, TrackKind};
-use filmcraft_render::graphic_clip::{item_layer_specs, layer_local_bounds, layer_quad, text_layout};
+use filmcraft_render::graphic_clip::{item_fonts, item_layer_specs, layer_local_bounds, layer_quad, text_layout, with_template_fonts};
 use filmcraft_time::{Tick, TimeRange};
 use serde_json::{Value, json};
 
@@ -383,18 +383,20 @@ fn set_text_type(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut props = serde_json::Map::new();
     // what to add to the anchor so that it stays on the same spot of the picture
+    let fonts = item_fonts(&s.project, it);
+    let measure = |text: &graphic::TextProps| fonts.draw(|| text_layout(text));
     let shift = if to_paragraph {
-        let widest = text_layout(tp).lines.iter().map(|l| l.width).fold(0.0, f32::max);
+        let widest = measure(tp).lines.iter().map(|l| l.width).fold(0.0, f32::max);
         // a little slack, so that no line wraps
         let w = (widest.ceil() + 1.0).clamp(1.0, 100_000.0);
-        let boxed = text_layout(&graphic::TextProps { box_width: w, box_height: 0.0, ..tp.clone() });
+        let boxed = measure(&graphic::TextProps { box_width: w, box_height: 0.0, ..tp.clone() });
         let h = (boxed.bounds[3].ceil() + 1.0).clamp(1.0, 100_000.0);
         props.insert("box_width".into(), json!(w));
         props.insert("box_height".into(), json!(h));
         (origin_x(w), boxed.lines.first().map_or(0.0, |l| l.baseline))
     } else {
         // every line, also those the box hides
-        let all = text_layout(&graphic::TextProps { box_height: 0.0, ..tp.clone() });
+        let all = measure(&graphic::TextProps { box_height: 0.0, ..tp.clone() });
         let mut text = String::with_capacity(tp.text.len());
         for (i, l) in all.lines.iter().enumerate() {
             let line = tp.text.get(l.range.clone()).unwrap_or_default();
@@ -435,26 +437,32 @@ fn list_layers(s: &Session, clip: ClipId) -> Result<Value> {
     };
     let ph = s.playhead();
     let mt = it.source_time_at(ph.clamp(it.start, it.end() - Tick(1)));
-    let shown = item_layer_specs(it, mt, size);
+    let fonts = item_fonts(&s.project, it);
+    let shown = fonts.draw(|| item_layer_specs(it, mt, size));
     let layers: Vec<Value> = layer_indices(&it.effects)
         .iter()
         .enumerate()
         .filter_map(|(i, &ei)| {
             let e = &it.effects[ei];
             let sp = shown.iter().find(|(x, _)| *x == ei).map(|(_, s)| s.clone()).or_else(|| eval_layer(e, mt, size))?;
-            let q = layer_quad(&sp);
+            let q = fonts.draw(|| layer_quad(&sp));
             let extra = e.layer.as_deref();
             let (kind, text) = match &sp.content {
                 LayerContent::Text(t) => ("text", Some(t.text.clone())),
                 LayerContent::Shape(sh) => (SHAPE_OPTS.get(sh.shape as usize).copied().unwrap_or("Shape"), None),
             };
             // point text has no box; paragraph text wraps in one and hides what does not fit
-            let (text_type, text_box, overflow) = match &sp.content {
-                LayerContent::Text(t) if t.box_width > 0.0 && !t.vertical => {
-                    (Some("paragraph"), Some([t.box_width, t.box_height]), Some(text_layout(t).overflow))
+            let (text_type, text_box, overflow, local, embedded) = match &sp.content {
+                LayerContent::Text(t) => {
+                    let layout = fonts.draw(|| text_layout(t));
+                    let embedded = !fonts.is_empty() && layout.glyphs.iter().any(|g| fonts.contains(g.face));
+                    if t.box_width > 0.0 && !t.vertical {
+                        (Some("paragraph"), Some([t.box_width, t.box_height]), Some(layout.overflow), layout.bounds, embedded)
+                    } else {
+                        (Some("point"), None, None, layout.bounds, embedded)
+                    }
                 }
-                LayerContent::Text(_) => (Some("point"), None, None),
-                LayerContent::Shape(_) => (None, None, None),
+                LayerContent::Shape(_) => (None, None, None, layer_local_bounds(&sp), false),
             };
             Some(json!({
                 "layer": i,
@@ -473,7 +481,8 @@ fn list_layers(s: &Session, clip: ClipId) -> Result<Value> {
                 "uid": extra.map_or(0, |x| x.uid),
                 "pin": extra.and_then(|x| x.pin.as_ref()).map(|p| serde_json::to_value(p).unwrap_or_default()),
                 "styles": extra.map(|x| serde_json::to_value(&x.runs).unwrap_or_default()).unwrap_or(json!([])),
-                "localBounds": layer_local_bounds(&sp),
+                "localBounds": local,
+                "usesEmbeddedFont": embedded,
                 "quad": q.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
             }))
         })
@@ -503,17 +512,19 @@ fn layer_boxes(s: &Session, clip: ClipId, layers: &[usize]) -> Result<(Vec<(usiz
     };
     let mt = it.source_time_at(s.playhead().clamp(it.start, it.end() - Tick(1)));
     let idx = layer_indices(&it.effects);
-    let shown = item_layer_specs(it, mt, size);
-    let mut out = Vec::new();
-    for &l in layers {
-        let ei = *idx.get(l).ok_or_else(|| bad("graphics.align", format!("no layer {l}")))?;
-        let sp = shown.iter().find(|(x, _)| *x == ei).map(|(_, s)| s.clone()).ok_or_else(|| bad("graphics.align", "bad layer"))?;
-        // the position stored in the layer (what moving it changes)
-        let own = eval_layer(&it.effects[ei], mt, size).map_or(sp.transform.position, |o| o.transform.position);
-        // bounds where it is shown (after pins / roll); moving `own` by d moves those by d
-        out.push((ei, own, quad_bounds(&layer_quad(&sp))));
-    }
-    Ok((out, size))
+    with_template_fonts(&s.project, it, || {
+        let shown = item_layer_specs(it, mt, size);
+        let mut out = Vec::new();
+        for &l in layers {
+            let ei = *idx.get(l).ok_or_else(|| bad("graphics.align", format!("no layer {l}")))?;
+            let sp = shown.iter().find(|(x, _)| *x == ei).map(|(_, s)| s.clone()).ok_or_else(|| bad("graphics.align", "bad layer"))?;
+            // the position stored in the layer (what moving it changes)
+            let own = eval_layer(&it.effects[ei], mt, size).map_or(sp.transform.position, |o| o.transform.position);
+            // bounds where it is shown (after pins / roll); moving `own` by d moves those by d
+            out.push((ei, own, quad_bounds(&layer_quad(&sp))));
+        }
+        Ok((out, size))
+    })
 }
 
 fn layers_p(s: &Session, clip: ClipId, p: &Value) -> Result<Vec<usize>> {

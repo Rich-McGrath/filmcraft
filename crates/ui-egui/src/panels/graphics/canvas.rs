@@ -1,5 +1,5 @@
 use super::{
-    Affine, ClipId, FilmcraftApp, ItemKind, LayerView, Pos2, Rect, Vec2, eval_layer, layer_indices, layer_local_bounds, layer_matrix, pos2, selected_graphic,
+    Affine, ClipId, FilmcraftApp, ItemKind, LayerView, Pos2, Rect, Vec2, layer_local_bounds, layer_matrix, pos2, selected_graphic, text_layout, text_of,
 };
 
 pub(super) fn sp(a: &Affine, x: f32, y: f32) -> Pos2 {
@@ -36,15 +36,19 @@ pub fn visible_layers(app: &FilmcraftApp, pic: Rect, frame: (u32, u32)) -> Vec<L
         }
         let Some(ItemKind::Graphic { width, height, .. }) = app.session.project.item(it.item).map(|p| &p.kind) else { continue };
         let size = (*width, *height);
-        let mt = it.source_time_at(t);
+        let mt = it.effect_time_at(t);
         let base = screen.then_apply(&filmcraft_render::motion_matrix(seq, it, size, None, mt));
-        let idx = layer_indices(&it.effects);
-        for (li, &ei) in idx.iter().enumerate().rev() {
-            if let Some(spec) = eval_layer(&it.effects[ei], mt, size).filter(|s| s.enabled) {
-                let local = layer_local_bounds(&spec);
-                out.push(LayerView { clip: it.id, layer: li, to_screen: base.then_apply(&layer_matrix(&spec)), canvas_to_screen: base, spec, local });
+        filmcraft_render::graphic_clip::with_template_fonts(&app.session.project, it, || {
+            // Use the same pinned positions, roll and character styles as the painted frame.
+            for (li, (_, spec)) in filmcraft_render::graphic_clip::item_layer_specs(it, mt, size).into_iter().enumerate().rev() {
+                if !spec.enabled {
+                    continue;
+                }
+                let layout = text_of(&spec).map(text_layout);
+                let local = layout.as_ref().map_or_else(|| layer_local_bounds(&spec), |l| l.bounds);
+                out.push(LayerView { clip: it.id, layer: li, to_screen: base.then_apply(&layer_matrix(&spec)), canvas_to_screen: base, spec, local, layout });
             }
-        }
+        });
     }
     out
 }
