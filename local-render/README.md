@@ -30,6 +30,14 @@ Run stack15.py against private saved Wave14/Final timelines. Supply the case (he
 
 The driver checks movie names, Full resolution, 1.0 scale and draft status. Windows GetSystemTimes measures system-wide busy time during playback. Compare counts with timeline length and elapsed time. A pass should show every frame at normal speed. Monitor counters do not measure physical display scanout. Worker load and sample timing can vary.
 
+## Wave 17 long UHD previews
+
+Use Full resolution at 1× and press Play where two or more live titles overlap. The desktop build retains the Wave 16 GPU cache for short ranges. When the remaining range exceeds its budget, FilmCraft prepares the same full-size composite into an automatically removed temporary file. It stores each 512-byte block verbatim or as one repeated RGBA pixel. Playback reads ahead into a 16-frame GPU window, with a small bounded transfer queue. Changing the project or render revision discards the preview. The worker restarts at the requested frame on replay or a seek outside the window.
+
+First play prepares the remaining range before audio starts. The time and scratch space grow with the duration and complexity of the composite. At 3840 × 2160, high-detail video can require about 1 GB per second of timeline. Leave space on the Windows temporary volume. The playback counter stackDiskBytes measures actual scratch data. An available SSD, sufficient room and sustained upload bandwidth matter. The frame limit no longer decides whether longer previews run.
+
+For local verification run stack17.py with a Wave 16 case name, group, executable basename, unique background text, pass count 2 and number of segments. It uses the private prerequisite recordings and titles from Wave 16. The mixed case changes two controls on the second segment using the known Mountain View renders. Pass one includes preview preparation. Pass two runs while a separate local session requests new titles from both hosts. The driver records frame counts, audio callbacks and changes in the private output file sizes.
+
 ## Wave 16 UHD playback
 
 The private Windows build sets FILMCRAFT_STACK_CACHE_MIB to 7680 at compile time. Omit the variable to disable this optional feature on other machines. Budget for full RGBA8 output surfaces in addition to the application's working textures and the Adobe processes. One 3840 × 2160 output uses 33,177,600 bytes. This build can hold up to 242 frames, about eight seconds at 30 fps. The cap is per FilmCraft instance.
