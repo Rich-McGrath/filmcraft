@@ -115,7 +115,8 @@ fn prepare_picture(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, mv
     let speed = if which == Which::Program { app.playback.speed } else { app.source_playback.clock.speed };
     // while playing, which way: frames on the other side of the playhead are not due yet
     let dir = playing.then(|| play_direction(speed));
-    if playing {
+    let stacked = if playing && which == Which::Program && use_gpu { app.prepare_stack(ctx, key, rate.frame_at(duration)) } else { None };
+    if playing && stacked.is_none() {
         let preroll = which == Which::Program && app.playback.preroll.is_some();
         app.frames.schedule_playback(key, rate, scale, &project, speed, preroll);
         if preroll {
@@ -124,7 +125,7 @@ fn prepare_picture(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, mv
                 ctx.request_repaint();
             }
         }
-    } else {
+    } else if !playing {
         app.frames.request(key, rate.tick_of(frame), scale, &project, 0);
     }
     let asked = asked_before(app, prefix, key, playing);
@@ -138,7 +139,9 @@ fn prepare_picture(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, mv
     // behind the playhead in the play direction: in reverse playback the pictures still
     // finishing (kept running by `schedule_playback`) are above it
     let back = crate::frames::Lookback { frames: app.frames.plan_lookback(key.target, rate.as_f64()), dir: dir.unwrap_or(1) };
-    let (shown, on_screen) = if use_gpu {
+    let (shown, on_screen) = if let Some(id) = stacked {
+        (Some(id), Some(key))
+    } else if use_gpu {
         let found = app
             .frames
             .get_plan(&key)

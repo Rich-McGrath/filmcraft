@@ -105,6 +105,7 @@ mod gpu;
 mod hooks;
 #[cfg(windows)]
 mod live_titles;
+mod stack_preview;
 
 use audio::shuttle_mix_rate;
 pub use audio::{AUDIO_RETRY_S, AUDIO_STALL_S, playback_mix};
@@ -486,6 +487,7 @@ pub struct FilmcraftApp {
 }
 
 pub struct GpuState {
+    pub(crate) stack: crate::stack_preview::Stack,
     pub render_state: eframe::egui_wgpu::RenderState,
     pub compositor: filmcraft_gpu::GpuCompositor,
     pub texture: Option<egui::TextureId>,

@@ -566,6 +566,7 @@ impl eframe::App for FilmcraftApp {
     /// Eframe's hidden logic callback: run the logic pass. The root window's close path runs last.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.logic_inner(ctx);
+        self.expire_stack();
         #[cfg(windows)]
         crate::live_titles::poll(self, ctx);
         crate::framework::close_path(ctx, self);

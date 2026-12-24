@@ -15,6 +15,19 @@ impl FilmcraftApp {
         // transport clock, or build an unbounded backlog.
         let current = rate.frame_at(self.session.playhead());
         let due = rate.frame_at(t);
+        // With audio, present a queued frame after a single missed refresh.
+        // Keep the audio clock authoritative and never wait for a decode.
+        if self.playback.speed == 1.0
+            && due - current == 2
+            && !self.session.voiceover.recording()
+            && self.ui.mode != state::Mode::Export
+            && let Some(previous) = self.program_shown
+            && previous.frame == current
+            && previous.revision == self.session.render_revision()
+            && self.gpu.as_ref().is_some_and(|g| g.stack.ready(previous))
+        {
+            return rate.tick_of(current + 1).min(t);
+        }
         if self.ui.mode != state::Mode::Export
             && self.playback.speed == 1.0
             && !self.session.voiceover.recording()
@@ -349,12 +362,13 @@ impl FilmcraftApp {
         if let Some(since) = self.playback.preroll {
             let since = if since < 0.0 { now } else { since };
             self.playback.preroll = Some(since);
-            if self.playback.preroll_ready || now - since >= self.session.prefs.playback.start_wait() {
+            let timeout = if self.gpu.as_ref().is_some_and(|g| g.stack.preparing) { 90.0 } else { self.session.prefs.playback.start_wait() };
+            if self.playback.preroll_ready || now - since >= timeout {
                 self.end_preroll(now);
             } else {
                 // Native frame workers wake egui. Keep only a timeout wake
                 // while the first picture is pending. Web workers need a pump.
-                let remaining = (self.session.prefs.playback.start_wait() - (now - since)).clamp(0.0, 0.1);
+                let remaining = (timeout - (now - since)).clamp(0.0, 0.1);
                 let wait = if cfg!(target_arch = "wasm32") { remaining.min(0.016) } else { remaining };
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
                 return;
