@@ -4366,6 +4366,7 @@ dependencies = [
 name = "filmcraft-render"
 version = "0.21.1"
 dependencies = [
+ "craft-mogrt",
  "filmcraft-audio-dsp",
  "filmcraft-captions",
  "filmcraft-color",

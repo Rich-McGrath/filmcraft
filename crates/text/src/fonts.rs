@@ -15,6 +15,10 @@ use skrifa::{FontRef, MetadataProvider};
 
 use crate::sfnt::{FaceNames, read_faces, read_faces_bytes};
 
+mod private;
+pub use private::PrivateFonts;
+pub(crate) use private::layout_key;
+
 /// Bundled fonts (SIL OFL 1.1; see `assets/fonts/*.attribution` and ATTRIBUTION.md).
 pub static INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 pub static INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
@@ -582,6 +586,11 @@ pub fn system_scanned() -> bool {
 // The bundled faces are compiled in (`include_bytes!`) and registered when the database is
 // created, so `faces` is never empty; the fallback only covers a corrupt bundle.
 pub fn face(id: FaceId) -> Arc<Face> {
+    if id > usize::MAX / 2
+        && let Some(f) = private::face(id)
+    {
+        return f;
+    }
     let d = db().read().unwrap_or_else(PoisonError::into_inner);
     d.faces.get(id).or_else(|| d.faces.first()).unwrap_or(&d.fallback).clone()
 }
@@ -654,6 +663,9 @@ fn style_wants(style: &str) -> (u16, bool) {
 /// Resolve a family + style name. Family matching is case-insensitive; a style that the family
 /// lacks picks the nearest weight and synthesises bold (≥ 600 requested, ≤ 500 found) or italic.
 pub fn resolve(family: &str, style: &str) -> Resolved {
+    if let Some(found) = private::resolve(family, style) {
+        return found;
+    }
     resolve_with(family, style, system_scanned(), || {
         scan_system();
     })
