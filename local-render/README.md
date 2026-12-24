@@ -16,6 +16,14 @@ The Windows worker uses the fixed Premiere 2027 installation and dedicated Wave1
 
 After Effects continues to use a separate noninteractive process for each fresh render. Both providers validate cached media before deciding to start an Adobe application. The auto13.py harness uses isolated profiles to exercise cold launch, warm reuse and cache hits through FilmCraft. It needs private installed templates and the locally configured build.
 
+## Wave 14 stacked title playback
+
+FilmCraft waits 450 ms after a changed request, then runs at most one job per Adobe host per application instance. A result can only attach to clips that still match its document, sequence, template, provider, canvas and control values. Matching simultaneous clips share the imported movie. Controls remain on their individual timeline clips. During playback, completed links wait for transport to stop.
+
+The session keeps 32 recent request records. It rechecks file sizes and modification times for both master and preview and honors pending Premiere refresh markers. A miss uses the existing disk cache and worker checks. The limit covers memory records only. Rendered files can be referenced by saved projects and are retained.
+
+For the private desktop benchmark, run stack14.py with the case, run group, executable basename, quoted test text and number of passes. Use fresh with new text to exercise both Adobe hosts. Run duplicate with an extra reuse argument after fresh in the same group to check independent edits against known movies. The pp and ae cases each place two titles, mixed places four, and heavy repeats those four on eight tracks. Use a new group for each comparison. Results include a saved timeline, a program frame, times from first placement through observed movie links, playback counters and decoder statistics. Timing includes polling and excludes installation. Close unrelated workloads for meaningful comparisons.
+
 ## Evidence
 
 Only original T2 and Style11 examples were used for format development. The temporary text writer uses the single-run string pointer and length, record size and binary object reference length observed in these examples. The bundled titles were private compatibility inputs only. Panel APIs are documented in Adobe's public [Premiere UXP reference](https://developer.adobe.com/premiere/uxp/).

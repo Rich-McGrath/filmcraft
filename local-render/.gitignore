@@ -3,6 +3,7 @@
 !.gitignore
 !README.md
 !/auto13.py
+!/stack14.py
 !/test_startup.py
 !/render.py
 !/render_pp.py
