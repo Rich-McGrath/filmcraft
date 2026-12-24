@@ -20,7 +20,7 @@ impl FilmcraftApp {
             && !self.session.voiceover.recording()
             // Bound catch-up by wall time at higher frame rates. A blocked
             // decoder must not stall transport indefinitely.
-            && (1..=(rate.as_f64() * 0.2).ceil() as i64).contains(&(due - current))
+            && (1..=(rate.as_f64() * 0.25).ceil() as i64).contains(&(due - current))
             && let Some(q) = self.session.active_sequence()
             && q.audio_tracks.iter().all(|track| track.items.is_empty())
             && q.video_tracks.iter().filter(|track| track.enabled).flat_map(|track| &track.items).any(|it| {
