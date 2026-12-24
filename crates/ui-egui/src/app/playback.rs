@@ -7,7 +7,7 @@ use filmcraft_engine::Session;
 use filmcraft_project::marked_end;
 
 impl FilmcraftApp {
-    fn title_playback_tick(&self, t: Tick, hi: Tick) -> Tick {
+    fn title_playback_tick(&mut self, t: Tick, hi: Tick) -> Tick {
         let rate = self.session.sequence_rate();
         // A brief scheduling stall can cross a frame boundary even with
         // decoded frames waiting. Present the next title frame first and
@@ -15,18 +15,14 @@ impl FilmcraftApp {
         // transport clock, or build an unbounded backlog.
         let current = rate.frame_at(self.session.playhead());
         let due = rate.frame_at(t);
-        // A brief UI stall can cover several refreshes during a background
-        // render. Present the next cached picture while within 100 ms of
-        // audio, then catch up on subsequent repaints. Never shift the clock.
+        // Let the buffered preview present its queued pictures in order.
         if self.playback.speed == 1.0
-            && due - current >= 2
-            && due - current - 1 <= (rate.as_f64() * 0.1).floor() as i64
             && !self.session.voiceover.recording()
             && self.ui.mode != state::Mode::Export
             && let Some(previous) = self.program_shown
             && previous.frame == current
             && previous.revision == self.session.render_revision()
-            && self.gpu.as_ref().is_some_and(|g| g.stack.ready(previous))
+            && self.gpu.as_mut().is_some_and(|g| g.stack.recover(previous, due - current - 1, rate.as_f64()))
         {
             return rate.tick_of(current + 1).min(t);
         }
