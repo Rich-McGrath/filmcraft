@@ -5,13 +5,17 @@ use std::{
     collections::VecDeque,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 
 const WIDTH: u32 = 3840;
 const HEIGHT: u32 = 2160;
 const BYTES: usize = WIDTH as usize * HEIGHT as usize * 4;
-const BLOCK: usize = 512;
+const BLOCK: usize = 256;
 const AHEAD: usize = 16;
 const TRANSFER: usize = 2;
 // At most AHEAD views are kept by the monitor, TRANSFER are queued, and
@@ -22,35 +26,44 @@ const SLOTS: usize = AHEAD + TRANSFER + 6;
 // own pixel, so this works for arbitrary RGBA including partial transparency.
 fn pack(pixels: &[u8], out: &mut Vec<u8>) {
     out.clear();
+    let mut last = None;
     for chunk in pixels.as_chunks::<BLOCK>().0 {
         if chunk[4..] == chunk[..BLOCK - 4] {
-            out.push(0);
-            out.extend_from_slice(&chunk[..4]);
+            if let Some(i) = last
+                && out[i] < 255
+                && out[i + 1..i + 5] == chunk[..4]
+            {
+                out[i] += 1;
+            } else {
+                last = Some(out.len());
+                out.push(1);
+                out.extend_from_slice(&chunk[..4]);
+            }
         } else {
-            out.push(1);
+            last = None;
+            out.push(0);
             out.extend_from_slice(chunk);
         }
     }
 }
 
-fn unpack(mut src: &[u8], dst: &mut [u8]) -> Option<()> {
-    for block in dst.as_chunks_mut::<BLOCK>().0 {
-        let (&tag, rest) = src.split_first()?;
-        match tag {
-            0 => {
-                let (first, tail) = rest.split_at_checked(4)?;
-                block.as_chunks_mut::<4>().0.fill(first.try_into().ok()?);
-                src = tail;
-            }
-            1 => {
-                let (raw, tail) = rest.split_at_checked(BLOCK)?;
-                block.copy_from_slice(raw);
-                src = tail;
-            }
-            _ => return None,
+fn unpack(mut src: &[u8], mut dst: &mut [u8]) -> Option<()> {
+    while let Some((&count, rest)) = src.split_first() {
+        if count == 0 {
+            let (raw, tail) = rest.split_at_checked(BLOCK)?;
+            let (out, next) = dst.split_at_mut_checked(BLOCK)?;
+            out.copy_from_slice(raw);
+            dst = next;
+            src = tail;
+        } else {
+            let (color, tail) = rest.split_at_checked(4)?;
+            let (out, next) = dst.split_at_mut_checked(BLOCK * usize::from(count))?;
+            out.as_chunks_mut::<4>().0.fill(color.try_into().ok()?);
+            dst = next;
+            src = tail;
         }
     }
-    src.is_empty().then_some(())
+    dst.is_empty().then_some(())
 }
 
 type SharedFile = Arc<Mutex<File>>;
@@ -63,33 +76,76 @@ struct Reader {
 pub(super) struct Spool {
     file: SharedFile,
     offsets: Arc<Vec<u64>>,
-    packed: Vec<u8>,
+    // Multiple timeline positions can address one immutable file record.
+    records: Arc<Vec<usize>>,
+    size: Arc<AtomicU64>,
+    writer: Option<Writer>,
     reader: Option<Reader>,
+}
+
+struct Writer {
+    tx: mpsc::SyncSender<Vec<u8>>,
+    task: std::thread::JoinHandle<io::Result<Vec<u64>>>,
+    submitted: usize,
 }
 
 impl Spool {
     pub(super) fn create() -> io::Result<Self> {
-        Ok(Self { file: Arc::new(Mutex::new(tempfile::tempfile()?)), offsets: Arc::new(vec![0]), packed: vec![], reader: None })
+        let file = Arc::new(Mutex::new(tempfile::tempfile()?));
+        let size = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let dest = file.clone();
+        let bytes = size.clone();
+        let task = std::thread::Builder::new().name("filmcraft-uhd-writer".into()).spawn(move || {
+            let mut packed = Vec::new();
+            let mut offsets = vec![0_u64];
+            let mut end = 0;
+            for rgba in rx {
+                pack(&rgba, &mut packed);
+                dest.lock().map_err(|_| io::ErrorKind::Other)?.write_all(&packed)?;
+                end += packed.len() as u64;
+                offsets.push(end);
+                bytes.store(end, Ordering::Relaxed);
+            }
+            Ok(offsets)
+        })?;
+        Ok(Self { file, size, writer: Some(Writer { tx, task, submitted: 0 }), offsets: Arc::default(), records: Arc::default(), reader: None })
     }
 
     pub(super) fn count(&self) -> usize {
-        self.offsets.len() - 1
+        self.records.len()
     }
     pub(super) fn bytes(&self) -> u64 {
-        self.offsets[self.count()]
+        self.size.load(Ordering::Relaxed)
     }
-    pub(super) fn push(&mut self, pixels: &[u8]) -> io::Result<()> {
+    pub(super) fn unique(&self) -> usize {
+        self.writer.as_ref().map_or_else(|| self.offsets.len().saturating_sub(1), |w| w.submitted)
+    }
+    pub(super) fn reuse(&mut self, earlier: usize) {
+        let record = self.records[earlier];
+        Arc::make_mut(&mut self.records).push(record);
+    }
+    pub(super) fn push(&mut self, pixels: Vec<u8>) -> io::Result<()> {
         if pixels.len() != BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        pack(pixels, &mut self.packed);
-        let end = self.bytes() + self.packed.len() as u64;
-        self.file.lock().map_err(|_| io::ErrorKind::Other)?.write_all(&self.packed)?;
-        Arc::make_mut(&mut self.offsets).push(end);
+        let writer = self.writer.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        writer.tx.send(pixels).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Arc::make_mut(&mut self.records).push(writer.submitted);
+        writer.submitted += 1;
+        Ok(())
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(writer) = self.writer.take() {
+            drop(writer.tx);
+            self.offsets = Arc::new(writer.task.join().map_err(|_| io::ErrorKind::Other)??);
+        }
         Ok(())
     }
 
     fn start(&mut self, start: usize, device: &wgpu::Device, queue: &wgpu::Queue) -> io::Result<()> {
+        self.finish()?;
+        let records = self.records.clone();
         let file = self.file.clone();
         let offsets = self.offsets.clone();
         let device = device.clone();
@@ -100,7 +156,8 @@ impl Spool {
             let mut pixels = vec![0; BYTES];
             let extent = wgpu::Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 };
             let mut slots = Vec::with_capacity(SLOTS);
-            for (i, pair) in offsets[start..].windows(2).enumerate() {
+            for (i, &record) in records[start..].iter().enumerate() {
+                let pair = &offsets[record..=record + 1];
                 packed.resize((pair[1] - pair[0]) as usize, 0);
                 {
                     let Ok(mut f) = file.lock() else { return };
@@ -166,6 +223,18 @@ impl Spool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn run_length_boundary_and_truncation() {
+        let repeated = vec![15; BLOCK * 513];
+        let mut packed = vec![];
+        pack(&repeated, &mut packed);
+        assert_eq!(packed.len(), 15);
+        let mut dst = vec![0; repeated.len()];
+        unpack(&packed, &mut dst).unwrap();
+        assert_eq!(dst, repeated);
+        assert!(unpack(&packed, &mut dst[4..]).is_none());
+    }
+
     #[test]
     fn round_trips_flat_and_detailed_alpha_blocks() {
         assert_eq!(BYTES % BLOCK, 0);

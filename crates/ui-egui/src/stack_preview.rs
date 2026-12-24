@@ -8,6 +8,8 @@ use eframe::wgpu;
 use web_time::Instant;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod reuse;
+#[cfg(not(target_arch = "wasm32"))]
 mod spool;
 
 #[derive(Default)]
@@ -18,6 +20,8 @@ pub(crate) struct Stack {
     views: Vec<wgpu::TextureView>,
     #[cfg(not(target_arch = "wasm32"))]
     spool: Option<spool::Spool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    reuse: reuse::Reuse,
     failed: bool,
     progress: Option<Instant>,
     touched: Option<Instant>,
@@ -36,6 +40,13 @@ impl Stack {
             return s.count();
         }
         self.views.len()
+    }
+    pub(crate) fn unique(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = &self.spool {
+            return s.unique();
+        }
+        self.count()
     }
     pub(crate) fn disk_bytes(&self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
@@ -129,11 +140,32 @@ impl FilmcraftApp {
                 progress: Some(Instant::now()),
                 #[cfg(not(target_arch = "wasm32"))]
                 spool,
+                #[cfg(not(target_arch = "wasm32"))]
+                reuse: reuse::Reuse::new(q),
                 ..Default::default()
             };
         }
         let first = c.first?;
         c.touched = Some(Instant::now());
+        // Walk repeated sections without scheduling another decode, GPU
+        // composition, readback or write. Bound work per repaint on long runs.
+        #[cfg(not(target_arch = "wasm32"))]
+        if preroll && let Some(s) = &mut c.spool {
+            let rate = self.session.sequence_rate();
+            for i in 0..512 {
+                let frame = first.frame + s.count() as i64;
+                if frame >= end {
+                    break;
+                }
+                let Some(previous) = c.reuse.earlier(rate.tick_of(frame), s.count()) else { break };
+                s.reuse(previous);
+                c.progress = Some(Instant::now());
+                if i == 511 && frame + 1 < end {
+                    ctx.request_repaint();
+                    return gpu.texture;
+                }
+            }
+        }
         if !c.ready(key) {
             if !preroll {
                 return None;
@@ -160,7 +192,7 @@ impl FilmcraftApp {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(s) = &mut c.spool {
-                    let saved = gpu.compositor.read_output().is_some_and(|(_, _, rgba)| s.push(&rgba).is_ok());
+                    let saved = gpu.compositor.read_output().is_some_and(|(_, _, rgba)| s.push(rgba).is_ok());
                     if !saved {
                         *c = Stack { failed: true, ..Default::default() };
                         self.ui.status = "Could not store the 4K preview. Check temporary disk space.".into();
@@ -169,7 +201,7 @@ impl FilmcraftApp {
                 }
                 c.progress = Some(Instant::now());
                 // Keep only the starting picture resident during a disk build.
-                if c.disk_bytes() == 0 || c.views.is_empty() {
+                if c.count() == c.views.len() || c.views.is_empty() {
                     let extent = view.texture().size();
                     let tex = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("FilmCraft UHD playback frame"),
