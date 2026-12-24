@@ -25,6 +25,7 @@ pub struct NativeGraphicInput {
 }
 
 /// Static placement in the source canvas, with centre-anchored rectangles.
+#[derive(serde::Deserialize)]
 pub struct NativeLayer {
     pub label: String,
     pub position: [f64; 2],
@@ -33,6 +34,7 @@ pub struct NativeLayer {
 }
 
 /// The supported subset of native graphic content.
+#[derive(serde::Deserialize)]
 pub enum NativeContent {
     /// Exact source string and referenced PostScript name.
     Text { text: String, face: String },

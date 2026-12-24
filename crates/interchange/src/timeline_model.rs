@@ -981,6 +981,8 @@ fn into_film(imported: craft_timeline::Imported, report: &mut crate::Report) -> 
     Ok(crate::Imported { project, sequences: imported.sequences.into_iter().map(|id| film::ItemId(id.0)).collect() })
 }
 
+mod premiere_graphics;
+
 /// Read a Premiere Pro project (gzip or plain XML bytes) with `craft-prproj` into FilmCraft's model.
 pub(crate) fn import_prproj(bytes: &[u8], opts: &crate::ImportOptions, report: &mut crate::Report) -> crate::Result<crate::Imported> {
     let catalog = FilmCatalog;
@@ -993,7 +995,10 @@ pub(crate) fn import_prproj(bytes: &[u8], opts: &crate::ImportOptions, report: &
         craft_prproj::Error::Parse { format, message } => crate::Error::Parse { format, message },
         craft_prproj::Error::Empty => crate::Error::Empty,
     })?;
-    into_film(imported, report)
+    let graphics = premiere_graphics::collect(&imported.project);
+    let mut film = into_film(imported, report)?;
+    premiere_graphics::restore(&mut film.project, graphics, report);
+    Ok(film)
 }
 
 /// Write `seq` with a shared timeline writer, after noting the marker details it cannot keep.
