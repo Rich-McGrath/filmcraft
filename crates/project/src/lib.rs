@@ -18,6 +18,7 @@ pub mod graphic_design;
 pub mod gtemplate;
 pub mod keyframe;
 mod marker_color;
+pub mod template_packages;
 pub use marker_color::HexColor;
 mod marker_url;
 pub use marker_url::marker_web_url;
@@ -108,6 +109,9 @@ pub struct Project {
     /// embedded, so projects render without the original files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub luts: Vec<ProjectLut>,
+    /// Original sources for placed template instances. Each link ID addresses one immutable package.
+    #[serde(default, skip_serializing_if = "template_packages::Packages::is_empty")]
+    pub template_packages: template_packages::Packages,
     /// Transcripts of media items (Text panel ▸ Transcript), keyed by the media item; word times
     /// are media time. Shared (`Arc`) so undo snapshots don't copy them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -169,6 +173,7 @@ impl Project {
             items: BTreeMap::new(),
             next_id: 1,
             luts: Vec::new(),
+            template_packages: Default::default(),
             transcripts: BTreeMap::new(),
             search_bins: Vec::new(),
             source_graphics: BTreeMap::new(),

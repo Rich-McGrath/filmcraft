@@ -1,6 +1,6 @@
 //! Convert a static native title to the same editable layers used by templates.
-//! No archive, XML or component payload handling here. The input is the typed
-//! boundary to craft-prproj until the shared dependency pin moves.
+//! No archive, XML or component payload handling here. The input comes from
+//! the typed craft-prproj reader.
 //!
 //! Evidence: T2 (local user-directed original native graphic and its sidecar).
 //! Source components are listed top first. FilmCraft paints back to front.
@@ -30,6 +30,19 @@ pub struct NativeLayer {
     pub position: [f64; 2],
     pub scale: f64,
     pub content: NativeContent,
+}
+
+impl TryFrom<craft_prproj::GraphicLayer> for NativeLayer {
+    type Error = Error;
+    fn try_from(raw: craft_prproj::GraphicLayer) -> Result<Self> {
+        use craft_prproj::GraphicContent;
+        let content = match raw.content {
+            GraphicContent::Text { text, face } => NativeContent::Text { text, face },
+            GraphicContent::Rectangle { size, rgb } => NativeContent::Rectangle { size, rgb },
+            _ => return Err(invalid()),
+        };
+        Ok(Self { label: raw.label, position: raw.position, scale: raw.scale, content })
+    }
 }
 
 /// The supported subset of native graphic content.

@@ -2204,6 +2204,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-mogrt"
+version = "0.1.0"
+dependencies = [
+ "craft-zip",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-naming"
 version = "0.1.0"
 dependencies = [
@@ -4150,6 +4160,8 @@ dependencies = [
  "craft-docpath",
  "craft-docx",
  "craft-media",
+ "craft-mogrt",
+ "craft-prproj",
  "craft-wordmodel",
  "craft-xml",
  "craft-zip",
@@ -4407,6 +4419,7 @@ dependencies = [
 name = "filmcraft-project"
 version = "0.21.1"
 dependencies = [
+ "base64 0.22.1",
  "filmcraft-color",
  "filmcraft-geom",
  "filmcraft-media",
@@ -4414,6 +4427,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "url",
 ]

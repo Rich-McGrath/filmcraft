@@ -11,6 +11,7 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/filmcraft"
 
 [workspace.dependencies]
+craft-mogrt = { path = "../wave2-libs/crates/mogrt" }
 craft-preview-policy = { path = "../wave2-libs/crates/preview-policy" }
 craft-psd = { version = "0.1.0", path = "../wave2-libs/crates/psd" }
 # Shared bounded classic TIFF directory traversal.

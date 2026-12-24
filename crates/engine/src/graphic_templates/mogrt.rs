@@ -1,54 +1,81 @@
-//! The library side of FilmCraft #3453 and EffectCraft #1542.
-//! Only craft-mogrt may interpret the package. A poster is for browsing, never playback.
+//! Library policy for FilmCraft #3453 and EffectCraft #1542.
+//! Only craft-mogrt interprets the package. A poster is for browsing, never playback.
 
 use std::io::{Cursor, ErrorKind};
 use std::sync::Arc;
 
-use filmcraft_project::gtemplate::GraphicsTemplate;
+use craft_mogrt::{Item, Kind, Project, Role, Template, Value as DefaultValue};
+use filmcraft_interchange::{NativeGraphic, NativeGraphicInput, NativeLayer, native_graphic};
+use filmcraft_project::{gtemplate::GraphicsTemplate, template_packages::package_id};
 use filmcraft_time::{TICKS_PER_SECOND, Tick};
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{LibraryEntry, entry_json, library_changed, thumbnail_dimensions, user_templates_dir};
 use crate::{EngineError, Result, Session};
 
 const MAX_BYTES: u64 = 64 << 20;
 
-/// Projection of the approved reader contract. Keep the full package out of the UI cache.
-struct Metadata {
-    name: String,
-    canvas: Option<[u32; 2]>,
-    duration: Option<(u64, u64)>,
-    thumbnail_png: Option<Arc<[u8]>>,
-    issues: Vec<String>,
-    omitted: u32,
-}
-
-// Temporary boundary until the craft-libs pin includes craft-mogrt. Never treat a filename,
-// ZIP signature or a preview image as evidence that a package is valid.
-fn inspect(bytes: Arc<[u8]>) -> Result<Metadata> {
-    #[cfg(test)]
-    if bytes.as_ref() == super::tests::STUB_PACKAGE {
-        let png = filmcraft_export::encode_png([255, 0, 0, 255].repeat(8), 4, 2).map_err(|e| EngineError::Other(e.to_string()))?;
-        return Ok(Metadata {
-            name: "Card / name".into(),
-            canvas: Some([1920, 1080]),
-            duration: Some((15, 2)),
-            thumbnail_png: Some(png.into()),
-            issues: vec!["UnknownControl".into()],
-            omitted: 0,
-        });
-    }
-    drop(bytes);
-    Err(EngineError::Other("The .mogrt package reader is unavailable in this build.".into()))
-}
-
+/// Only presentation data lives in the shared library cache. Applying a card
+/// rereads and verifies the source bytes before putting them into the project.
 #[derive(Debug, Clone)]
 pub(super) struct Package {
     poster: Option<Arc<RgbaImage>>,
-    issues: Vec<String>,
+    author_app: &'static str,
+    items: Vec<Value>,
+    controls: Vec<Value>,
+    fonts: Vec<String>,
+    effects: Vec<String>,
+    pub(super) issues: Vec<String>,
+    pub(super) warnings: Vec<String>,
     omitted: u32,
+}
+
+fn item_json(item: &Item) -> Value {
+    let mut v = json!({"id":item.id, "name":item.label, "groupId":item.group_id, "index":item.source_index, "hidden":item.hidden});
+    let kind = match &item.role {
+        Role::Group { member_ids } => {
+            v["memberIds"] = json!(member_ids);
+            "group"
+        }
+        Role::Comment(text) => {
+            v["text"] = json!(text);
+            "comment"
+        }
+        Role::NativeLayerName(text) => {
+            v["text"] = json!(text);
+            "layerName"
+        }
+        Role::Editable { default, font } => {
+            if let Some(style) = font {
+                v["font"] = json!({"face":style.face,"sizePx":style.size_px});
+            }
+            match default {
+                DefaultValue::Text(s) => {
+                    v["default"] = json!(s);
+                    "text"
+                }
+                DefaultValue::Rgba(c) => {
+                    v["default"] = json!(c);
+                    "color"
+                }
+                DefaultValue::Checkbox(b) => {
+                    v["default"] = json!(b);
+                    "checkbox"
+                }
+                DefaultValue::Slider { value, min, max } => {
+                    v["default"] = json!(value);
+                    v["min"] = json!(min);
+                    v["max"] = json!(max);
+                    "slider"
+                }
+                _ => "unknown",
+            }
+        }
+        _ => "unknown",
+    };
+    v["kind"] = json!(kind);
+    v
 }
 
 impl Package {
@@ -66,12 +93,97 @@ impl Package {
             "id": t.id, "name": t.name, "category": t.category, "source": "user", "path": entry.path,
             "format": "mogrt", "canvas": (!t.canvas.contains(&0)).then_some(t.canvas),
             "duration": duration.map(|d| d.0), "seconds": duration.map(|d| d.seconds()),
-            "thumbnail": self.poster.is_some(), "partial": true, "canApply": false,
+            "thumbnail": self.poster.is_some(), "partial": entry.browse_only() || !self.warnings.is_empty() || !self.issues.is_empty() || self.omitted != 0,
+            "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,
+            "layers":t.layers.len(), "fonts":self.fonts, "effects":self.effects, "warnings": self.warnings,
             "issues": self.issues, "omitted": self.omitted, "fontsRegistered": 0,
         })
     }
 }
 
+// T2 supplies one visible text field and one text layer. Match only a
+// unique exact default, never a guessed layer label or arbitrary ordering.
+fn native(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
+    let Project::Prproj { bytes } = source.project.as_ref()? else { return None };
+    let graphic = craft_prproj::read_graphic(bytes).ok()?;
+    if graphic.canvas != canvas || graphic.duration.0 != duration.0 {
+        return None;
+    }
+    let layers = graphic.layers.into_iter().map(NativeLayer::try_from).collect::<std::result::Result<Vec<_>, _>>().ok()?;
+    let mut result = native_graphic(NativeGraphicInput { id: id.to_owned(), name: source.name.clone(), canvas, duration, layers }).ok()?;
+    let mut properties = source.items.iter().filter(|item| !item.hidden && matches!(item.role, Role::Editable { .. }));
+    match (properties.next(), result.template.controls.as_mut_slice()) {
+        (None, []) => {}
+        (Some(item), [control]) if properties.next().is_none() => {
+            let Role::Editable { default: DefaultValue::Text(text), .. } = &item.role else { return None };
+            let layer = result.template.layers.iter().find(|layer| super::layer_uid(layer) == control.layer)?;
+            let super::ParamValue::Text(actual) = layer.params.get("text")?.value_at(Tick::ZERO) else { return None };
+            if actual != *text {
+                return None;
+            }
+            control.id.clone_from(&item.id);
+            control.name.clone_from(&item.label);
+        }
+        _ => return None,
+    }
+    Some(result)
+}
+
+pub(super) fn read_bytes(s: &Session, path: &str) -> Result<Vec<u8>> {
+    s.services.read_file_bounded(path, MAX_BYTES).map_err(|e| EngineError::Other(format!("Cannot read .mogrt ({})", e.kind())))
+}
+
+pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)> {
+    let bytes: Arc<[u8]> = read_bytes(s, path)?.into();
+    let report = craft_mogrt::read(bytes.clone(), &Default::default()).map_err(|e| EngineError::Other(format!("Cannot read .mogrt: {e}")))?;
+    let source = report.template;
+    let mut issues = Vec::new();
+    for issue in &report.issues {
+        let code = format!("{:?}", issue.code);
+        if !issues.contains(&code) {
+            issues.push(code);
+        }
+    }
+    let author_app = match source.kind {
+        Kind::AfterEffects => "aefx",
+        Kind::Premiere => "ppro",
+        _ => "unknown",
+    };
+    let poster = source.thumbnail_png.as_deref().and_then(poster);
+    if poster.is_none() {
+        issues.push("PosterUnavailable".into());
+    }
+    let duration = source.duration.as_ref().and_then(|r| duration((r.numerator, r.denominator))).filter(|d| *d <= Tick::MAX);
+    if duration.is_none() {
+        issues.push("DurationUnavailable".into());
+    }
+    let id = package_id(&bytes);
+    let canvas = source.frame.as_ref().map(|f| [f.width, f.height]).unwrap_or_default();
+    let mapped = if source.kind == Kind::Premiere && !report.partial { duration.and_then(|d| native(&source, &id, d, canvas)) } else { None };
+    let (template, warnings) = if let Some(mapped) = mapped {
+        issues.push("NativeStylesApproximate".into());
+        (mapped.template, mapped.warnings)
+    } else {
+        let warning = match source.kind {
+            Kind::AfterEffects => "After Effects composition rendering is unavailable.",
+            Kind::Premiere => "The native graphic cannot be mapped safely.",
+            _ => "The package authoring format is unsupported.",
+        };
+        issues.push("PlacementUnsupported".into());
+        (GraphicsTemplate { id, name: source.name, canvas, duration: duration.unwrap_or(Tick::ZERO), ..Default::default() }, vec![warning.into()])
+    };
+    let mut items = Vec::new();
+    let mut controls = Vec::new();
+    for item in &source.items {
+        let value = item_json(item);
+        if !item.hidden && matches!(item.role, Role::Editable { .. }) {
+            controls.push(value.clone());
+        }
+        items.push(value);
+    }
+    let package = Package { poster, author_app, items, controls, fonts: source.fonts, effects: source.effects, issues, warnings, omitted: report.omitted };
+    Ok((LibraryEntry { template, path: Some(path.to_owned()), package: Some(package) }, bytes))
+}
 fn poster(bytes: &[u8]) -> Option<Arc<RgbaImage>> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
     let mut limits = Limits::default();
@@ -88,32 +200,6 @@ fn duration((n, d): (u64, u64)) -> Option<Tick> {
     i64::try_from(ticks).ok().filter(|ticks| *ticks > 0).map(Tick)
 }
 
-pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)> {
-    let bytes: Arc<[u8]> = s.services.read_file_bounded(path, MAX_BYTES).map_err(|e| EngineError::Other(format!("Cannot read .mogrt ({})", e.kind())))?.into();
-    let metadata = inspect(Arc::clone(&bytes))?;
-    let mut issues = metadata.issues;
-    let poster = metadata.thumbnail_png.as_deref().and_then(poster);
-    if poster.is_none() {
-        issues.push("PosterUnavailable".into());
-    }
-    let duration = metadata.duration.and_then(duration);
-    if duration.is_none() {
-        issues.push("DurationUnavailable".into());
-    }
-    issues.push("PlacementUnsupported".into());
-    let template = GraphicsTemplate {
-        id: format!("mogrt:{:x}", Sha256::digest(bytes.as_ref())),
-        name: metadata.name,
-        category: "My Templates".into(),
-        duration: duration.unwrap_or(Tick::ZERO),
-        canvas: metadata.canvas.unwrap_or_default(),
-        format: "mogrt".into(),
-        ..Default::default()
-    };
-    let package = Package { poster, issues, omitted: metadata.omitted };
-    Ok((LibraryEntry { template, path: Some(path.to_string()), package: Some(package) }, bytes))
-}
-
 pub(super) fn install(s: &mut Session, path: &str) -> Result<Value> {
     let (mut entry, bytes) = load(s, path)?;
     let dir = user_templates_dir(s).ok_or_else(|| EngineError::Other("No data directory for templates".into()))?;
@@ -125,6 +211,7 @@ pub(super) fn install(s: &mut Session, path: &str) -> Result<Value> {
     }
     entry.path = Some(destination);
     library_changed(s);
-    s.toast(format!("Installed \"{}\" for browsing only. Timeline placement is unsupported.", entry.template.name));
+    let status = if entry.browse_only() { "Browse only. Timeline placement is unsupported." } else { "Editable graphic. Some styles are approximate." };
+    s.toast(format!("Installed \"{}\". {status}", entry.template.name));
     Ok(entry_json(&entry))
 }

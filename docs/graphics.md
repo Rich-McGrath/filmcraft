@@ -238,16 +238,31 @@ explicit values and keyframes are retained and scaled.
 separately from the native JSON reader. This changes the earlier blanket refusal
 ([FilmCraft #3453](https://github.com/storytold/filmcraft/issues/3453),
 [EffectCraft #1542](https://github.com/storytold/effectcraft/issues/1542)).
-This branch still needs the shared reader. Until it is connected, Install reports that
-the reader is unavailable and leaves the library unchanged. Renaming a ZIP archive to
-`.fcgt` still fails. Export continues to write only FilmCraft templates.
+FilmCraft uses craft-mogrt to read these packages. A malformed or unsafe archive leaves
+the library unchanged. Renaming a ZIP archive to `.fcgt` still fails. Export continues
+to write only FilmCraft templates.
 
 For a readable package, the library keeps the original bytes under a content digest.
 Installing identical bytes twice keeps one copy. Packages with matching display names
 and different contents have distinct IDs. Browse uses the package poster, name and
 duration. A **Browse only** label means placement is unsupported. The install and list
 results expose `partial`, `canApply`, `issues` and `omitted`. Unknown dimensions or
-durations are null. A missing poster is reported, and never used as a timeline frame.
+durations are null. The poster is never used as a timeline frame.
+
+A **Partial** label identifies supported static Premiere graphics with limited styling.
+Apply or drag to place a graphic, then use Edit or the Properties panel to edit the
+native layers. A single unambiguous text control keeps its author ID. Text size and
+fill use defaults, fonts may be substituted, and unsupported styling such as strokes
+and shadows is omitted. Each placement has its own values. Saving the project carries
+the exact original package once per digest, including any metadata it contains.
+Removing the installed template does not remove that project copy. A package can be
+up to 64 MiB. Project storage is limited to 128 MiB of base64 package data in total.
+
+After Effects compositions remain **Browse only**. No editable layer or render is
+inferred from the preview. Use `graphics.template.list` to inspect `items` (the full
+ordered panel including groups, notes and hidden items) and `controls` (the visible
+author properties and defaults). `canApply` determines whether the card can be placed.
+Command results include font references and warnings. Import does not install fonts.
 
 Built-in templates are original designs made for FilmCraft in code (no image, font or
 template files): lower thirds (Slab, Rule, Ticker crawl), titles (Centered, Boxed), end credits
@@ -257,10 +272,10 @@ engine at runtime.
 | Command | Menu | Params |
 |---|---|---|
 | `graphics.template.list` | (query) | `query`, `category`, `source` (builtin / user) |
-| `graphics.template.apply` | Browse tab: drag or double-click | `template` (id, name or `.fcgt` path), `values` {control: value}, `time`, `track` |
+| `graphics.template.apply` | Browse tab: drag or double-click | `template` (id, name or `.fcgt`/`.mogrt` path), `values` {control: value}, `time`, `track` |
 | `graphics.template.export` | Graphics ▸ Export As Motion Graphics Template… | `clip`, `name`, `category`, `description`, `controls` [{`layer`, `param`, `name`, `kind`, `min`, `max`}], `path` (default: the user folder), `embedFonts` |
 | `file.exportGraphicsTemplate` | File ▸ Export ▸ Motion Graphics Template… | as above |
-| `graphics.template.install` | Graphics ▸ Install Motion Graphics Template… | `path` (`.fcgt` or `.mogrt`, subject to reader availability) |
+| `graphics.template.install` | Graphics ▸ Install Motion Graphics Template… | `path` (`.fcgt` or `.mogrt`) |
 | `graphics.template.remove` | Browse tab | `template` (user templates) |
 | `graphics.template.set` / `graphics.template.controls` | Essential Graphics ▸ Edit | `clip`, `control`, `value` / `values` |
 | `graphics.template.thumbnail` | (query) | `template`, `width`, `path` (PNG) |
