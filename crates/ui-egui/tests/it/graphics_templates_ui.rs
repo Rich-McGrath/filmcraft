@@ -230,7 +230,14 @@ fn package_cards_only_offer_placement_for_supported_graphics() {
     d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
     d.ok("ui.menu.invoke", json!({"id":"window.panel.EssentialGraphics"}));
     for name in ["01-lower-third", "03-font-test", "04-no-controls", "02-native-graphic"] {
-        let path = corpus.join(format!("{name}.mogrt"));
+        let file = format!("{name}.mogrt");
+        let path = corpus.join(&file);
+        let expected = filmcraft_project::template_packages::package_id(&std::fs::read(&path).unwrap());
+        let hash = expected.strip_prefix("mogrt:").unwrap();
+        assert!(
+            include_str!("../../../engine/src/graphic_templates/local.tsv").lines().any(|row| row.split_once('\t') == Some((hash, file.as_str()))),
+            "unrecognised local package"
+        );
         d.ok("ui.set", json!({"gfxTemplates":{"tab":"browse","browser":{"filter":name}}}));
         d.frames(3);
         d.ok("ui.click", json!({"id":"gfxTemplates.install"}));
@@ -240,6 +247,7 @@ fn package_cards_only_offer_placement_for_supported_graphics() {
         assert_eq!(cards.len(), 1, "{name} must be discoverable by its title");
         let key = &cards[0];
         let id = key.strip_prefix("gfxTemplates.item.").unwrap();
+        assert_eq!(id, expected);
         assert!(d.harness.query_all_by_label_contains(name).any(|n| n.accesskit_node().is_selected().is_some()));
         if name == "02-native-graphic" {
             d.ok("ui.drag", json!({"from":{"id":key},"to":{"id":"timeline.tracks","fx":0.85,"fy":0.08},"steps":16}));
