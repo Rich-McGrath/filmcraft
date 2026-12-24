@@ -30,6 +30,14 @@ Run stack15.py against private saved Wave14/Final timelines. Supply the case (he
 
 The driver checks movie names, Full resolution, 1.0 scale and draft status. Windows GetSystemTimes measures system-wide busy time during playback. Compare counts with timeline length and elapsed time. A pass should show every frame at normal speed. Monitor counters do not measure physical display scanout. Worker load and sample timing can vary.
 
+## Wave 19 progressive UHD playback
+
+Start playback in Full at 1× with overlapping live titles. Long disk-backed previews can start before the whole range is ready. The writer publishes a contiguous prefix only after each frame has been written. A rolling reader can consume that prefix while composition continues. The first frame uses the monitor compositor. For later pictures the worker requests a separate device on the same adapter and falls back to the monitor device if unavailable.
+
+The startup estimate discounts observed throughput and budgets at most 1.65 remaining unique pictures per second of buffered playback, leaving three seconds of reserve. This can still mean a long wait on mostly unique footage. The worker slows down after late refreshes. The stackMaxCatchUpFrames statistic records the largest buffered recovery in a preview. The transport retains the audio clock, holds new requests during recovery and presents already prepared pictures in order for at most 250 ms of recovery with up to 170 ms of lag. At 30 fps this allows five frames. This can produce uneven frame spacing even if the meter records no skipped pictures. The stackFrames statistic now reports committed timeline positions, while stackUniqueFrames counts submitted pictures including pending writes.
+
+For private desktop validation, stack19.py accepts the Wave 18 arguments. Use one pass, a fresh group and new text for each job. Run pp with 15 sections, ae with 9 and mixed with 10. The driver varies scale and opacity across sections, verifies live title controls and requests fresh Premiere and After Effects jobs when playback starts. The overlap rows contain elapsed seconds, shown frames, committed positions, peak Premiere PNG count and peak temporary After Effects movie bytes. Retain only code in version control.
+
 ## Wave 18 preview preparation
 
 The disk path now packs 256-byte blocks and merges adjacent uniform blocks with the same RGBA value. A bounded worker compresses and writes while later frames compose. For repeated live titles, the index compares enabled layers in order at their clip-local times. Only the clip identity and timeline start are normalized. The same source and settings on the same track can reuse the first stored picture. Other footage, unsupported effects, transitions or captions disable this shortcut. The stackUniqueFrames counter counts stored pictures and stackFrames counts covered timeline frames. A new project revision can require fresh preparation.
