@@ -26,6 +26,7 @@ const MAX_CHANNELS: usize = 64;
 /// Underrun counters for the current (or last) play, readable from any thread (`perf.stats`).
 #[derive(Debug, Default)]
 pub struct AudioStats {
+    pub signal_callbacks: AtomicU64,
     /// Device callbacks served.
     pub callbacks: AtomicU64,
     /// Callbacks the ring could not fill completely.
@@ -39,6 +40,7 @@ pub struct AudioStats {
 
 impl AudioStats {
     pub fn reset(&self) {
+        self.signal_callbacks.store(0, Ordering::Relaxed);
         self.callbacks.store(0, Ordering::Relaxed);
         self.underruns.store(0, Ordering::Relaxed);
         self.missing_frames.store(0, Ordering::Relaxed);
@@ -48,6 +50,7 @@ impl AudioStats {
     pub fn to_json(&self, sample_rate: u32) -> serde_json::Value {
         let min = self.min_lead_frames.load(Ordering::Relaxed);
         serde_json::json!({
+            "signalCallbacks": self.signal_callbacks.load(Ordering::Relaxed),
             "callbacks": self.callbacks.load(Ordering::Relaxed),
             "underruns": self.underruns.load(Ordering::Relaxed),
             "missingFrames": self.missing_frames.load(Ordering::Relaxed),
@@ -177,6 +180,9 @@ where
         let have = ring.pop(buf, dev_ch, ch);
         if let Some(rest) = buf.get_mut(have * dev_ch..) {
             rest.fill(0.0);
+        }
+        if buf.iter().any(|s| s.abs() > 0.00001) {
+            stats.signal_callbacks.fetch_add(1, Ordering::Relaxed);
         }
         let n = buf.len() / dev_ch;
         if have < n {

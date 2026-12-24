@@ -1,0 +1,162 @@
+//! Full-scale, short GPU previews. Cache the compositor's actual output
+//! so that playback with audio only has to present one texture per frame.
+use crate::{
+    FilmcraftApp,
+    frames::{FrameKey, Target},
+};
+use eframe::wgpu;
+use web_time::Instant;
+
+#[derive(Default)]
+pub(crate) struct Stack {
+    first: Option<FrameKey>,
+    end: i64,
+    epoch: u64,
+    views: Vec<wgpu::TextureView>,
+    touched: Option<Instant>,
+    pub(crate) preparing: bool,
+}
+
+fn fits(frames: i64, width: u32, height: u32, mib: u64) -> bool {
+    let bytes = u64::from(width) * u64::from(height);
+    frames > 0 && bytes > 0 && bytes.saturating_mul(4).saturating_mul(frames as u64) <= mib.min(7680) * 1024 * 1024
+}
+
+impl Stack {
+    pub(crate) fn count(&self) -> usize {
+        self.views.len()
+    }
+    pub(crate) fn contains(&self, key: FrameKey) -> bool {
+        self.first.is_some_and(|first| first == FrameKey { frame: first.frame, ..key } && (first.frame..self.end).contains(&key.frame))
+    }
+    pub(crate) fn ready(&self, key: FrameKey) -> bool {
+        self.contains(key) && self.first.is_some_and(|f| f.frame + self.count() as i64 == self.end)
+    }
+}
+
+impl FilmcraftApp {
+    pub(crate) fn expire_stack(&mut self) {
+        if let Some(g) = self.gpu.as_mut() {
+            let c = &mut g.stack;
+            if c.first.is_some_and(|f| f.revision != self.session.render_revision() || c.epoch != self.session.document_epoch)
+                || (!self.playback.playing && c.touched.is_some_and(|t| t.elapsed().as_secs() >= 60))
+            {
+                *c = Stack::default();
+            }
+            if !self.playback.playing {
+                c.preparing = false;
+            }
+        }
+    }
+
+    pub(crate) fn prepare_stack(&mut self, ctx: &egui::Context, key: FrameKey, end: i64) -> Option<egui::TextureId> {
+        let Target::SequencePlan(..) = key.target else { return None };
+        if key.size != 1000 || key.draft || self.playback.speed != 1.0 || self.session.voiceover.recording() || self.ui.mode == crate::state::Mode::Export {
+            return None;
+        }
+        let gpu = self.gpu.as_mut()?;
+        if gpu.broken.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let c = &mut gpu.stack;
+        let q = self.session.active_sequence()?;
+        let (w, h) = (q.settings.width, q.settings.height);
+        let preroll = self.playback.preroll.is_some();
+        if !c.contains(key) || c.end != end || c.epoch != self.session.document_epoch {
+            if !preroll || w != 3840 || h != 2160 || !fits(end - key.frame, w, h, option_env!("FILMCRAFT_STACK_CACHE_MIB")?.parse().ok()?) {
+                return None;
+            }
+            let at = self.session.playhead();
+            if q.video_tracks
+                .iter()
+                .filter(|t| t.enabled)
+                .flat_map(|t| &t.items)
+                .filter(|it| it.enabled && it.start <= at && it.end() > at && filmcraft_engine::graphic_templates::live_id(it).is_some())
+                .take(2)
+                .count()
+                < 2
+            {
+                return None;
+            }
+            *c = Stack { first: Some(key), end, epoch: self.session.document_epoch, ..Default::default() };
+        }
+        let first = c.first?;
+        c.touched = Some(Instant::now());
+        if !c.ready(key) {
+            if !preroll {
+                return None;
+            }
+            let next = FrameKey { frame: first.frame + c.count() as i64, ..first };
+            let rate = self.session.sequence_rate();
+            let plan = self.frames.get_plan(&next);
+            // Feed the workers in order. Two eight-layer 4K plans already
+            // occupy almost the entire normal plan cache.
+            for f in next.frame..(next.frame + 2).min(end) {
+                self.frames.request(FrameKey { frame: f, ..next }, rate.tick_of(f), 1.0, &self.session.project, 1);
+            }
+            c.preparing = true;
+            ctx.request_repaint();
+            if let Some(plan) = plan {
+                let device = &gpu.render_state.device;
+                let queue = &gpu.render_state.queue;
+                if crate::gpu::plan_side(&plan.plan) > gpu.max_texture as usize {
+                    return None;
+                }
+                let (view, size) = gpu.compositor.composite_prepared(&plan.plan, Some(&plan.prepared));
+                if size != (w, h) {
+                    return None;
+                }
+                let extent = view.texture().size();
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("FilmCraft UHD playback frame"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: view.texture().format(),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                encoder.copy_texture_to_texture(view.texture().as_image_copy(), tex.as_image_copy(), extent);
+                queue.submit([encoder.finish()]);
+                c.views.push(tex.create_view(&Default::default()));
+                self.ui.status = format!("Preparing 4K preview  {}/{}", c.count(), end - first.frame);
+            }
+        }
+        if preroll {
+            self.playback.preroll_ready = c.ready(key);
+            c.preparing = !self.playback.preroll_ready;
+            if !c.preparing {
+                self.ui.status = tl!("Ready").to_string();
+            }
+        }
+        let view = c.views.get((key.frame - first.frame) as usize)?;
+        let mut renderer = gpu.render_state.renderer.write();
+        let dev = &gpu.render_state.device;
+        let id = match gpu.texture {
+            Some(id) => {
+                renderer.update_egui_texture_from_wgpu_texture(dev, view, wgpu::FilterMode::Linear, id);
+                id
+            }
+            None => renderer.register_native_texture(dev, view, wgpu::FilterMode::Linear),
+        };
+        gpu.texture = Some(id);
+        gpu.size = (w, h);
+        gpu.last_key = Some(key);
+        Some(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_uhd_storage() {
+        assert!(fits(240, 3840, 2160, 7680));
+        assert!(!fits(250, 3840, 2160, 7680));
+        assert!(!fits(240, 3840, 2160, 4096));
+        assert!(!fits(0, 3840, 2160, 7680));
+        assert!(!fits(i64::MAX, 3840, 2160, u64::MAX));
+    }
+}

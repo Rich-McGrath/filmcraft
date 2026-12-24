@@ -26,6 +26,7 @@ impl FilmcraftApp {
                 let max_texture = rs.device.limits().max_texture_dimension_2d;
                 self.frames.set_raw_16bit(compositor.uploads_raw_16bit());
                 self.gpu = Some(GpuState {
+                    stack: Default::default(),
                     render_state: rs,
                     compositor,
                     texture: None,
