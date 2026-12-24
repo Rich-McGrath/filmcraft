@@ -124,7 +124,7 @@ Timecode and Clip Name effects also draw with the text engine.
 | `graphics.selectNextLayer`, `graphics.selectPreviousLayer` | Select ▸ Select Next / Previous Layer (⌥⌘], ⌥⌘[) | cycles the selected layer |
 | `graphics.resetAllParameters` | Reset All Parameters | `layers` (default: the selected layers, else all) — appearance, text formatting and transform back to defaults; text, shape and geometry kept |
 | `graphics.resetDuration` | Reset Duration | `seconds` (5), limited by the next clip on the track |
-| `graphics.list` | (query) | `clip` — layers with names, kinds, text, `textType` (point / paragraph), `box`, `overflow` (the box hides text), position, anchor, scale and on-canvas quads |
+| `graphics.list` | (query) | `clip` — layers with names, kinds, text, `textType` (point / paragraph), `box`, `overflow` (the box hides text), `usesEmbeddedFont` (at least one shaped glyph uses a private package face), position, anchor, scale and on-canvas quads |
 | `fonts.list` | (query) | `system` (scan system font folders, default true) — families and styles |
 
 Without `clip`, commands use the selected graphic clip, else the topmost graphic clip under the
@@ -289,7 +289,8 @@ PostScript names the package declares. The reader accepts at most eight font fil
 and 16 MiB of font data per archive. Restricted, ambiguous and malformed faces are
 skipped. Check `issues` for warnings. Apply reports how many private faces loaded
 in `privateFontCount`. Global `fontsRegistered` stays zero. The original package
-in the project supplies the faces again after reopening. The system font picker,
+in the project supplies the faces again after reopening. Canvas hit testing, caret placement,
+paragraph wrapping, alignment and pinning use the same faces as playback. The system font picker,
 other graphics and external rendering hosts do not gain these faces. A reference
 without embedded data still needs a separately available font. Ensure you have
 the rights to share an original package before sending the project to others.

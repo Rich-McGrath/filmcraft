@@ -66,6 +66,11 @@ impl PrivateFonts {
         CURRENT.with_borrow(|fonts| fonts.0.first().map(|(_, face)| face.id))
     }
 
+    /// Whether a shaped glyph came from this package's face set.
+    pub fn contains(&self, id: FaceId) -> bool {
+        self.0.iter().any(|(_, f)| f.id == id)
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }

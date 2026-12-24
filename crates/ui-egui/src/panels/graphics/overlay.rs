@@ -12,7 +12,7 @@ use super::canvas::{canvas_target, screen_scale, sp, to_canvas, visible_layers};
 use super::handles::{is_paragraph, props_for};
 use super::layer_identity::layer_display_name_view;
 use super::text_of;
-use super::{FilmcraftApp, LayerContent, LayerView, Pos2, Rect, Tool, Value, json, pos2, selected_graphic, text_layout};
+use super::{FilmcraftApp, LayerContent, LayerView, Pos2, Rect, Tool, Value, json, pos2, selected_graphic};
 use crate::panels::monitor::Which;
 use crate::panels::monitor_view;
 
@@ -177,7 +177,7 @@ impl SelectedLayer<'_> {
             .inside_moves(false)
             .session_arrows(false)
             .session_commit(false)
-            .overflow(paragraph.is_some_and(|t| text_layout(t).overflow))
+            .overflow(paragraph.is_some() && v.layout.as_ref().is_some_and(|l| l.overflow))
             .overflow_mark(OverflowMark::Alert)
             .reach(self.reach)
             .show_at(ui, box_rect);

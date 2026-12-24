@@ -9,11 +9,12 @@ use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::FocusRequest;
 use filmcraft_project::graphic::TextProps;
+use filmcraft_text::fonts::PrivateFonts;
 use filmcraft_text::layout::Layout;
 use serde_json::{Value, json};
 
 use super::layer_identity::{current_layer_identity, current_layer_text, layer_fingerprint};
-use super::{Affine, ClipId, FilmcraftApp, GfxEdit, ItemKind, Session, Vec2, eval_layer, layer_indices, layer_matrix, text_layout};
+use super::{Affine, ClipId, FilmcraftApp, GfxEdit, ItemKind, Session, Vec2, layer_indices, layer_matrix, text_layout};
 use crate::dock::PanelKind;
 
 /// Start editing the specified layer with a selection in character offsets.
@@ -120,11 +121,16 @@ pub(crate) fn reconcile(app: &mut FilmcraftApp) {
 struct GraphicsTextHost {
     props: TextProps,
     layout: Arc<Layout>,
+    fonts: PrivateFonts,
     matrix: Affine,
     locked: bool,
 }
 
 impl GraphicsTextHost {
+    fn new(props: TextProps, matrix: Affine, locked: bool, fonts: PrivateFonts) -> Self {
+        Self { layout: fonts.draw(|| text_layout(&props)), fonts, props, matrix, locked }
+    }
+
     fn byte(&self, at: usize) -> usize {
         self.props.text.char_indices().nth(at).map_or(self.props.text.len(), |(i, _)| i)
     }
@@ -182,7 +188,7 @@ impl TextEditorHost for GraphicsTextHost {
         }
         let bytes = self.byte(range.start)..self.byte(range.end);
         self.props.text.replace_range(bytes, text);
-        self.layout = text_layout(&self.props);
+        self.layout = self.fonts.draw(|| text_layout(&self.props));
         let end = range.start + text.chars().count();
         Some(TextReplacement::new(range.start..end, TextSelection::caret_at(end)))
     }
@@ -332,8 +338,10 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         end(app);
         return;
     };
-    let time = item.source_time_at(app.session.playhead());
-    let Some(spec) = eval_layer(&item.effects[index], time, (*width, *height)) else {
+    let time = item.effect_time_at(app.session.playhead());
+    let fonts = filmcraft_render::graphic_clip::item_fonts(&app.session.project, item);
+    let shown = fonts.draw(|| filmcraft_render::graphic_clip::item_layer_specs(item, time, (*width, *height)));
+    let Some((_, spec)) = shown.into_iter().find(|(i, _)| *i == index) else {
         end(app);
         return;
     };
@@ -354,7 +362,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     let square = Affine::scale(f64::from(doc.width()) / f64::from(frame.0.max(1)), 1.0);
     let matrix = square.then_apply(&filmcraft_render::motion_matrix(seq, item, (*width, *height), None, time).then_apply(&layer_matrix(&spec)));
     let locked = seq.track(track).is_none_or(|t| t.locked);
-    let mut host = GraphicsTextHost { layout: text_layout(&props), props, matrix, locked };
+    let mut host = GraphicsTextHost::new(props, matrix, locked, fonts);
     let mut rect = egui::Rect::NOTHING;
     let env = Env::of(ui);
     let view = craft::ui::canvas::canvas_space(&env.view()).map(|space| space.view);
@@ -421,10 +429,25 @@ mod tests {
     /// A host over paragraph text that wraps into several lines.
     fn wrapped() -> GraphicsTextHost {
         let effect = filmcraft_project::graphic::new_text_layer("alpha beta gamma delta epsilon zeta", Vec2::new(0.0, 0.0), 40.0);
-        let spec = eval_layer(&effect, filmcraft_time::Tick::ZERO, (1920, 1080)).expect("a text layer");
+        let spec = filmcraft_project::graphic::eval_layer(&effect, filmcraft_time::Tick::ZERO, (1920, 1080)).expect("a text layer");
         let mut props = super::super::text_of(&spec).cloned().expect("text");
         props.box_width = 260.0;
-        GraphicsTextHost { layout: text_layout(&props), props, matrix: Affine::IDENTITY, locked: false }
+        GraphicsTextHost::new(props, Affine::IDENTITY, false, PrivateFonts::default())
+    }
+
+    #[test]
+    fn reflow_keeps_the_title_face_private_during_editing() {
+        // The existing OFL face in assets/fonts is also bundled, so a fallback
+        // can look identical. Check the shaped glyph's actual face identity.
+        let mut props = wrapped().props;
+        props.font = "JetBrainsMono-Regular".into();
+        let fonts = PrivateFonts::new(std::iter::once((props.font.as_str(), filmcraft_text::fonts::JETBRAINS_MONO_REGULAR)));
+        let mut host = GraphicsTextHost::new(props, Affine::IDENTITY, false, fonts);
+        let first = host.layout.glyphs[0].face;
+        assert!(host.fonts.contains(first));
+        host.replace(0..5, "updated", EditKind::Typed).unwrap();
+        assert_eq!(host.layout.glyphs[0].face, first);
+        assert_ne!(text_layout(&host.props).glyphs[0].face, first);
     }
 
     /// Vertical-text columns end at every mandatory line break, not only `\n`, and the break itself is in no column.

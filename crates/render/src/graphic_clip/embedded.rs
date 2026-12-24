@@ -58,9 +58,11 @@ pub fn template_fonts(packages: &Packages, id: &str) -> PrivateFonts {
     faces
 }
 
+/// Keep the same scoped faces for an edit and any reflow it triggers.
+pub fn item_fonts(project: &Project, item: &TrackItem) -> PrivateFonts {
+    item.graphic.as_ref().and_then(|meta| meta.template.as_ref()).map(|link| template_fonts(&project.template_packages, &link.id)).unwrap_or_default()
+}
+
 pub fn with_template_fonts<T>(project: &Project, item: &TrackItem, draw: impl FnOnce() -> T) -> T {
-    let Some(link) = item.graphic.as_ref().and_then(|meta| meta.template.as_ref()) else {
-        return PrivateFonts::default().draw(draw);
-    };
-    template_fonts(&project.template_packages, &link.id).draw(draw)
+    item_fonts(project, item).draw(draw)
 }

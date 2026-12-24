@@ -15,7 +15,7 @@ use craft::ui::primitives::{Draw, PaintShape, StrokeWidth};
 
 use super::canvas::{canvas_target, to_canvas, unscale, visible_layers};
 use super::overlay::{deselect_on_monitor, new_text_action, program_doc, run_actions};
-use super::{Affine, ClipId, FilmcraftApp, LayerView, Pos2, Rect, Tool, Value, Vec2, json, pos2, selected_graphic, text_layout, text_of};
+use super::{Affine, ClipId, FilmcraftApp, LayerView, Pos2, Rect, Tool, Value, Vec2, json, pos2, selected_graphic, text_of};
 
 /// The graphics tools (`app.graphics_tools`): each keeps its own gesture between passes.
 pub(crate) struct GraphicsTools {
@@ -235,7 +235,7 @@ impl Scene {
 /// text, else the end.
 fn caret_at(v: &LayerView, at: Point) -> usize {
     let Some(t) = text_of(&v.spec) else { return 0 };
-    let byte = v.to_local(doc_pos(at)).map_or(t.text.len(), |(x, y)| text_layout(t).hit(x, y));
+    let byte = v.to_local(doc_pos(at)).zip(v.layout.as_ref()).map_or(t.text.len(), |((x, y), layout)| layout.hit(x, y));
     t.text.char_indices().take_while(|(i, _)| *i < byte).count()
 }
 
