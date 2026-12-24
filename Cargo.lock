@@ -2150,9 +2150,11 @@ name = "craft-mogrt"
 version = "0.1.0"
 dependencies = [
  "craft-aep",
+ "craft-font-store",
  "craft-zip",
  "serde",
  "serde_json",
+ "skrifa 0.47.0",
  "thiserror 2.0.21",
 ]
 
