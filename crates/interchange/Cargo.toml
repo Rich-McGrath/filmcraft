@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 craft-timeline = { workspace = true, features = ["xml", "otio"] }
 craft-prproj = { workspace = true }
+craft-prproj-native = { workspace = true }
 filmcraft-time = { workspace = true }
 filmcraft-geom = { workspace = true }
 filmcraft-color = { workspace = true }

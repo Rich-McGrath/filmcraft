@@ -1448,7 +1448,7 @@ dependencies = [
  "craft-text",
  "craft-theme",
  "craft-theme-store",
- "craft-timeline",
+ "craft-timeline 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "craft-ui",
  "craft-update",
  "craft-web-api",
@@ -1465,7 +1465,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63b
 dependencies = [
  "craft-audio",
  "craft-cfb",
- "craft-timeline",
+ "craft-timeline 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "thiserror 2.0.21",
 ]
 
@@ -1498,7 +1498,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63b
 dependencies = [
  "candle-core",
  "candle-nn",
- "craft-time",
+ "craft-time 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "rayon",
  "serde",
  "serde_json",
@@ -1601,7 +1601,7 @@ name = "craft-captions"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa#52b9746cbc2f5e2952f63bedda247643cd0614fa"
 dependencies = [
- "craft-timeline",
+ "craft-timeline 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "craft-xml",
  "thiserror 2.0.21",
 ]
@@ -1941,7 +1941,7 @@ dependencies = [
  "craft-atomic",
  "craft-font-catalog",
  "craft-font-os-windows",
- "craft-zip",
+ "craft-zip 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "flate2",
  "log",
  "ruzstd",
@@ -1967,7 +1967,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa#52b9746cbc2f5e2952f63bedda247643cd0614fa"
 dependencies = [
  "craft-color",
- "craft-time",
+ "craft-time 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "rayon",
  "serde",
 ]
@@ -2160,7 +2160,7 @@ dependencies = [
  "craft-color",
  "craft-frame",
  "craft-media",
- "craft-time",
+ "craft-time 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "craft-video",
  "serde",
  "thiserror 2.0.21",
@@ -2194,6 +2194,16 @@ dependencies = [
  "craft-tiff",
  "quick-xml 0.41.0",
  "serde",
+]
+
+[[package]]
+name = "craft-mogrt"
+version = "0.1.0"
+dependencies = [
+ "craft-zip 0.1.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2236,7 +2246,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa#52b9746cbc2f5e2952f63bedda247643cd0614fa"
 dependencies = [
  "craft-xml",
- "craft-zip",
+ "craft-zip 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "log",
  "thiserror 2.0.21",
 ]
@@ -2403,10 +2413,23 @@ dependencies = [
 [[package]]
 name = "craft-prproj"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "craft-timeline 0.1.0",
+ "flate2",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-prproj"
+version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa#52b9746cbc2f5e2952f63bedda247643cd0614fa"
 dependencies = [
  "base64 0.23.1",
- "craft-timeline",
+ "craft-timeline 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "flate2",
  "roxmltree",
  "serde",
@@ -2612,10 +2635,27 @@ dependencies = [
 [[package]]
 name = "craft-time"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-time"
+version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa#52b9746cbc2f5e2952f63bedda247643cd0614fa"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-timeline"
+version = "0.1.0"
+dependencies = [
+ "craft-time 0.1.0",
+ "serde",
+ "web-time",
 ]
 
 [[package]]
@@ -2626,7 +2666,7 @@ dependencies = [
  "craft-behavior",
  "craft-keymap",
  "craft-theme",
- "craft-time",
+ "craft-time 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "craft-ui",
  "craft-xml",
  "egui",
@@ -2969,6 +3009,15 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa#52b9746cbc2f5e2952f63bedda247643cd0614fa"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-zip"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
@@ -4180,9 +4229,11 @@ dependencies = [
  "craft-docpath",
  "craft-docx",
  "craft-media",
+ "craft-mogrt",
+ "craft-prproj 0.1.0",
  "craft-wordmodel",
  "craft-xml",
- "craft-zip",
+ "craft-zip 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "dirs",
  "filmcraft-audio-dsp",
  "filmcraft-captions",
@@ -4332,8 +4383,9 @@ version = "0.21.1"
 dependencies = [
  "craft-aaf",
  "craft-audio",
- "craft-prproj",
- "craft-timeline",
+ "craft-prproj 0.1.0",
+ "craft-prproj 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
+ "craft-timeline 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "filmcraft-cfb",
  "filmcraft-color",
  "filmcraft-geom",
@@ -4383,7 +4435,7 @@ dependencies = [
  "craft-sniff",
  "craft-tga",
  "craft-tiff",
- "craft-zip",
+ "craft-zip 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
  "exr",
  "filmcraft-color",
  "filmcraft-dng",
@@ -4437,6 +4489,7 @@ dependencies = [
 name = "filmcraft-project"
 version = "0.21.1"
 dependencies = [
+ "base64 0.22.1",
  "filmcraft-color",
  "filmcraft-geom",
  "filmcraft-media",
@@ -4444,6 +4497,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "url",
 ]
@@ -4506,8 +4560,8 @@ dependencies = [
 name = "filmcraft-time"
 version = "0.21.1"
 dependencies = [
- "craft-time",
- "craft-timeline",
+ "craft-time 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
+ "craft-timeline 0.1.0 (git+https://github.com/storytold/craft-libs?rev=52b9746cbc2f5e2952f63bedda247643cd0614fa)",
 ]
 
 [[package]]

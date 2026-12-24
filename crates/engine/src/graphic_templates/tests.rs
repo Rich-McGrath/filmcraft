@@ -164,47 +164,135 @@ fn template_export_install_apply_round_trip() {
     assert!(s2.execute("graphics.template.list", json!({"source": "user"})).unwrap().as_array().unwrap().is_empty());
 }
 
-// The reader is stubbed for this branch only. This opaque input exercises library policy,
-// not archive recognition. FilmCraft #3453 and EffectCraft #1542 supersede blanket refusal.
-pub(super) const STUB_PACKAGE: &[u8] = b"opaque test input for the package reader";
+// Local, privately held T1–T4 from blank projects, made under the contributor's
+// direction in a separate UI session. The manifest records origin and hashes.
+fn local_template(name: &str) -> Option<Vec<u8>> {
+    let Some(root) = std::env::var_os("CRAFT_MOGRT") else {
+        assert!(std::env::var_os("CRAFT_MOGRT_REQUIRED").is_none(), "Set CRAFT_MOGRT to the private Tier 1 folder");
+        eprintln!("No local MOGRT corpus supplied");
+        return None;
+    };
+    use sha2::{Digest, Sha256};
+    let file = std::path::PathBuf::from(root).join(name);
+    let bytes = std::fs::read(file).unwrap();
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    assert!(include_str!("local.tsv").lines().any(|row| row.split_once('\t') == Some((&hash, name))), "unrecognised fixture");
+    Some(bytes)
+}
 
 #[test]
 fn mogrt_install_preserves_the_package_and_browses_without_placing_a_blank_clip() {
+    let Some(bytes) = local_template("04-no-controls.mogrt") else { return };
     let mut s = demo("gt-package");
-    let path = tmp_dir("gt-package-original").join("incoming.MOGRT");
-    std::fs::write(&path, STUB_PACKAGE).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incoming.MOGRT");
+    std::fs::write(&path, &bytes).unwrap();
     let (revision, _) = super::shared_library(&mut s);
     let installed = s.execute("graphics.template.install", json!({"path": path})).unwrap();
     assert_ne!(revision, super::shared_library(&mut s).0);
     let dest = std::path::Path::new(installed["path"].as_str().unwrap());
     assert_eq!(dest.parent(), super::user_templates_dir(&s).as_deref());
-    assert_eq!(std::fs::read(dest).unwrap(), STUB_PACKAGE);
+    assert_eq!(std::fs::read(dest).unwrap(), bytes);
     assert!(s.execute("graphics.template.remove", json!({"template": path})).is_err());
     assert!(path.exists());
     s.execute("graphics.template.install", json!({"path": path})).unwrap();
-    std::fs::remove_file(path).unwrap();
-    let cards = s.execute("graphics.template.list", json!({"source":"user","query":"card"})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let cards = s.execute("graphics.template.list", json!({"source":"user","query":"no-controls"})).unwrap();
     assert_eq!(cards, json!([installed]));
-    assert_eq!(installed["seconds"], 7.5);
+    assert_eq!(installed["seconds"], 5.0);
     assert_eq!(installed["canApply"], false);
-    assert!(installed["issues"].as_array().unwrap().contains(&json!("UnknownControl")));
+    assert_eq!(installed["controls"], json!([]));
+    assert_eq!(installed["items"][0]["kind"], "comment");
+    assert_eq!(installed["items"][0]["text"], "Fixed scale animation");
+    assert!(installed["issues"].as_array().unwrap().contains(&json!("PlacementUnsupported")));
     let key = json!({"template": installed["id"], "width": 80});
     let thumbnail = s.execute("graphics.template.thumbnail", key.clone()).unwrap();
-    assert_eq!((thumbnail["width"].as_u64(), thumbnail["height"].as_u64()), (Some(80), Some(40)));
+    assert_eq!((thumbnail["width"].as_u64(), thumbnail["height"].as_u64()), (Some(80), Some(45)));
     let png = filmcraft_project::gtemplate::base64_decode(thumbnail["pngBase64"].as_str().unwrap()).unwrap();
-    assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(0, 0).0, [255, 0, 0, 255]);
+    let [red, green, blue, alpha] = image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(40, 22).0;
+    assert!(red > green && red > blue && alpha == 255);
     let before = s.history.undo.len();
     assert!(s.execute("graphics.template.apply", key.clone()).is_err());
     assert!(s.execute("graphics.template.apply", json!({"template":dest})).is_err());
     assert_eq!(before, s.history.undo.len());
     std::fs::write(dest, b"other content").unwrap();
-    let original = tmp_dir("gt-package-collision").join("again.mogrt");
-    std::fs::write(&original, STUB_PACKAGE).unwrap();
-    assert!(s.execute("graphics.template.install", json!({"path": original})).is_err());
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(s.execute("graphics.template.install", json!({"path": path})).is_err());
     assert_eq!(std::fs::read(dest).unwrap(), b"other content");
-    std::fs::write(dest, STUB_PACKAGE).unwrap();
+    std::fs::write(dest, &bytes).unwrap();
     s.execute("graphics.template.remove", key).unwrap();
     assert!(!dest.exists());
+}
+
+#[test]
+fn mogrt_aep_reports_groups_and_font_references_without_faking_placement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = demo("gt-aep");
+    s.prefs_path = Some(dir.path().join("prefs.json"));
+    for name in ["01-lower-third.mogrt", "03-font-test.mogrt"] {
+        let Some(bytes) = local_template(name) else { return };
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let card = s.execute("graphics.template.install", json!({"path":path})).unwrap();
+        assert_eq!(card["canApply"], false);
+        assert_eq!(card["fonts"], json!(["SourceCodePro-Bold"]));
+        assert_eq!(card["controls"][0]["font"]["face"], card["fonts"][0]);
+        if name.starts_with("01") {
+            assert_eq!(card["items"][0]["name"], "Identity");
+            assert_eq!(card["controls"][0]["groupId"], card["items"][0]["id"]);
+            assert_eq!(card["controls"][0]["default"], "Mira Vale");
+            assert_eq!(card["items"][2]["name"], "Shadow");
+            assert_eq!(card["controls"][1]["groupId"], card["items"][2]["id"]);
+            assert_eq!(card["controls"][1]["kind"], "color");
+            assert_eq!(card["controls"][2]["default"], 50.0);
+            assert_eq!(card["controls"][3]["default"], false);
+        } else {
+            assert_eq!(card["controls"][0]["default"], "Orbit 03");
+        }
+        assert!(s.execute("graphics.template.apply", json!({"template":card["id"]})).is_err());
+    }
+    assert!(s.project.template_packages.is_empty());
+}
+
+#[test]
+fn mogrt_native_instances_keep_one_original_after_removal_and_reopen() {
+    let Some(bytes) = local_template("02-native-graphic.mogrt") else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = demo("gt-native");
+    s.prefs_path = Some(dir.path().join("prefs.json"));
+    let path = dir.path().join("original.mogrt");
+    std::fs::write(&path, &bytes).unwrap();
+    let card = s.execute("graphics.template.install", json!({"path":path})).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(card["canApply"], true);
+    assert_eq!(card["controls"].as_array().unwrap().len(), 1);
+    let key = card["id"].as_str().unwrap();
+    let id = card["controls"][0]["id"].as_str().unwrap();
+    let params = json!({"template":key});
+    assert!(s.execute("graphics.template.apply", json!({"template":key,"values":{"missing":"oops"}})).is_err());
+    assert!(s.project.template_packages.is_empty());
+    let placed = s.execute("graphics.template.apply", params.clone()).unwrap();
+    assert_eq!(placed["controls"][0]["id"], id);
+    let one = clip_of(&placed);
+    assert_eq!(s.project.template_packages.original(key).unwrap(), bytes);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.template_packages.is_empty());
+    s.execute("edit.redo", json!({})).unwrap();
+    let two = clip_of(&s.execute("graphics.template.apply", params.clone()).unwrap());
+    s.execute("graphics.template.set", json!({"clip":one.0,"control":id,"value":"Edited"})).unwrap();
+    assert_eq!(texts(&s, one), ["Edited"]);
+    assert_eq!(texts(&s, two), ["Field Notes  /  02"]);
+    let project = dir.path().join("offline.fcproj");
+    s.execute("file.saveAs", json!({"path":project})).unwrap();
+    s.execute("graphics.template.remove", params).unwrap();
+    let mut reopened = Session::default();
+    reopened.execute("file.open", json!({"path":project})).unwrap();
+    assert_eq!(reopened.project.template_packages.original(key).unwrap(), bytes);
+    assert_eq!(texts(&reopened, one), ["Edited"]);
+    assert_eq!(texts(&reopened, two), ["Field Notes  /  02"]);
+    reopened.execute("graphics.template.set", json!({"clip":two.0,"control":id,"value":"Independent"})).unwrap();
+    assert_eq!(texts(&reopened, two), ["Independent"]);
+    assert_eq!(texts(&reopened, one), ["Edited"]);
 }
 
 #[test]

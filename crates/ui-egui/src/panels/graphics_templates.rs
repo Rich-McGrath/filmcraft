@@ -83,13 +83,18 @@ fn library_rows(input: &LibraryRows, _: &Env) -> Vec<PresetRow<String>> {
             let template = &entry.template;
             let translate = |text: &str| crate::i18n::I18N.t(crate::i18n::lang(), text).to_string();
             let category = translate(&template.category);
-            let (name, caption, hint) = if entry.browse_only() {
+            let (name, caption, hint) = if entry.is_package() {
                 let duration = if template.duration > Tick::ZERO {
                     tlf!("{value} s", value = format!("{:.2}", template.duration.seconds()))
                 } else {
                     tl!("Unknown duration").to_string()
                 };
-                (template.name.clone(), duration, tl!("Timeline placement is unsupported for this package.").to_string())
+                let hint = if entry.browse_only() {
+                    tl!("Timeline placement is unsupported for this package.").to_string()
+                } else {
+                    tl!("Editable native graphic. Text styling and fonts may differ.").to_string()
+                };
+                (template.name.clone(), duration, hint)
             } else {
                 let caption = if entry.path.is_some() { tlf!("{category} · My Template", category) } else { category };
                 (translate(&template.name), caption, translate(&template.description))
@@ -104,12 +109,16 @@ fn library_rows(input: &LibraryRows, _: &Env) -> Vec<PresetRow<String>> {
                 .tooltip(hint)
                 .keywords(words)
                 .automation_key(format!("gfxTemplates.item.{}", template.id));
-            let row = if entry.browse_only() {
+            let row = if entry.is_package() {
                 row.badge(TileBadge::new(
                     BadgeSlot::EndTop,
-                    BadgeKind::Text(tl!("Browse only").into()),
+                    BadgeKind::Text(if entry.browse_only() { tl!("Browse only").into() } else { tl!("Partial").into() }),
                     Tone::Neutral,
-                    Some(tl!("Timeline placement is unsupported for this package.").into()),
+                    Some(if entry.browse_only() {
+                        tl!("Timeline placement is unsupported for this package.").into()
+                    } else {
+                        tl!("Editable native graphic. Text styling and fonts may differ.").into()
+                    }),
                 ))
             } else {
                 row
@@ -279,6 +288,8 @@ fn browse(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         if let Some(entry) = selected_entry {
             if entry.browse_only() {
                 Text::new(tl!("Timeline placement is unsupported for this package.").to_string()).show(ui);
+            } else if entry.is_package() {
+                Text::new(tl!("Editable native graphic. Text styling and fonts may differ.").to_string()).show(ui);
             } else {
                 Text::new(tlf!("{n} editable properties", n = entry.template.controls.len())).shade(Shade::Faint).show(ui);
             }

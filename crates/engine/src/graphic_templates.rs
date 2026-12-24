@@ -73,13 +73,16 @@ pub struct LibraryEntry {
     pub template: GraphicsTemplate,
     /// None for built-in templates.
     pub path: Option<String>,
-    /// For packages, `template` is only a library card. Never instantiate it as an empty graphic.
+    /// Source metadata and poster. Only a successful native mapping populates layers.
     package: Option<mogrt::Package>,
 }
 
 impl LibraryEntry {
-    pub fn browse_only(&self) -> bool {
+    pub fn is_package(&self) -> bool {
         self.package.is_some()
+    }
+    pub fn browse_only(&self) -> bool {
+        self.is_package() && self.template.layers.is_empty()
     }
 
     /// A missing package poster must not be mistaken for a rendered frame.
@@ -369,12 +372,24 @@ fn place_template(s: &mut Session, p: &Value) -> Result<Value> {
     if entry.browse_only() {
         return Err(bad("graphics.template.apply", "This .mogrt is available for browsing only. Timeline placement is unsupported."));
     }
+    let package = if entry.is_package() && !s.project.template_packages.contains(&entry.template.id) {
+        let path = entry.path.as_deref().ok_or_else(|| bad("graphics.template.apply", "Missing package source"))?;
+        let bytes = mogrt::read_bytes(s, path)?;
+        let mut table = s.project.template_packages.clone();
+        table.retain_source(&entry.template.id, &bytes).map_err(|e| bad("graphics.template.apply", e))?;
+        Some(table)
+    } else {
+        None
+    };
     let t = entry.template;
     register_fonts(&t);
     let (w, h) = s.active_sequence().map(|q| (q.settings.width, q.settings.height)).ok_or(EngineError::NoSequence)?;
     let (layers, meta) = t.instantiate((w, h));
     let dur = t.duration;
     let clip = place_video_clip(s, "graphics.template.apply", &t.name, p, "Apply Graphics Template", layers, move |pr, (w, h, rate)| {
+        if let Some(table) = package {
+            pr.template_packages = table;
+        }
         let src = crate::graphics::graphic_source(pr, w, h, rate);
         (src, rate.snap_nearest(dur))
     })?;
@@ -388,7 +403,13 @@ fn place_template(s: &mut Session, p: &Value) -> Result<Value> {
         set_controls(s, clip, vals, None)?;
     }
     s.state.graphic_layers.clear();
-    Ok(json!({"clip": clip.0, "template": t.id, "name": t.name, "controls": t.controls.iter().map(control_json).collect::<Vec<_>>()}))
+    let mut response = json!({"clip": clip.0, "template": t.id, "name": t.name, "controls": t.controls.iter().map(control_json).collect::<Vec<_>>()});
+    if let Some(source) = entry.package {
+        response["partial"] = json!(!source.warnings.is_empty() || !source.issues.is_empty());
+        response["issues"] = json!(source.issues);
+        response["warnings"] = json!(source.warnings);
+    }
+    Ok(response)
 }
 
 fn template_controls(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1295,7 +1316,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "graphics.template.apply",
             "Apply Graphics Template",
             &[],
-            r#"{"template":id|name|path,"values":{control id or name: value}?,"time":ticks?,"track":index?}"#,
+            r#"{"template":id|name|path (native or supported .mogrt),"values":{control id or name: value}?,"time":ticks?,"track":index?}"#,
             has_seq,
             apply_template,
         ),
@@ -1308,14 +1329,7 @@ pub fn commands() -> Vec<CommandSpec> {
             export_template,
         ),
         spec("file.exportGraphicsTemplate", "Motion Graphics Template…", &["File", "Export"], r#"as graphics.template.export"#, has_graphic, export_template),
-        spec(
-            "graphics.template.install",
-            "Install Motion Graphics Template…",
-            G,
-            r#"{"path":str (.fcgt or .mogrt, subject to package reader availability)}"#,
-            always,
-            install_template,
-        ),
+        spec("graphics.template.install", "Install Motion Graphics Template…", G, r#"{"path":str (.fcgt or .mogrt)}"#, always, install_template),
         spec("graphics.template.remove", "Remove Graphics Template", &[], r#"{"template":id|name (a user template)}"#, always, remove_template),
         spec(
             "graphics.template.set",
