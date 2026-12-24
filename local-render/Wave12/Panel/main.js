@@ -1,5 +1,6 @@
 "use strict";
 const p=require('premierepro'), fs=require('uxp').storage.localFileSystem;
+const version='FilmCraft Render 1.1.1';
 const status=s=>document.getElementById('status').textContent=s;
 let root=null,busy=false;
 const norm=s=>String(s).replace(/\\/g,'/').replace(/^file:\/+/i,'').replace(/^\/\/\?\//,'').replace(/\/+/g,'/').replace(/^\/([A-Za-z]:)/,'$1').replace(/\/$/,'').toLowerCase();
@@ -139,24 +140,41 @@ async function render(folder,d){
   if(originalError)phase=originalError;
  }
 }
+// The producer removes completed jobs, including their frame files. A
+// directory handle from the previous listing can therefore be stale.
+async function pending(folder,d){
+ const stillListed=async()=> (await folder.getEntries()).some(e=>e.isFolder&&e.name===d.name);
+ try{
+  const names=(await d.getEntries()).map(f=>f.name);
+  if(names.includes('wake.txt')&&!names.includes('awake.txt')){
+   try{await session(folder)}
+   catch(e){status('Open the private FilmCraftRender project and select the FilmCraftRender sequence.');return false}
+   if(folder!==root)return false;
+   await write(d,'awake.txt',version);
+   status('Premiere ready');
+   return false;
+  }
+  if(!names.includes('request.json')||names.includes('started.txt')||folder!==root)return false;
+  await write(d,'started.txt','accepted');
+  return true;
+ }catch(error){
+  // A missing child in a live job or a broken grant is still an error.
+  if(await stillListed())throw error;
+  return false;
+ }
+}
+let queueWarning=null;
 async function tick(){
  if(!root||busy)return;
  busy=true;
  const folder=root;
  try{
-  for(const d of await folder.getEntries()){
+  const jobs=await folder.getEntries();
+  if(folder!==root)return;
+  for(const d of jobs){
    if(!d.isFolder||!/^job-[a-z0-9_]+$/.test(d.name))continue;
-   const names=(await d.getEntries()).map(f=>f.name);
-   if(names.includes('wake.txt')&&!names.includes('awake.txt')){
-    try{
-     await session(folder);
-     await write(d,'awake.txt','FilmCraft Render 1.1.0');
-     status('Premiere ready');
-    }catch(e){status('Waiting for the private render sequence')}
-    continue;
-   }
-   if(!names.includes('request.json')||names.includes('started.txt'))continue;
-   await write(d,'started.txt','accepted');
+   if(!await pending(folder,d))continue;
+   queueWarning=null;
    try{
     await render(folder,d);
     await write(d,'done.txt','exported');
@@ -169,8 +187,21 @@ async function tick(){
    }
    break;
   }
- }catch(e){status(String(e))}
- finally{busy=false}
+  if(queueWarning){
+   if(document.getElementById('status').textContent===queueWarning.message)status(queueWarning.previous);
+   queueWarning=null;
+  }
+ }catch(e){
+  if(folder===root){
+   const previous=queueWarning?queueWarning.previous:document.getElementById('status').textContent;
+   const message='Cannot access the render queue. Check Wave12 or use Connect folder. '+String(e).slice(0,180);
+   queueWarning={previous,message};
+   status(message);
+  }
+ }finally{
+  busy=false;
+  if(!root)status('Paused. Use Connect folder to resume.');
+ }
 }
 const folderKey='filmcraft.renderFolder';
 let epoch=0;
@@ -196,10 +227,14 @@ document.getElementById('connect').onclick=async()=>{
   ++epoch;
   const token=await fs.createPersistentToken(f);
   localStorage.setItem(folderKey,token);
-  await write(f,'connected.txt','FilmCraft Render 1.1.0');
+  await write(f,'connected.txt',version);
+  queueWarning=null;
   root=f;status('Connected. Waiting for FilmCraft.');
  }catch(e){status(String(e))}
 };
-document.getElementById('stop').onclick=()=>{++epoch;root=null;status('Paused after current job')};
+document.getElementById('stop').onclick=()=>{
+ ++epoch;root=null;queueWarning=null;
+ status(busy?'Pausing after the current job.':'Paused. Use Connect folder to resume.');
+};
 restore();
 setInterval(tick,500);

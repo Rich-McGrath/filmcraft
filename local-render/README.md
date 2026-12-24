@@ -30,6 +30,22 @@ Run stack15.py against private saved Wave14/Final timelines. Supply the case (he
 
 The driver checks movie names, Full resolution, 1.0 scale and draft status. Windows GetSystemTimes measures system-wide busy time during playback. Compare counts with timeline length and elapsed time. A pass should show every frame at normal speed. Monitor counters do not measure physical display scanout. Worker load and sample timing can vary.
 
+## Waves 20–24 private desktop candidate
+
+For the current Premiere panel, deployment checks and upgrade instructions see [PANEL.md](PANEL.md). Use the matching private worker scripts and panel 1.1.1. This development build is tied to the configured Python runtime and local render directory. FilmCraft leaves projects editable while the hosts render. Rapid changes to the same title share a trailing 450 ms deadline. Each host services the oldest eligible change first. Finished masters are checked again before linking after playback. Keep the last linked media until the update succeeds and save after the replacement appears.
+
+### Full-resolution preview
+
+The private Windows build enables FILMCRAFT_STACK_CACHE_MIB=7680 and FILMCRAFT_TITLE_BANK_MIB=7168 at compile time. The second value caps retained decoded pixel data at 7 GiB in system RAM on the test machine. It is an upper bound, not a reservation. Ordinary builds without the second setting skip the layer cache. Long previews use a rolling 16-picture GPU window and a bounded producer. Eligible layers retain a padded, chroma-aligned rectangle containing all nontransparent pixels. The compositor uses clip motion and opacity at each timeline position and can reuse the same source pixels across different placements. Cache entries belong to one document and render revision. Changing media or the project can require a new preparation pass.
+
+The shortcut is intentionally conservative. It is for 3840 × 2160 live media with normal blending, static axis-aligned transforms, frame sampling and ordinary playback speed. Masks, unsupported effects, transitions, captions and other ineligible content use the regular planner. After the pixel budget is exhausted, uncached frames can still use the lossless disk path. The per-preview disk ceiling is 48 GiB. Earlier disk or device errors fall back to ordinary playback. The cache is temporary. No preview data is distributed.
+
+### Private acceptance
+
+With the local Wave 16 recording and approved sources available, run stack24.py with case, new group, executable basename, distinct edit text, 2 and the section count. Use pp with 18 sections and ae and mixed with 12 each. The installed sources remain private. The driver checks install and library visibility, full-resolution rendered links, controls on each clip before and after playback, a second-section text change, continuous audio and application frame counters. It launches background edit bursts during replay. Review both cut exports and the background frame alongside telemetry. Keep test profiles, source files, renders, project files and output reports outside Git.
+
+In perf.stats, stackFrames counts addressable positions. stackLayerFrames counts planned positions backed by decoded layers. They still require GPU composition. stackLayerBytes counts retained source pixel bytes, excluding other allocations. stackDiskBytes measures preview scratch data only, excluding source movies and Adobe output. The host jobs have separate startup costs. Cold playback timing starts at Play once the full-size title movies are linked.
+
 ## Wave 19 progressive UHD playback
 
 Start playback in Full at 1× with overlapping live titles. Long disk-backed previews can start before the whole range is ready. The writer publishes a contiguous prefix only after each frame has been written. A rolling reader can consume that prefix while composition continues. The first frame uses the monitor compositor. For later pictures the worker requests a separate device on the same adapter and falls back to the monitor device if unavailable.

@@ -2,6 +2,9 @@
 !*/
 !.gitignore
 !README.md
+!/PANEL.md
+!/preflight.py
+!/test_preflight.py
 !/auto13.py
 !/stack14.py
 !/stack15.py
@@ -9,6 +12,7 @@
 !/stack17.py
 !/stack18.py
 !/stack19.py
+!/stack24.py
 !/prepare16.py
 !/test_startup.py
 !/render.py
