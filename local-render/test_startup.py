@@ -17,11 +17,13 @@ with TemporaryDirectory() as tmp:
     with patch.object(worker.time,'sleep'), patch.object(worker,'launch',side_effect=acknowledge) as launch:
         worker.connect(job)
         launch.assert_called_once()
+    assert not (job/'wake.txt').exists()
     job=worker.queue/'job-another'
     job.mkdir()
     with patch.object(worker.time,'sleep',side_effect=lambda _:acknowledge()),patch.object(worker,'launch') as launch:
         worker.connect(job)
         launch.assert_not_called()
+    assert not (job/'wake.txt').exists()
     job=worker.queue/'job-timeout'
     job.mkdir()
     with patch.object(worker.time,'sleep'),patch.object(worker,'launch') as launch:
@@ -29,6 +31,7 @@ with TemporaryDirectory() as tmp:
         except TimeoutError:pass
         else:raise AssertionError('A stale connection record must not pass.')
         launch.assert_called_once()
+    assert not (job/'wake.txt').exists()
     with patch.object(worker.subprocess,'Popen') as start:
         try:worker.launch()
         except ValueError:pass

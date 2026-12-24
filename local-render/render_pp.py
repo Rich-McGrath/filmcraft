@@ -26,7 +26,16 @@ def launch():
 def connect(d):
     # The challenge lives in a fresh per-request directory. Old connection
     # records (and even a live process without the panel) cannot satisfy it.
-    (d/'wake.txt').touch(exist_ok=False)
+    challenge=d/'wake.txt'
+    challenge.touch(exist_ok=False)
+    try:
+        _wait_for_panel(d)
+    finally:
+        # Retire the challenge before cleanup can remove awake.txt.
+        # Otherwise a panel poll may recreate it during directory removal.
+        challenge.unlink(missing_ok=True)
+
+def _wait_for_panel(d):
     def ready():
         try:return (d/'awake.txt').read_text(encoding='utf-8-sig').startswith('FilmCraft Render 1.')
         except (FileNotFoundError,PermissionError):return False
@@ -106,6 +115,7 @@ def main(req):
             if i>=120 and not (d/'started.txt').exists():raise TimeoutError('Premiere stopped responding')
             time.sleep(1)
         else:raise TimeoutError('Premiere export timed out')
+        (d/'request.json').unlink(missing_ok=True)
         source=d/'output.mov'
         sequence=not source.exists()
         inputs=['-i',source]
