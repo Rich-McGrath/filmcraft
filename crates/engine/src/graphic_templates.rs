@@ -381,9 +381,6 @@ fn apply_template(s: &mut Session, p: &Value) -> Result<Value> {
 fn place_template(s: &mut Session, p: &Value) -> Result<Value> {
     let key = str_p(p, "template").or_else(|| str_p(p, "id")).or_else(|| str_p(p, "name")).ok_or_else(|| bad("graphics.template.apply", "need `template`"))?;
     let mut entry = find_template(s, key)?;
-    if let Some(package) = entry.package.as_mut() {
-        package.adjust_title(&mut entry.template);
-    }
     if entry.browse_only() {
         return Err(bad("graphics.template.apply", "This .mogrt is available for browsing only. Timeline placement is unsupported."));
     }
@@ -396,6 +393,20 @@ fn place_template(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
+    let mut private_count = 0;
+    if let Some(package_meta) = entry.package.as_mut() {
+        let table = package.as_ref().unwrap_or(&s.project.template_packages);
+        if !package_meta.embedded_fonts.is_empty() && !package_meta.issues.iter().any(|s| matches!(s.as_str(), "PremiereRender" | "AfterEffectsRender")) {
+            let fonts = filmcraft_render::graphic_clip::template_fonts(table, &entry.template.id);
+            private_count = fonts.len();
+            if private_count != package_meta.embedded_fonts.len() {
+                package_meta.warnings.push("Some embedded faces could not be read. Text may use a substitute.".into());
+            }
+            fonts.draw(|| package_meta.adjust_title(&mut entry.template));
+        } else {
+            package_meta.adjust_title(&mut entry.template);
+        }
+    }
     let t = entry.template;
     register_fonts(&t);
     let (w, h) = s.active_sequence().map(|q| (q.settings.width, q.settings.height)).ok_or(EngineError::NoSequence)?;
@@ -420,6 +431,9 @@ fn place_template(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.graphic_layers.clear();
     let mut response = json!({"clip": clip.0, "template": t.id, "name": t.name, "controls": t.controls.iter().map(control_json).collect::<Vec<_>>()});
     if let Some(source) = entry.package {
+        response["fontsRegistered"] = json!(0);
+        response["embeddedFonts"] = json!(source.embedded_fonts);
+        response["privateFontCount"] = json!(private_count);
         response["partial"] = json!(!source.warnings.is_empty() || !source.issues.is_empty());
         response["issues"] = json!(source.issues);
         response["warnings"] = json!(source.warnings);

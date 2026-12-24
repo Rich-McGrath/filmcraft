@@ -1,3 +1,5 @@
+mod font_tests;
+
 use serde_json::{Value, json};
 
 use crate::Session;

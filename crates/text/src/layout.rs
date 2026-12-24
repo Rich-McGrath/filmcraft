@@ -1017,6 +1017,7 @@ pub fn layout(text: &str, style: &TextStyle, para: &ParagraphStyle) -> Arc<Layou
 pub fn layout_rich(text: &str, style: &TextStyle, runs: &[StyleRun], para: &ParagraphStyle) -> Arc<Layout> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::fonts::generation().hash(&mut h);
+    crate::fonts::layout_key().hash(&mut h);
     text.hash(&mut h);
     style.hash(&mut h);
     para.hash(&mut h);

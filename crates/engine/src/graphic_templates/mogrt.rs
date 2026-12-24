@@ -29,6 +29,7 @@ pub(super) struct Package {
     items: Vec<Value>,
     controls: Vec<Value>,
     fonts: Vec<String>,
+    pub(super) embedded_fonts: Vec<String>,
     effects: Vec<String>,
     pub(super) issues: Vec<String>,
     pub(super) warnings: Vec<String>,
@@ -111,7 +112,7 @@ impl Package {
             "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,
             "layers":t.layers.len(), "fonts":self.fonts, "effects":self.effects, "warnings": self.warnings,
             "placementControls":t.controls.iter().map(super::control_json).collect::<Vec<_>>(),
-            "issues": self.issues, "omitted": self.omitted, "fontsRegistered": 0,
+            "issues": self.issues, "omitted": self.omitted, "fontsRegistered": 0, "embeddedFonts": self.embedded_fonts,
         })
     }
 }
@@ -121,7 +122,12 @@ impl Package {
 pub(super) fn premiere_candidate(report: &craft_mogrt::ReadReport) -> bool {
     use craft_mogrt::IssueCode as I;
     report.omitted == 0
-        && report.issues.iter().all(|i| matches!(i.code, I::LegacyVersion | I::UnknownMember | I::ExternalFont | I::MissingPreview | I::LocaleFallback))
+        && report.issues.iter().all(|i| {
+            matches!(
+                i.code,
+                I::LegacyVersion | I::UnknownMember | I::ExternalFont | I::UnsupportedFont | I::AmbiguousFont | I::MissingPreview | I::LocaleFallback
+            )
+        })
 }
 
 // T2 supplies one visible text field and one text layer. Match only a
@@ -258,7 +264,16 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         }
         items.push(value);
     }
+    let embedded_fonts: Vec<_> = filmcraft_render::graphic_clip::referenced_faces(source).map(|font| font.postscript_name.clone()).collect();
+    let mut warnings = warnings;
+    if !embedded_fonts.is_empty() && issues.iter().any(|s| matches!(s.as_str(), "PremiereRender" | "AfterEffectsRender")) {
+        warnings.push("Embedded fonts apply only to native text. External rendering requires its own fonts.".into());
+    }
+    if issues.iter().any(|s| matches!(s.as_str(), "UnsupportedFont" | "AmbiguousFont")) {
+        warnings.push("Some font files were rejected. Text may use a substitute.".into());
+    }
     let package = Package {
+        embedded_fonts,
         poster,
         author_app,
         items,

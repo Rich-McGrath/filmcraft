@@ -284,6 +284,16 @@ ordered panel including groups, notes and hidden items) and `controls` (the visi
 author properties and defaults). `canApply` determines whether the card can be placed.
 Command results include font references and warnings. Import does not install fonts.
 
+For native text, `embeddedFonts` lists validated, plain TTF or OTF faces whose exact
+PostScript names the package declares. The reader accepts at most eight font files
+and 16 MiB of font data per archive. Restricted, ambiguous and malformed faces are
+skipped. Check `issues` for warnings. Apply reports how many private faces loaded
+in `privateFontCount`. Global `fontsRegistered` stays zero. The original package
+in the project supplies the faces again after reopening. The system font picker,
+other graphics and external rendering hosts do not gain these faces. A reference
+without embedded data still needs a separately available font. Ensure you have
+the rights to share an original package before sending the project to others.
+
 Built-in templates are original designs made for FilmCraft in code (no image, font or
 template files): lower thirds (Slab, Rule, Ticker crawl), titles (Centered, Boxed), end credits
 (Roll) and callouts (Pointer, Tag), with the bundled Inter font. Thumbnails are rendered by the

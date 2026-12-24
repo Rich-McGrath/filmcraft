@@ -23,6 +23,9 @@ use rayon::prelude::*;
 use crate::graphics::{premul_linear, premul_linear_lerp};
 use crate::image::Image;
 
+mod embedded;
+pub use embedded::{referenced_faces, template_fonts, with_template_fonts};
+
 /// f64 affine → the text crate's f32 transform.
 pub fn xform(a: &Affine) -> Xform {
     [a.a as f32, a.b as f32, a.c as f32, a.d as f32, a.e as f32, a.f as f32]
@@ -103,7 +106,7 @@ pub fn text_runs(t: &TextProps, base: &TextStyle) -> Vec<StyleRun> {
 pub fn text_layout(t: &TextProps) -> Arc<Layout> {
     let (st, ps) = text_styles(t);
     let runs = text_runs(t, &st);
-    layout_rich(&t.text, &st, &runs, &ps)
+    filmcraft_text::fonts::PrivateFonts::layout(|| layout_rich(&t.text, &st, &runs, &ps))
 }
 
 /// A shape layer's outline in layer pixels (centred on the layer origin).
@@ -570,6 +573,7 @@ fn raster_cache() -> &'static Cache {
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     filmcraft_text::fonts::generation().hash(&mut hs);
+    filmcraft_text::fonts::PrivateFonts::cache_key().hash(&mut hs);
     format!("{spec:?}").hash(&mut hs);
     m.iter().for_each(|v| v.to_bits().hash(&mut hs));
     (cw, ch).hash(&mut hs);
