@@ -15,3 +15,16 @@ The Properties panel can edit both resulting layer types. Only text gets a templ
 Show every mapping warning alongside the package report in the UI, CLI and automation results. Text uses a white fill and a 100 px size, as observed in T2. Other styles, missing fonts, layout and rasterization may differ. A solid rectangle carries editable pre-scale dimensions, scale and fill. Additional appearance, strokes, shadows, animation, arbitrary paths and other effects are outside this tested subset. Report a failed conversion instead of producing an empty graphic or treating preview media as a render.
 
 The focused mapping test exercises layer order, placement on a different canvas, editable control binding and independent edits. The local T2 package remains outside version control.
+
+## Premiere project imports
+
+The interchange importer consumes the static layer values that `craft-prproj`
+retains on individual graphic clips. Each successful placement gets editable
+layers. Its `prproj:` identifier names a local source item only and does not
+identify an installed template. If just the text survives, the importer creates
+a centred plain title and warns about lost layout and animation. An empty
+placeholder stays empty. A clip label never substitutes for source text.
+
+The evidence is the original T2 package's own nested project. No paired project
+with edited template instances was available. External package associations and
+After Effects control overrides remain unverified.
