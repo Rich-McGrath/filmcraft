@@ -1,4 +1,4 @@
-//! Full-scale, short GPU previews. Cache the compositor's actual output
+//! Full-scale GPU previews. Cache the compositor's actual output
 //! so that playback with audio only has to present one texture per frame.
 use crate::{
     FilmcraftApp,
@@ -7,12 +7,19 @@ use crate::{
 use eframe::wgpu;
 use web_time::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod spool;
+
 #[derive(Default)]
 pub(crate) struct Stack {
     first: Option<FrameKey>,
     end: i64,
     epoch: u64,
     views: Vec<wgpu::TextureView>,
+    #[cfg(not(target_arch = "wasm32"))]
+    spool: Option<spool::Spool>,
+    failed: bool,
+    progress: Option<Instant>,
     touched: Option<Instant>,
     pub(crate) preparing: bool,
 }
@@ -24,7 +31,21 @@ fn fits(frames: i64, width: u32, height: u32, mib: u64) -> bool {
 
 impl Stack {
     pub(crate) fn count(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = &self.spool {
+            return s.count();
+        }
         self.views.len()
+    }
+    pub(crate) fn disk_bytes(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = &self.spool {
+            return s.bytes();
+        }
+        0
+    }
+    pub(crate) fn making_progress(&self) -> bool {
+        self.preparing && self.progress.is_some_and(|t| t.elapsed().as_secs() < 15)
     }
     pub(crate) fn contains(&self, key: FrameKey) -> bool {
         self.first.is_some_and(|first| first == FrameKey { frame: first.frame, ..key } && (first.frame..self.end).contains(&key.frame))
@@ -43,6 +64,9 @@ impl FilmcraftApp {
             {
                 *c = Stack::default();
             }
+            if !self.playback.playing && c.failed {
+                *c = Stack::default();
+            }
             if !self.playback.playing {
                 c.preparing = false;
             }
@@ -59,11 +83,15 @@ impl FilmcraftApp {
             return None;
         }
         let c = &mut gpu.stack;
+        if c.failed {
+            return None;
+        }
         let q = self.session.active_sequence()?;
         let (w, h) = (q.settings.width, q.settings.height);
         let preroll = self.playback.preroll.is_some();
         if !c.contains(key) || c.end != end || c.epoch != self.session.document_epoch {
-            if !preroll || w != 3840 || h != 2160 || !fits(end - key.frame, w, h, option_env!("FILMCRAFT_STACK_CACHE_MIB")?.parse().ok()?) {
+            let budget = option_env!("FILMCRAFT_STACK_CACHE_MIB")?.parse().ok()?;
+            if !preroll || w != 3840 || h != 2160 || budget == 0 || end <= key.frame {
                 return None;
             }
             let at = self.session.playhead();
@@ -78,7 +106,31 @@ impl FilmcraftApp {
             {
                 return None;
             }
-            *c = Stack { first: Some(key), end, epoch: self.session.document_epoch, ..Default::default() };
+            let long = !fits(end - key.frame, w, h, budget);
+            #[cfg(target_arch = "wasm32")]
+            if long {
+                return None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let spool = if long {
+                let Ok(file) = spool::Spool::create() else {
+                    *c = Stack { failed: true, ..Default::default() };
+                    self.ui.status = "Could not create temporary storage for the 4K preview.".into();
+                    return None;
+                };
+                Some(file)
+            } else {
+                None
+            };
+            *c = Stack {
+                first: Some(key),
+                end,
+                epoch: self.session.document_epoch,
+                progress: Some(Instant::now()),
+                #[cfg(not(target_arch = "wasm32"))]
+                spool,
+                ..Default::default()
+            };
         }
         let first = c.first?;
         c.touched = Some(Instant::now());
@@ -106,32 +158,67 @@ impl FilmcraftApp {
                 if size != (w, h) {
                     return None;
                 }
-                let extent = view.texture().size();
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("FilmCraft UHD playback frame"),
-                    size: extent,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: view.texture().format(),
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                let mut encoder = device.create_command_encoder(&Default::default());
-                encoder.copy_texture_to_texture(view.texture().as_image_copy(), tex.as_image_copy(), extent);
-                queue.submit([encoder.finish()]);
-                c.views.push(tex.create_view(&Default::default()));
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(s) = &mut c.spool {
+                    let saved = gpu.compositor.read_output().is_some_and(|(_, _, rgba)| s.push(&rgba).is_ok());
+                    if !saved {
+                        *c = Stack { failed: true, ..Default::default() };
+                        self.ui.status = "Could not store the 4K preview. Check temporary disk space.".into();
+                        return None;
+                    }
+                }
+                c.progress = Some(Instant::now());
+                // Keep only the starting picture resident during a disk build.
+                if c.disk_bytes() == 0 || c.views.is_empty() {
+                    let extent = view.texture().size();
+                    let tex = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("FilmCraft UHD playback frame"),
+                        size: extent,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: view.texture().format(),
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    encoder.copy_texture_to_texture(view.texture().as_image_copy(), tex.as_image_copy(), extent);
+                    queue.submit([encoder.finish()]);
+                    c.views.push(tex.create_view(&Default::default()));
+                }
                 self.ui.status = format!("Preparing 4K preview  {}/{}", c.count(), end - first.frame);
             }
         }
+        let index = (key.frame - first.frame) as usize;
+        let mut view = c.views.get(index).cloned();
+        let mut ready = c.ready(key);
+        #[cfg(not(target_arch = "wasm32"))]
+        if ready && let Some(s) = &mut c.spool {
+            match s.frame(index, &gpu.render_state.device, &gpu.render_state.queue) {
+                Ok((loaded, primed)) => {
+                    if loaded.is_some() || !preroll {
+                        view = loaded;
+                    }
+                    ready = primed;
+                    if preroll && !primed {
+                        ctx.request_repaint();
+                    }
+                }
+                Err(_) => {
+                    *c = Stack { failed: true, ..Default::default() };
+                    self.ui.status = "Could not read the 4K preview.".into();
+                    return None;
+                }
+            }
+        }
         if preroll {
-            self.playback.preroll_ready = c.ready(key);
+            self.playback.preroll_ready = ready;
             c.preparing = !self.playback.preroll_ready;
             if !c.preparing {
                 self.ui.status = tl!("Ready").to_string();
             }
         }
-        let view = c.views.get((key.frame - first.frame) as usize)?;
+        let view = &view?;
         let mut renderer = gpu.render_state.renderer.write();
         let dev = &gpu.render_state.device;
         let id = match gpu.texture {

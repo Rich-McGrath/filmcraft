@@ -362,7 +362,10 @@ impl FilmcraftApp {
         if let Some(since) = self.playback.preroll {
             let since = if since < 0.0 { now } else { since };
             self.playback.preroll = Some(since);
-            let timeout = if self.gpu.as_ref().is_some_and(|g| g.stack.preparing) { 90.0 } else { self.session.prefs.playback.start_wait() };
+            // Long previews can exceed a fixed timeout. Stop waiting if
+            // the cache stops making progress or the user stops playback.
+            let timeout =
+                if self.gpu.as_ref().is_some_and(|g| g.stack.making_progress()) { now - since + 0.1 } else { self.session.prefs.playback.start_wait() };
             if self.playback.preroll_ready || now - since >= timeout {
                 self.end_preroll(now);
             } else {
