@@ -411,6 +411,28 @@ impl PlanCache {
     const MAX: usize = 96;
     const BUDGET: usize = 1 << 30;
 
+    // Keep the playhead and a spare slot for a finishing worker. A full-size
+    // stack can otherwise evict the very next frame on each prefetch pass.
+    fn fit_ahead(requested: i64, bytes: usize) -> i64 {
+        requested.min((Self::BUDGET / bytes.max(1)).saturating_sub(2).max(1) as i64)
+    }
+
+    fn playback_ahead(&self, key: FrameKey, requested: i64) -> i64 {
+        let bytes = self
+            .map
+            .iter()
+            .filter(|(k, _)| {
+                k.target == key.target
+                    && k.revision == key.revision
+                    && k.size == key.size
+                    && k.draft == key.draft
+                    && k.frame.abs_diff(key.frame) <= requested as u64
+            })
+            .map(|(_, (_, _, bytes))| *bytes)
+            .max();
+        bytes.map_or(requested, |b| Self::fit_ahead(requested, b))
+    }
+
     fn get(&mut self, k: &FrameKey) -> Option<Arc<GpuPlan>> {
         self.clock += 1;
         let clock = self.clock;
@@ -1139,6 +1161,11 @@ impl FrameServer {
             SOURCE_BOUND_AHEAD
         } else {
             prefetch_depth(speed)
+        };
+        let ahead = if !preroll && matches!(key.target, Target::SequencePlan(..)) {
+            self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).playback_ahead(key, ahead)
+        } else {
+            ahead
         };
         for i in 0..ahead {
             let f = key.frame + (lead + i * stride) * dir * step;
@@ -2557,5 +2584,20 @@ mod tests {
             matches!(&all.plan, FramePlan::Composite { steps, .. } if steps.iter().any(|st| matches!(st, PlanStep::Adjust { .. }))),
             "an effect stage: the adjustment layer is a step of the plan"
         );
+    }
+}
+
+#[cfg(test)]
+mod plan_budget_tests {
+    use super::PlanCache;
+
+    #[test]
+    fn stack_lookahead_keeps_space_for_current_and_inflight_frames() {
+        let layer = 1920 * 1080 * 8;
+        assert_eq!(PlanCache::fit_ahead(14, 8 * layer), 6);
+        assert_eq!(PlanCache::fit_ahead(14, 2 * layer), 14);
+        assert_eq!(PlanCache::fit_ahead(3, 8 * layer), 3);
+        assert_eq!(PlanCache::fit_ahead(14, 0), 14);
+        assert_eq!(PlanCache::fit_ahead(14, PlanCache::BUDGET + 1), 1);
     }
 }

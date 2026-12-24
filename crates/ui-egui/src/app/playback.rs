@@ -18,7 +18,9 @@ impl FilmcraftApp {
         if self.ui.mode != state::Mode::Export
             && self.playback.speed == 1.0
             && !self.session.voiceover.recording()
-            && (1..=3).contains(&(due - current))
+            // Bound catch-up by wall time at higher frame rates. A blocked
+            // decoder must not stall transport indefinitely.
+            && (1..=(rate.as_f64() * 0.2).ceil() as i64).contains(&(due - current))
             && let Some(q) = self.session.active_sequence()
             && q.audio_tracks.iter().all(|track| track.items.is_empty())
             && q.video_tracks.iter().filter(|track| track.enabled).flat_map(|track| &track.items).any(|it| {
@@ -28,9 +30,14 @@ impl FilmcraftApp {
                     && it.graphic.as_ref().and_then(|m| m.template.as_ref()).is_some_and(|v| v.id.starts_with("mogrt:"))
             })
             && let Some(previous) = self.program_shown
-            && previous.frame == current
+            && previous.frame <= current
             && previous.revision == self.session.render_revision()
         {
+            // If the plan was evicted between scheduling and presentation,
+            // give the current frame a chance to arrive before advancing.
+            if previous.frame < current {
+                return self.session.playhead();
+            }
             let next = current + 1;
             if rate.tick_of(next) < hi && !self.frames.is_ready(&crate::frames::FrameKey { frame: next, ..previous }) {
                 self.session.playhead()
