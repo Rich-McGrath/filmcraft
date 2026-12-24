@@ -1,4 +1,4 @@
-//! Optional desktop render provider. Only a build-time configured profile can
+//! Optional desktop render provider. Only a build-time configured provider can
 //! start a worker. Neither executable nor script is selected by a project.
 use crate::FilmcraftApp;
 use serde_json::{Value, json};
@@ -11,17 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
-pub(super) struct Live {
-    path: Option<String>,
-    profile: Option<Value>,
-    desired: Option<Value>,
-    due: Option<Instant>,
-    running: Option<Receiver<(Value, Option<PathBuf>)>>,
-    ready: Option<(Value, PathBuf)>,
-    next: Option<Instant>,
-    pub(crate) notice: Option<String>,
-}
+use filmcraft_project::{ClipId, ItemId};
 fn run(python: &str, root: &Path, request: &Value) -> Option<PathBuf> {
     let mut cmd = Command::new(python)
         .args(["-I"])
@@ -42,134 +32,131 @@ fn run(python: &str, root: &Path, request: &Value) -> Option<PathBuf> {
     let cache = root.join("Movies");
     (path.parent() == Some(cache.as_path()) && path.extension()?.to_str()? == "mov" && path.is_file()).then_some(path)
 }
-fn snapshot(app: &mut FilmcraftApp, profile: &Value) -> Option<Value> {
-    let seq = app.session.execute("sequence.inspect", json!({})).ok()?;
-    let tracks = seq["video"].as_array()?;
-    let [a] = tracks.first()?["items"].as_array()?.as_slice() else { return None };
-    let [b] = tracks.get(1)?["items"].as_array()?.as_slice() else { return None };
-    if a["clip"] != profile["clip"]
-        || b["item"] != profile["item"]
-        || a["start"] != b["start"]
-        || a["durationFrames"] != profile["frames"]
-        || b["durationFrames"] != profile["frames"]
-    {
-        return None;
+#[derive(Default)]
+pub(super) struct Live {
+    slots: std::collections::BTreeMap<ClipId, Slot>,
+    running: Option<Receiver<(Value, Option<PathBuf>)>>,
+    next: Option<Instant>,
+    pub(crate) notice: Option<String>,
+}
+struct Slot {
+    key: Value,
+    due: Option<Instant>,
+    ready: Option<PathBuf>,
+}
+fn link(app: &mut FilmcraftApp, clip: ClipId, file: &Path) -> Option<bool> {
+    let (_, it) = app.session.active_sequence()?.find_item(clip)?;
+    let item = it.item;
+    let meta = app.session.execute("metadata.get", json!({"item":item})).ok()?;
+    if meta["fields"].as_array()?.iter().any(|f| f["id"] == "File Path" && f["value"].as_str().map(Path::new) == Some(file)) {
+        return Some(false);
     }
-    let info = app.session.execute("graphics.template.controls", json!({"clip":a["clip"]})).ok()?;
-    if info["template"] != profile["template"] {
-        return None;
-    }
-    let controls = info["controls"].as_array()?;
-    if controls.len() != profile["ids"].as_array()?.len() {
-        return None;
-    }
-    let mut values = Vec::new();
-    for (i, control) in controls.iter().enumerate() {
-        if control["id"] != profile["ids"][i] {
-            return None;
-        }
-        values.push(control["value"].clone());
-    }
-    Some(json!({"title":profile["title"],"values":values,"document":app.session.document_epoch}))
+    let selection = app.session.state.selection.clone();
+    let result = app.session.execute("file.import", json!({"paths":[file]}));
+    app.session.state.selection = selection;
+    let id: ItemId = serde_json::from_value(result.ok()?["items"][0].clone()).ok()?;
+    app.session
+        .edit_sequence("Update animation", |q, _, _| {
+            if let Some((_, it)) = q.find_item_mut(clip) {
+                it.item = id;
+            }
+            Ok(())
+        })
+        .ok()?;
+    Some(true)
 }
 impl Live {
     fn tick(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, root: &Path, python: &'static str) {
         let now = Instant::now();
-        if self.path != app.session.path {
-            self.path.clone_from(&app.session.path);
-            self.notice = None;
-            self.desired = None;
-            self.due = None;
-            self.ready = None;
-            self.profile = self.path.as_ref().and_then(|s| {
-                let file = Path::new(s).canonicalize().ok()?;
-                if !file.starts_with(root.canonicalize().ok()?) {
-                    return None;
-                }
-                let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("profiles.json")).ok()?).ok()?;
-                manifest.as_array()?.iter().find(|p| p["file"].as_str().and_then(|n| root.join(n).canonicalize().ok()).as_ref() == Some(&file)).cloned()
-            });
-        }
-        let Some(profile) = &self.profile else { return };
-        ctx.request_repaint_after(Duration::from_millis(250));
         if self.next.is_some_and(|t| now < t) {
+            ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
-        self.next = Some(now + Duration::from_millis(240));
-        let Some(key) = snapshot(app, profile) else {
-            self.desired = None;
-            self.notice = Some(tl!("Check the paired title tracks.").to_string());
-            self.ready = None;
+        self.next = None;
+        let mut jobs = Vec::new();
+        if let Some(seq) = app.session.active_sequence() {
+            for it in seq.video_tracks.iter().flat_map(|t| &t.items) {
+                if let Some(id) = filmcraft_engine::graphic_templates::live_id(it) {
+                    jobs.push((it.id, id.to_owned(), seq.settings.width, seq.settings.height));
+                }
+            }
+        }
+        let mut old = std::mem::take(&mut self.slots);
+        if jobs.is_empty() {
+            self.notice = None;
             return;
-        };
-        if self.desired.as_ref() != Some(&key) {
-            self.desired = Some(key.clone());
-            self.notice = Some(tl!("Waiting for edits to finish…").to_string());
-            self.due = Some(now + Duration::from_millis(1400));
-            self.ready = None;
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+        self.next = Some(now + Duration::from_millis(240));
+        for (clip, id, width, height) in jobs {
+            let Some(digest) = id.strip_prefix("mogrt:").filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())) else { continue };
+            if !root.join("Installed").join(digest).join("panel.json").is_file() {
+                self.notice = Some(tl!("Install this template to render edits.").to_string());
+                continue;
+            }
+            let Ok(info) = app.session.execute("graphics.template.controls", json!({"clip":clip})) else { continue };
+            let Some(fields) = info["controls"].as_array() else { continue };
+            let controls: Vec<_> = fields.iter().map(|v| json!({"id":v["id"],"value":v["value"]})).collect();
+            let key = json!({"id":id,"document":app.session.document_epoch,"sequence":app.session.state.active_sequence,"clip":clip,"controls":controls,"width":width,"height":height});
+            let slot = old.remove(&clip).filter(|s| s.key == key).unwrap_or_else(|| {
+                self.notice = Some(tl!("Waiting for edits to finish…").to_string());
+                Slot { key, due: Some(now + Duration::from_millis(1400)), ready: None }
+            });
+            self.slots.insert(clip, slot);
         }
         if let Some(rx) = &self.running {
             match rx.try_recv() {
-                Ok((requested, result)) => {
+                Ok((key, path)) => {
                     self.running = None;
-                    if requested == key {
-                        if let Some(movie) = result {
-                            self.ready = Some((key.clone(), movie));
-                            self.notice = Some(tl!("Ready to update when playback stops.").to_string());
-                        } else {
-                            self.notice = Some(tl!("Render failed. The previous movie is still linked.").to_string());
-                            app.status(tl!("Render failed. The previous movie is still linked."));
-                        }
+                    if let Some(slot) = self.slots.values_mut().find(|s| s.key == key) {
+                        slot.ready = path;
+                        self.notice = Some(
+                            if slot.ready.is_some() {
+                                tl!("Ready to update when playback stops.")
+                            } else {
+                                tl!("Render failed. The previous movie is still linked.")
+                            }
+                            .to_string(),
+                        );
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(_) => {
                     self.running = None;
                     self.notice = Some(tl!("The render worker stopped.").to_string());
-                    app.status(tl!("The render worker stopped."));
                 }
             }
         }
-        if self.due.is_some_and(|t| now >= t) {
-            self.due = None;
+        if !app.playback.playing {
+            for (&clip, s) in &mut self.slots {
+                if let Some(file) = s.ready.take() {
+                    let msg = match link(app, clip, &file) {
+                        Some(true) => tl!("Animation updated. Save to keep the new version."),
+                        Some(false) => tl!("Animation up to date."),
+                        None => tl!("Could not link the rendered animation."),
+                    };
+                    app.status(msg);
+                    self.notice = Some(msg.to_string());
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(s) = self.slots.values_mut().find(|s| s.due.is_some_and(|t| now >= t)) {
+            s.due = None;
+            let key = s.key.clone();
             let (tx, rx) = mpsc::channel();
             let home = root.to_owned();
             self.running = Some(rx);
             self.notice = Some(tl!("Updating animation in the background…").to_string());
-            app.status(tl!("Updating animation in the background…"));
             std::thread::spawn(move || {
-                let output = run(python, &home, &key);
-                let _ = tx.send((key, output));
+                let path = run(python, &home, &key);
+                let _ = tx.send((key, path));
             });
-            return;
-        }
-        if app.playback.playing {
-            return;
-        }
-        if let Some((requested, file)) = self.ready.take()
-            && requested == key
-        {
-            let item = &profile["item"];
-            let Ok(meta) = app.session.execute("metadata.get", json!({"item":item})) else { return };
-            let linked = meta["fields"].as_array().and_then(|v| v.iter().find(|v| v["id"] == "File Path")).and_then(|v| v["value"].as_str());
-            if linked.map(Path::new) == Some(file.as_path()) {
-                self.notice = Some(tl!("Animation up to date.").to_string());
-                app.status(tl!("Animation up to date."));
-                return;
-            }
-            if app.session.execute("media.replaceFootage", json!({"item":item,"path":file})).is_ok() {
-                self.notice = Some(tl!("Animation updated. Save to keep the new version.").to_string());
-                app.status(tl!("Animation updated. Save to keep the new version."));
-                ctx.request_repaint();
-            } else {
-                self.notice = Some(tl!("Could not link the rendered animation.").to_string());
-                app.status(tl!("Could not link the rendered animation."));
-            }
         }
     }
 }
 pub(super) fn poll(app: &mut FilmcraftApp, ctx: &egui::Context) {
-    if let (Some(root), Some(python)) = (option_env!("FILMCRAFT_RENDER_HOME"), option_env!("FILMCRAFT_RENDER_PYTHON")) {
+    if let (Some(root), Some(python)) = (option_env!("FILMCRAFT_AUTO_HOME"), option_env!("FILMCRAFT_RENDER_PYTHON")) {
         let mut live = std::mem::take(&mut app.live_titles);
         live.tick(app, ctx, Path::new(root), python);
         app.live_titles = live;

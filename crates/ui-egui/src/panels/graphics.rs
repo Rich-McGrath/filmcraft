@@ -92,11 +92,7 @@ impl LayerView {
 
 /// Whether a clip id is a graphic clip in the active sequence.
 pub fn is_graphic_clip(app: &FilmcraftApp, c: ClipId) -> bool {
-    app.session
-        .active_sequence()
-        .and_then(|q| q.find_item(c))
-        .and_then(|(_, it)| app.session.project.item(it.item))
-        .is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. }))
+    app.session.active_sequence().is_some_and(|q| filmcraft_engine::graphics::is_graphic(&app.session, q, c))
 }
 
 /// The selected graphic clip, if any.

@@ -191,3 +191,53 @@ pub(super) fn titles(source: &Template, id: &str, duration: Tick, canvas: [u32; 
         warnings: vec!["Text only. Recovered title layers with FilmCraft controls. Original layout, animation, effects and media are unavailable.".into()],
     })
 }
+/// A live title has a single control carrier, never a poster or preview movie.
+/// Real controls remain on this clip after a rendered source is linked.
+pub(super) fn live(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
+    if !matches!(source.project, Some(craft_mogrt::Project::Aep { .. })) || duration <= Tick::ZERO || duration.seconds() > 600. || source.items.len() > 512 {
+        return None;
+    }
+    let mut layer = graphic::new_text_layer("", Vec2::new(0., 0.), 32.);
+    set(&mut layer, "fc_live_ae", V::Bool(true));
+    let mut layers = vec![layer];
+    ensure_uids(&mut layers);
+    let l = layers.first_mut()?;
+    let mut controls = Vec::new();
+    for (i, item) in source.items.iter().enumerate() {
+        if item.hidden {
+            continue;
+        }
+        let Role::Editable { default, .. } = &item.role else { continue };
+        let (kind, value) = match default {
+            DefaultValue::Text(s) => (ControlKind::Text, V::Text(s.clone())),
+            DefaultValue::Rgba(c) => (ControlKind::Color, V::Color(c.map(|x| x as f32))),
+            DefaultValue::Slider { value, .. } => (ControlKind::Slider, V::Float(*value)),
+            DefaultValue::Checkbox(b) => (ControlKind::Checkbox, V::Bool(*b)),
+            DefaultValue::Pair([x, y]) => (ControlKind::Position, V::Vec2(Vec2::new(*x, *y))),
+            _ => continue,
+        };
+        let (min, max) = match default {
+            DefaultValue::Slider { min, max, .. } => (*min, *max),
+            _ => (None, None),
+        };
+        let param = format!("fc_live_{i}");
+        set(l, &param, value);
+        let mut name = item.label.clone();
+        if source.items.iter().filter(|v| v.label == item.label).count() > 1 {
+            if let Some(parent) = item.group_id.as_ref().and_then(|id| source.items.iter().find(|v| v.id == *id)) {
+                name = format!("{} · {name}", parent.label);
+            } else if let Some(parent) = source.items[..i].iter().rev().find(|v| matches!(v.role, Role::Editable { default: DefaultValue::Text(_), .. })) {
+                name = format!("{} · {name}", parent.label);
+            } else {
+                name = format!("{name} ({})", i + 1)
+            }
+        }
+        controls.push(TemplateControl { id: item.id.clone(), name, kind, layer: layer_uid(l), param, min, max });
+    }
+    let template = GraphicsTemplate { id: id.into(), name: source.name.clone(), canvas, duration, layers, controls, ..Default::default() };
+    template.validate().ok()?;
+    Some(NativeGraphic {
+        template,
+        warnings: vec!["After Effects renders this title in the background. Unrecognized properties keep their authored values.".into()],
+    })
+}

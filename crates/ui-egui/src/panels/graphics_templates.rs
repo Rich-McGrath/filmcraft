@@ -91,6 +91,8 @@ fn library_rows(input: &LibraryRows, _: &Env) -> Vec<PresetRow<String>> {
                 };
                 let hint = if entry.browse_only() {
                     tl!("Timeline placement is unsupported for this package.").to_string()
+                } else if entry.uses_after_effects() {
+                    tl!("After Effects renders this template in the background.").to_string()
                 } else {
                     tl!("Editable native graphic. Text styling and fonts may differ.").to_string()
                 };
@@ -114,6 +116,8 @@ fn library_rows(input: &LibraryRows, _: &Env) -> Vec<PresetRow<String>> {
                     BadgeSlot::EndTop,
                     BadgeKind::Text(if entry.browse_only() {
                         tl!("Browse only").into()
+                    } else if entry.uses_after_effects() {
+                        tl!("After Effects").into()
                     } else if entry.text_only() {
                         tl!("Text only").into()
                     } else {
@@ -122,6 +126,8 @@ fn library_rows(input: &LibraryRows, _: &Env) -> Vec<PresetRow<String>> {
                     Tone::Neutral,
                     Some(if entry.browse_only() {
                         tl!("Timeline placement is unsupported for this package.").into()
+                    } else if entry.uses_after_effects() {
+                        tl!("After Effects renders this template in the background.").into()
                     } else if entry.text_only() {
                         tl!("Editable text only. Original animation, effects and media are unavailable.").into()
                     } else {
@@ -296,6 +302,8 @@ fn browse(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         if let Some(entry) = selected_entry {
             if entry.browse_only() {
                 Text::new(tl!("Timeline placement is unsupported for this package.").to_string()).show(ui);
+            } else if entry.uses_after_effects() {
+                Text::new(tl!("After Effects renders this template in the background.").to_string()).show(ui);
             } else if entry.is_package() {
                 Text::new(tl!("Editable native graphic. Text styling and fonts may differ.").to_string()).show(ui);
             } else {

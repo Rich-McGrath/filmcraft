@@ -39,7 +39,9 @@ fn query(id: &'static str, label: &'static str, params: &'static str, run: Run) 
 
 /// Whether a track item is a graphic clip.
 pub fn is_graphic(s: &Session, seq: &Sequence, c: ClipId) -> bool {
-    seq.find_item(c).and_then(|(_, it)| s.project.item(it.item)).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. }))
+    seq.find_item(c).is_some_and(|(_, it)| {
+        crate::graphic_templates::live_id(it).is_some() || s.project.item(it.item).is_some_and(|p| matches!(p.kind, ItemKind::Graphic { .. }))
+    })
 }
 
 /// The graphic clip a command acts on: `clip`, else the first selected graphic clip, else the

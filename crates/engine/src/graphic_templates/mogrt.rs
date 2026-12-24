@@ -15,6 +15,7 @@ use super::{LibraryEntry, entry_json, library_changed, thumbnail_dimensions, use
 use crate::{EngineError, Result, Session};
 
 mod mapping;
+pub(super) mod stage;
 
 const MAX_BYTES: u64 = 64 << 20;
 
@@ -60,6 +61,10 @@ fn item_json(item: &Item) -> Value {
                 DefaultValue::Rgba(c) => {
                     v["default"] = json!(c);
                     "color"
+                }
+                DefaultValue::Pair(xy) => {
+                    v["default"] = json!(xy);
+                    "position"
                 }
                 DefaultValue::Checkbox(b) => {
                     v["default"] = json!(b);
@@ -173,10 +178,22 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         }),
         _ => None,
     };
+    let live = if option_env!("FILMCRAFT_AUTO_HOME").is_some() && source.kind == Kind::AfterEffects && mapped.is_none() {
+        let mut editable = source.clone();
+        if let Some(root) = option_env!("FILMCRAFT_AUTO_HOME") {
+            stage::augment(&mut editable, root, &id);
+        }
+        duration.and_then(|d| mapping::live(&editable, &id, d, canvas))
+    } else {
+        None
+    };
     let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
     let recovered =
         if source.kind == Kind::AfterEffects && legacy && mapped.is_none() { duration.and_then(|d| mapping::titles(source, &id, d, canvas)) } else { None };
-    let (template, warnings) = if let Some(recovered) = recovered {
+    let (template, warnings) = if let Some(v) = live {
+        issues.push("AfterEffectsRender".into());
+        (v.template, v.warnings)
+    } else if let Some(recovered) = recovered {
         issues.push("RecoveredTextOnly".into());
         (recovered.template, recovered.warnings)
     } else if let Some(mapped) = mapped {
@@ -236,15 +253,30 @@ pub(super) fn install(s: &mut Session, path: &str) -> Result<Value> {
     let (mut entry, bytes) = load(s, path)?;
     let dir = user_templates_dir(s).ok_or_else(|| EngineError::Other("No data directory for templates".into()))?;
     let destination = dir.join(format!("{}.mogrt", entry.template.id.trim_start_matches("mogrt:"))).to_string_lossy().into_owned();
+    if let Some(root) = option_env!("FILMCRAFT_AUTO_HOME")
+        && entry.uses_after_effects()
+    {
+        stage::prepare(root, &entry, bytes.clone())
+            .ok_or_else(|| EngineError::Other("Could not prepare the After Effects collection for rendering.".into()))?;
+    }
     match s.services.write_file_new(&destination, &bytes) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists && s.services.read_file_bounded(&destination, MAX_BYTES).is_ok_and(|b| b == bytes.as_ref()) => {}
         Err(e) => return Err(EngineError::Other(format!("Cannot install .mogrt ({})", e.kind()))),
     }
+    #[cfg(windows)]
+    if let Some(root) = option_env!("FILMCRAFT_AUTO_HOME")
+        && entry.uses_after_effects()
+        && stage::discover(root, &entry, bytes.clone()).is_some()
+    {
+        entry = load(s, &destination)?.0;
+    }
     entry.path = Some(destination);
     library_changed(s);
     let status = if entry.browse_only() {
         "Browse only. Timeline placement is unsupported."
+    } else if entry.uses_after_effects() {
+        "Place it on the timeline to render with After Effects."
     } else if entry.text_only() {
         "Text only. Original animation, media and effects are unavailable."
     } else {

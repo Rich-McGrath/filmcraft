@@ -997,3 +997,22 @@ fn gesture_edits_of_template_time_and_roll_are_one_undo_step() {
     s.execute("graphics.setRoll", json!({"clip": c.0, "easeInFrames": 4})).unwrap();
     assert_eq!(s.history.undo.len(), undo + 2);
 }
+
+#[test]
+fn ae_collections_use_installed_bytes_and_keep_repeat_installs_idempotent() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = demo("gt-stage");
+    s.prefs_path = Some(dir.path().join("prefs.json"));
+    let file = dir.path().join("local.mogrt");
+    std::fs::write(&file, bytes).unwrap();
+    let (entry, bytes) = super::mogrt::load(&s, file.to_str().unwrap()).unwrap();
+    let root = dir.path().to_str().unwrap();
+    for _ in 0..2 {
+        super::mogrt::stage::prepare(root, &entry, bytes.clone()).unwrap();
+    }
+    let installed = dir.path().join("Installed").join(entry.template.id.strip_prefix("mogrt:").unwrap());
+    let manifest: Value = serde_json::from_slice(&std::fs::read(installed.join("panel.json")).unwrap()).unwrap();
+    assert_eq!(manifest["id"], entry.template.id);
+    assert!(installed.join("source").join(manifest["project"].as_str().unwrap()).is_file());
+}
