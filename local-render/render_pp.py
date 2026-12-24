@@ -136,7 +136,7 @@ def main(req):
         if not sequence:check(abs(int(v['nb_frames'])/Fraction(v['avg_frame_rate'])-n/30)<0.08,'Premiere duration mismatch')
         vf=f'fps=30,scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,format=yuva444p10le,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,tpad=stop_mode=clone:stop_duration=0.1'
         out=d/'master.mov'
-        subprocess.run(['ffmpeg','-loglevel','error','-n',*inputs,'-an','-vf',vf,'-frames:v',str(n),'-c:v','prores_ks','-profile:v','4','-threads','8','-alpha_bits','16',out],check=True,timeout=600,creationflags=subprocess.CREATE_NO_WINDOW)
+        subprocess.run(['ffmpeg','-loglevel','error','-n','-filter_threads','3','-threads','3',*inputs,'-an','-vf',vf,'-frames:v',str(n),'-c:v','prores_ks','-profile:v','4','-threads','4','-alpha_bits','16',out],check=True,timeout=600,creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
         verify(out,w,h,n)
         out.replace(target)
         if refresh.exists(): refresh.rename(refresh.with_suffix('.done'))

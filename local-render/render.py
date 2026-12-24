@@ -7,7 +7,7 @@ ae=r'C:\Program Files\Adobe\Adobe After Effects 2027\Support Files\AfterFX.exe'
 def log(*a):
     with (here/'status.log').open('a',encoding='utf8') as f: print(time.strftime('%H:%M:%S'),*a,file=f)
 def hidden(cmd,timeout=90):
-    r=sp.run(cmd,capture_output=True,timeout=timeout,creationflags=sp.CREATE_NO_WINDOW)
+    r=sp.run(cmd,capture_output=True,timeout=timeout,creationflags=sp.CREATE_NO_WINDOW | sp.BELOW_NORMAL_PRIORITY_CLASS)
     if r.returncode:raise RuntimeError(Path(cmd[0]).name+' returned '+str(r.returncode)+' '+r.stderr.decode(errors='replace')[-240:])
     return r.stdout
 def probe(p):
@@ -16,6 +16,28 @@ def valid(movie,count):
     v=probe(movie)
     if int(v['nb_frames'])!=count or Fraction(v['avg_frame_rate'])!=30 or v['width']!=w or v['height']!=h or 'a' not in v['pix_fmt']:
         raise ValueError('Invalid rendered movie')
+def render_private_ae(script):
+    # Only the headless child created here. Leave interactive sessions alone.
+    import ctypes
+    with sp.Popen([ae,'-m','-noui','-r',str(script)],stdout=sp.DEVNULL,stderr=sp.DEVNULL,
+                  creationflags=sp.BELOW_NORMAL_PRIORITY_CLASS) as child:
+        try:
+            kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+            handle=ctypes.c_void_p(int(child._handle))
+            mask,system=ctypes.c_size_t(),ctypes.c_size_t()
+            if kernel.GetProcessAffinityMask(handle,ctypes.byref(mask),ctypes.byref(system)):
+                cpus=[1<<i for i in range(mask.value.bit_length()) if mask.value & (1<<i)]
+                if len(cpus)>=8:
+                    # Reserve the first logical CPUs for the interactive workload.
+                    count=min(8,len(cpus)//2)
+                    if kernel.SetProcessAffinityMask(handle,ctypes.c_size_t(sum(cpus[-count:]))):
+                        log('Private AE render processor limit',count)
+            child.wait(timeout=1200)
+        except BaseException:
+            child.kill()
+            raise
+        return child.returncode
+
 def render(job,changes,target):
     if target.exists():
         valid(target,count)
@@ -28,9 +50,9 @@ def render(job,changes,target):
         script=d/'render.jsx'
         script.write_text((here/'worker.txt').read_text().replace('JOB',json.dumps(spec,ensure_ascii=True)),encoding='utf8')
         log('After Effects rendering',target.stem)
-        r=sp.run([ae,'-m','-noui','-r',str(script)],stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=1200)
+        code=render_private_ae(script)
         movie=d/'source.avi'
-        if not movie.exists() or not (d/'ok').exists():raise RuntimeError('Adobe render incomplete, code '+str(r.returncode))
+        if not movie.exists() or not (d/'ok').exists():raise RuntimeError('Adobe render incomplete, code '+str(code))
         v=probe(movie)
         if abs(int(v['nb_frames'])/Fraction(v['avg_frame_rate'])-count/30)>.05:raise ValueError('Adobe duration mismatch')
         log('Preparing alpha movie',target.stem)
@@ -41,7 +63,7 @@ def render(job,changes,target):
             vf+='format=gbrap,'+inv+'unpremultiply=inplace=1,'+inv
         vf+=f'scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,format=yuva444p10le,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,tpad=stop_mode=clone:stop_duration=0.1'
         mov=d/'output.mov'
-        hidden(['ffmpeg','-v','error','-n','-i',movie,'-an','-map','0:v:0','-vf',vf,'-frames:v',str(count),'-c:v','prores_ks','-profile:v','4','-threads','8','-alpha_bits','16',mov],600)
+        hidden(['ffmpeg','-v','error','-n','-filter_threads','3','-threads','3','-i',movie,'-an','-map','0:v:0','-vf',vf,'-frames:v',str(count),'-c:v','prores_ks','-profile:v','4','-threads','4','-alpha_bits','16',mov],600)
         valid(mov,count)
         if not target.exists():mov.rename(target)
         return target

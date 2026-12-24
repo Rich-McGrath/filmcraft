@@ -13,7 +13,7 @@ def record(**fields):
     (test/'result.json').write_text(json.dumps(state,indent=2))
     print(fields,flush=True)
 state={}
-record(name=test.name,version=sys.argv[3])
+record(name=test.name,version=sys.argv[3],backgroundText=sys.argv[4])
 
 def times():
     vals=[ctypes.c_ulonglong() for _ in range(3)]
@@ -45,7 +45,7 @@ with (test/'app.log').open('wb') as log:
         try:
             def exe(command,**params):return call('engine.execute',command=command,params=params)
 
-            folder=app/'Wave16'/'Projects'/test.name
+            folder=app/'Wave16'/('Projects19' if test.name=='mixed' else 'Projects')/test.name
             expected=json.loads((folder/'result.json').read_text())
             exe('file.open',path=str(folder/'Verification.fcproj'),force=True)
             call('ui.set',playbackRes='Full')
@@ -77,12 +77,13 @@ with (test/'app.log').open('wb') as log:
             if test.name=='mixed':
                 # Vary two controls after the first cut. Both movies are
                 # verified 4K renders from the private edit test.
-                prior=app/'Wave16/First-heavy/fresh/result.json'
+                prior=app/'Wave16'/('Stream-'+sys.argv[2]+'-pp')/'fresh/result.json'
+                edit_text=json.loads((test.parent/'pp'/'result.json').read_text())['backgroundText']
                 targets=json.loads(prior.read_text())['movies']
                 for i,track in enumerate((3,0)):
                     clip=rows[track]['items'][1]['clip']
                     control=next(v['id'] for v in exe('graphics.template.controls',clip=clip)['controls'] if v['kind']=='text')
-                    exe('graphics.template.set',clip=clip,values={control:'Mountain View'})
+                    exe('graphics.template.set',clip=clip,values={control:edit_text})
                     for _ in range(100):
                         time.sleep(.1)
                         it=exe('sequence.inspect')['video'][track]['items'][1]
