@@ -13,6 +13,10 @@ const HEIGHT: u32 = 2160;
 const BYTES: usize = WIDTH as usize * HEIGHT as usize * 4;
 const BLOCK: usize = 512;
 const AHEAD: usize = 16;
+const TRANSFER: usize = 2;
+// At most AHEAD views are kept by the monitor, TRANSFER are queued, and
+// one send can be pending. Leave extra separation from the last display.
+const SLOTS: usize = AHEAD + TRANSFER + 6;
 
 // Omit flat blocks (especially empty title backgrounds). Store each block's
 // own pixel, so this works for arbitrary RGBA including partial transparency.
@@ -90,12 +94,13 @@ impl Spool {
         let offsets = self.offsets.clone();
         let device = device.clone();
         let queue = queue.clone();
-        let (tx, rx) = mpsc::sync_channel(2);
+        let (tx, rx) = mpsc::sync_channel(TRANSFER);
         std::thread::Builder::new().name("filmcraft-uhd-preview".into()).spawn(move || {
             let mut packed = Vec::new();
             let mut pixels = vec![0; BYTES];
             let extent = wgpu::Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 };
-            for pair in offsets[start..].windows(2) {
+            let mut slots = Vec::with_capacity(SLOTS);
+            for (i, pair) in offsets[start..].windows(2).enumerate() {
                 packed.resize((pair[1] - pair[0]) as usize, 0);
                 {
                     let Ok(mut f) = file.lock() else { return };
@@ -106,24 +111,28 @@ impl Spool {
                 if unpack(&packed, &mut pixels).is_none() {
                     return;
                 }
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("FilmCraft UHD lookahead"),
-                    size: extent,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
+                if slots.len() < SLOTS {
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("FilmCraft UHD lookahead"),
+                        size: extent,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    slots.push(texture.create_view(&Default::default()));
+                }
+                let view = &slots[i % SLOTS];
                 queue.write_texture(
-                    texture.as_image_copy(),
+                    view.texture().as_image_copy(),
                     &pixels,
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
                     extent,
                 );
                 queue.submit([]);
-                if tx.send(texture.create_view(&Default::default())).is_err() {
+                if tx.send(view.clone()).is_err() {
                     return;
                 }
             }
