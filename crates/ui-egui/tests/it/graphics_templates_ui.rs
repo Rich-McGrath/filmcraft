@@ -217,3 +217,51 @@ fn install_refused_shows_the_reason_on_the_status_bar() {
     let msg = st["ui"]["status"].as_str().unwrap_or_default().to_lowercase();
     assert!(msg.contains("zip archive"), "the refused install left no visible reason: {:?}", st["ui"]["status"]);
 }
+
+// Local UI corpus. See craft-mogrt's T1–T4 provenance and the associated
+// expected files. No unlicensed packages are included in FilmCraft.
+#[test]
+fn package_cards_only_offer_placement_for_supported_graphics() {
+    let Some(corpus) = std::env::var_os("CRAFT_MOGRT").map(std::path::PathBuf::from) else {
+        assert!(std::env::var_os("CRAFT_MOGRT_REQUIRED").is_none(), "set CRAFT_MOGRT to the private T1–T4 directory");
+        return;
+    };
+    let (mut d, files) = Driver::demo_with_files("package-cards");
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.ok("ui.menu.invoke", json!({"id":"window.panel.EssentialGraphics"}));
+    for name in ["01-lower-third", "03-font-test", "04-no-controls", "02-native-graphic"] {
+        let path = corpus.join(format!("{name}.mogrt"));
+        d.ok("ui.set", json!({"gfxTemplates":{"tab":"browse","browser":{"filter":name}}}));
+        d.frames(3);
+        d.ok("ui.click", json!({"id":"gfxTemplates.install"}));
+        files.answer_next(craft::host::Picked::Paths(vec![path])).unwrap();
+        d.frames(4);
+        let cards = d.ids("gfxTemplates.item.");
+        assert_eq!(cards.len(), 1, "{name} must be discoverable by its title");
+        let key = &cards[0];
+        let id = key.strip_prefix("gfxTemplates.item.").unwrap();
+        assert!(d.harness.query_all_by_label_contains(name).any(|n| n.accesskit_node().is_selected().is_some()));
+        if name == "02-native-graphic" {
+            d.ok("ui.drag", json!({"from":{"id":key},"to":{"id":"timeline.tracks","fx":0.85,"fy":0.08},"steps":16}));
+            d.frames(5);
+            let clips = d.clips_named(name);
+            assert_eq!(clips.len(), 1);
+            let controls = d.ids("gfxTemplates.control.");
+            assert_eq!(controls.len(), 1, "drop must select the native graphic and open Edit");
+            d.ok("ui.click", json!({"id":controls[0]}));
+            d.ok("ui.key", json!({"key":"Cmd+A"}));
+            d.ok("ui.type", json!({"text":"Edited title"}));
+            d.frames(3);
+            let edited = d.exec("graphics.template.controls", json!({"clip":clips[0]}));
+            assert_eq!(edited["controls"][0]["value"], "Edited title");
+        } else {
+            d.ok("ui.click", json!({"id":key}));
+            d.frames(2);
+            assert!(d.harness.get_by_label("Apply").accesskit_node().is_disabled());
+            d.ok("ui.drag", json!({"from":{"id":key},"to":{"id":"timeline.tracks","fx":0.85,"fy":0.08},"steps":16}));
+            d.frames(3);
+            assert!(d.clips_named(name).is_empty(), "a preview must never become a clip");
+        }
+        d.exec("graphics.template.remove", json!({"template":id}));
+    }
+}

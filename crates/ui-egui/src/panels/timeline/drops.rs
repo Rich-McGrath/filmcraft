@@ -521,8 +521,9 @@ fn apply_template(app: &mut FilmcraftApp, spot: &Spot, template: &str) {
     {
         params["track"] = json!(index);
     }
-    if let Err(e) = app.session.execute("graphics.template.apply", params) {
-        fail(app, e);
+    match app.session.execute("graphics.template.apply", params) {
+        Ok(_) => app.ui.gfx_templates.tab = "edit".into(),
+        Err(e) => fail(app, e),
     }
 }
 
