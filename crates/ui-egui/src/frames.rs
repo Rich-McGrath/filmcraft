@@ -1049,7 +1049,10 @@ impl FrameServer {
             }
             c.map.contains_key(&key)
         };
-        let cached = cached || self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(&key);
+        // A prefetch hit is still wanted. Refresh its age so the LRU drops
+        // already presented frames before evicting the next ones in line.
+        let cached =
+            cached || (matches!(key.target, Target::SequencePlan(..)) && self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).get(&key).is_some());
         if cached && !scrub {
             hit();
             return;
@@ -2589,7 +2592,22 @@ mod tests {
 
 #[cfg(test)]
 mod plan_budget_tests {
-    use super::PlanCache;
+    use super::{FrameKey, GpuPlan, PlanCache, Target};
+    use filmcraft_render::plan::{DeviceCaps, FramePlan};
+
+    #[test]
+    fn lookahead_uses_only_nearby_plans_of_the_same_picture() {
+        let key = FrameKey { target: Target::SequencePlan(filmcraft_project::ItemId(1), DeviceCaps::NONE), frame: 100, size: 1000, revision: 7, draft: false };
+        let mut cache = PlanCache::default();
+        let plan = GpuPlan { plan: FramePlan::Layers { width: 1, height: 1, layers: vec![] }, prepared: Default::default() };
+        let fake = (std::sync::Arc::new(plan), 0, PlanCache::BUDGET / 8);
+        for other in [FrameKey { size: 500, ..key }, FrameKey { revision: 6, ..key }, FrameKey { frame: 50, ..key }, FrameKey { draft: true, ..key }] {
+            cache.map.insert(other, fake.clone());
+        }
+        assert_eq!(cache.playback_ahead(key, 14), 14);
+        cache.map.insert(FrameKey { frame: 101, ..key }, fake);
+        assert_eq!(cache.playback_ahead(key, 14), 6);
+    }
 
     #[test]
     fn stack_lookahead_keeps_space_for_current_and_inflight_frames() {

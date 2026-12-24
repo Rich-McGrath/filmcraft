@@ -45,6 +45,7 @@ pub(super) struct Live {
     // Adobe hosts can overlap, but each owns a single render session.
     running: [Option<Worker>; 2],
     recent: std::collections::VecDeque<Movie>,
+    scanned: Option<(u64, Option<ItemId>, u64)>,
     next: Option<Instant>,
     pub(crate) notice: Option<String>,
 }
@@ -142,6 +143,13 @@ impl Live {
             return;
         }
         self.next = None;
+        // Stable playback needs no file-system probes or control serialization.
+        // Keep servicing pending edits and resume normal polling on stop.
+        let revision = (app.session.document_epoch, app.session.state.active_sequence, app.session.render_revision());
+        if app.playback.playing && self.scanned == Some(revision) && self.running.iter().all(Option::is_none) && self.slots.values().all(|s| s.due.is_none()) {
+            return;
+        }
+        self.scanned = Some(revision);
         let mut jobs = Vec::new();
         if let Some(seq) = app.session.active_sequence() {
             for it in seq.video_tracks.iter().flat_map(|t| &t.items) {
