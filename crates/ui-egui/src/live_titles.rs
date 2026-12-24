@@ -30,7 +30,14 @@ fn run(python: &str, root: &Path, request: &Value) -> Option<PathBuf> {
     }
     let path: PathBuf = serde_json::from_slice(&output.stdout).ok()?;
     let cache = root.join("Movies");
-    (path.parent() == Some(cache.as_path()) && path.extension()?.to_str()? == "mov" && path.is_file()).then_some(path)
+    if path.parent() != Some(cache.as_path()) || path.extension()?.to_str()? != "mov" || !path.is_file() {
+        return None;
+    }
+    if !root.join("Preview").join(path.file_name()?).is_file() {
+        // Preview failure must never prevent linking the master.
+        let _ = Command::new(python).arg("-I").arg(root.join("preview.py")).arg(&path).creation_flags(0x08000000).status();
+    }
+    Some(path)
 }
 #[derive(Default)]
 pub(super) struct Live {

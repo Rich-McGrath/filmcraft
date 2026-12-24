@@ -1037,6 +1037,27 @@ impl MediaPool {
         Some(OwnCopy { source, state })
     }
 
+    /// Half-size monitor media for immutable local title renders. Export
+    /// and full-resolution requests always use the original movie.
+    pub fn title_preview(&self, project: &Project, id: ItemId, services: &dyn Services) -> Option<SharedSource> {
+        let home = std::path::Path::new(option_env!("FILMCRAFT_AUTO_HOME")?);
+        let (item, media, _) = project.resolve_media(id)?;
+        if media.offline || media.proxy.is_some() {
+            return None;
+        }
+        let MediaRef::File { path } = &media.media else { return None };
+        let movie = std::path::Path::new(path);
+        let name = movie.file_stem()?.to_str()?;
+        if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || movie.extension()? != "mov" || movie.parent()? != home.join("Movies") {
+            return None;
+        }
+        let preview = home.join("Preview").join(movie.file_name()?);
+        if !preview.is_file() {
+            return None;
+        }
+        self.proxy_source(item, preview.to_str()?, media, services)
+    }
+
     fn proxy_source(&self, item: ItemId, path: &str, m: &MediaClip, services: &dyn Services) -> Option<SharedSource> {
         let key = format!("proxy:{path}");
         if let Some((k, s, _)) = self.proxies.read().unwrap_or_else(PoisonError::into_inner).get(&item)

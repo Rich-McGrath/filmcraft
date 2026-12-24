@@ -133,8 +133,9 @@ fn font_controls(controls: &mut Vec<TemplateControl>, item: &craft_mogrt::Item, 
 
 /// Recover visible source text as independent native titles. Never infer a
 /// connection between an unbound effect and a title or play a preview movie.
-pub(super) fn titles(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
-    if !matches!(source.project, Some(craft_mogrt::Project::Aep { .. })) || duration <= Tick::ZERO {
+pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
+    if !matches!(source.project, Some(craft_mogrt::Project::Aep { .. } | craft_mogrt::Project::Prproj { .. })) || duration <= Tick::ZERO || canvas.contains(&0)
+    {
         return None;
     }
     let fields: Vec<_> = source

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::{LibraryEntry, entry_json, library_changed, thumbnail_dimensions, user_templates_dir};
 use crate::{EngineError, Result, Session};
 
-mod mapping;
+pub(super) mod mapping;
 pub(super) mod stage;
 
 const MAX_BYTES: u64 = 64 << 20;
@@ -188,8 +188,11 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         None
     };
     let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
-    let recovered =
-        if source.kind == Kind::AfterEffects && legacy && mapped.is_none() { duration.and_then(|d| mapping::titles(source, &id, d, canvas)) } else { None };
+    let recovered = if matches!(source.kind, Kind::AfterEffects | Kind::Premiere) && legacy && mapped.is_none() && live.is_none() {
+        duration.and_then(|d| mapping::titles(source, &id, d, canvas))
+    } else {
+        None
+    };
     let (template, warnings) = if let Some(v) = live {
         issues.push("AfterEffectsRender".into());
         (v.template, v.warnings)

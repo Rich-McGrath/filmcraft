@@ -372,12 +372,15 @@ impl filmcraft_media::MediaSource for TimedSource {
 /// The job's source provider: the pool, with source fetches timed (the time feeds
 /// [`FrameServer::render_cost`] and, while profiling, [`JobRecord`]).
 struct JobProvider {
+    half: bool,
     inner: filmcraft_engine::media_pool::PoolProvider,
 }
 
 impl filmcraft_render::SourceProvider for JobProvider {
     fn source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
-        let s = self.inner.pool.monitor_source(item, self.inner.source(item)?);
+        let original = self.inner.source(item)?;
+        let preview = if self.half { self.inner.pool.title_preview(&self.inner.project, item, self.inner.services.as_ref()) } else { None };
+        let s = self.inner.pool.monitor_source(item, preview.unwrap_or(original));
         Some(Arc::new(TimedSource(s, item)))
     }
 }
@@ -1623,7 +1626,7 @@ fn preview_frame(job: &Job, seq: ItemId, pool: &MediaPool, previews: &PreviewSto
 }
 
 fn provider(job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Services>) -> JobProvider {
-    JobProvider { inner: pool.provider(job.project.clone(), services.clone()) }
+    JobProvider { half: job.scale <= 0.5, inner: pool.provider(job.project.clone(), services.clone()) }
 }
 
 fn plan_job(

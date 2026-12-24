@@ -1016,3 +1016,17 @@ fn ae_collections_use_installed_bytes_and_keep_repeat_installs_idempotent() {
     assert_eq!(manifest["id"], entry.template.id);
     assert!(installed.join("source").join(manifest["project"].as_str().unwrap()).is_file());
 }
+
+#[test]
+fn legacy_title_recovery_uses_only_visible_published_premiere_text() {
+    let Some(bytes) = local_template("02-native-graphic.mogrt") else { return };
+    let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    let recover = |src: &craft_mogrt::Template| super::mogrt::mapping::titles(src, "legacy", Tick::from_seconds_f64(2.), [1920, 1080]);
+    let title = recover(&source).unwrap();
+    assert_eq!(title.template.layers.len(), 1);
+    assert_eq!(title.template.controls.iter().filter(|v| v.kind.name() == "text").count(), 1);
+    for i in &mut source.items {
+        i.hidden = true;
+    }
+    assert!(recover(&source).is_none());
+}

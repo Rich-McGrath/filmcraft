@@ -7,6 +7,41 @@ use filmcraft_engine::Session;
 use filmcraft_project::marked_end;
 
 impl FilmcraftApp {
+    fn title_playback_tick(&self, t: Tick, hi: Tick) -> Tick {
+        let rate = self.session.sequence_rate();
+        // A brief scheduling stall can cross a frame boundary even with
+        // decoded frames waiting. Present the next title frame first and
+        // catch up on the following repaint. Never retime audio or the
+        // transport clock, or build an unbounded backlog.
+        let current = rate.frame_at(self.session.playhead());
+        let due = rate.frame_at(t);
+        if self.ui.mode != state::Mode::Export
+            && self.playback.speed == 1.0
+            && !self.session.voiceover.recording()
+            && (1..=3).contains(&(due - current))
+            && let Some(q) = self.session.active_sequence()
+            && q.audio_tracks.iter().all(|track| track.items.is_empty())
+            && q.video_tracks.iter().filter(|track| track.enabled).flat_map(|track| &track.items).any(|it| {
+                it.enabled
+                    && it.start <= self.session.playhead()
+                    && self.session.playhead() < it.end()
+                    && filmcraft_engine::graphic_templates::live_id(it).is_some()
+            })
+            && let Some(previous) = self.program_shown
+            && previous.frame == current
+            && previous.revision == self.session.render_revision()
+        {
+            let next = current + 1;
+            if rate.tick_of(next) < hi && !self.frames.is_ready(&crate::frames::FrameKey { frame: next, ..previous }) {
+                self.session.playhead()
+            } else {
+                rate.tick_of(next).min(t)
+            }
+        } else {
+            t
+        }
+    }
+
     // ---------------------------------------------------------------- playback
 
     /// Finish editing/recording transport before entering read-only Export preview.
@@ -385,6 +420,7 @@ impl FilmcraftApp {
         } else {
             (Tick::ZERO, dur)
         };
+        let t = self.title_playback_tick(t, hi);
         let reverse_end = if exporting { lo } else { Tick::ZERO };
         if let Some(end) = self.playback.stop_at.filter(|e| !exporting && t >= *e && self.playback.speed > 0.0 && !looping) {
             let rest = self.playback.rest_at;
