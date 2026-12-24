@@ -11,9 +11,9 @@ workspace = true
 
 [dependencies]
 craft-audio = { workspace = true }
-craft-jpeg = { path = "../../../wave2-libs/crates/jpeg" }
+craft-jpeg = { path = "../../../wave2-pinned/crates/jpeg" }
 craft-exr = { workspace = true }
-craft-png = { path = "../../../wave2-libs/crates/png" }
+craft-png = { path = "../../../wave2-pinned/crates/png" }
 craft-tga = { workspace = true }
 craft-tiff = { workspace = true, features = ["plain-rgba16"] }
 craft-dpx = { workspace = true }

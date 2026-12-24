@@ -21,7 +21,7 @@ filmcraft-isobmff = { workspace = true }
 filmcraft-matroska = { workspace = true }
 craft-media = { workspace = true, features = ["avi", "mpegts", "mxf", "ogg"] }
 filmcraft-bitstream = { workspace = true }
-craft-jpeg = { path = "../../../wave2-libs/crates/jpeg" }
+craft-jpeg = { path = "../../../wave2-pinned/crates/jpeg" }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
