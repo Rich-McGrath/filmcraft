@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use super::{LibraryEntry, entry_json, library_changed, thumbnail_dimensions, user_templates_dir};
 use crate::{EngineError, Result, Session};
 
+mod mapping;
+
 const MAX_BYTES: u64 = 64 << 20;
 
 /// Only presentation data lives in the shared library cache. Applying a card
@@ -159,9 +161,16 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     }
     let id = package_id(&bytes);
     let canvas = source.frame.as_ref().map(|f| [f.width, f.height]).unwrap_or_default();
-    let mapped = if source.kind == Kind::Premiere && !report.partial { duration.and_then(|d| native(&source, &id, d, canvas)) } else { None };
+    let mapped = match source.kind {
+        Kind::Premiere if !report.partial => duration.and_then(|d| native(&source, &id, d, canvas)),
+        Kind::AfterEffects => duration.and_then(|d| mapping::resolve(s, &source, &id, d, canvas)),
+        _ => None,
+    };
     let (template, warnings) = if let Some(mapped) = mapped {
         issues.push("NativeStylesApproximate".into());
+        if source.kind == Kind::AfterEffects {
+            issues.push("LocalNativeMapping".into());
+        }
         (mapped.template, mapped.warnings)
     } else {
         let warning = match source.kind {

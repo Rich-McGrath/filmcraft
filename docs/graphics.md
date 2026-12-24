@@ -258,8 +258,18 @@ the exact original package once per digest, including any metadata it contains.
 Removing the installed template does not remove that project copy. A package can be
 up to 64 MiB. Project storage is limited to 128 MiB of base64 package data in total.
 
-After Effects compositions remain **Browse only**. No editable layer or render is
-inferred from the preview. Use `graphics.template.list` to inspect `items` (the full
+After Effects compositions default to **Browse only**. A reviewed local reconstruction
+can enable placement for one exact package revision. FilmCraft reads a bounded
+`Graphics Templates/Mappings/<sha256>.json` from the active profile. Version 1
+supports centred text with an optional drop shadow or a rectangle with uniform
+scale keys. It requires the package digest and explicit source control IDs.
+Missing or incompatible mappings leave placement disabled. Restart FilmCraft after
+changing a mapping. Removing a library card leaves the local mapping in the profile.
+
+The `LocalNativeMapping` diagnostic identifies these approximate native graphics.
+After placement the layers and controls live in the project. No external renderer,
+preview movie or mapping file is needed to play them. This does not enable general
+After Effects rendering. Use `graphics.template.list` to inspect `items` (the full
 ordered panel including groups, notes and hidden items) and `controls` (the visible
 author properties and defaults). `canApply` determines whether the card can be placed.
 Command results include font references and warnings. Import does not install fonts.
