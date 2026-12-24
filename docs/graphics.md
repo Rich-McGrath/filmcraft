@@ -262,13 +262,21 @@ For After Effects packages, FilmCraft tries to convert the embedded composition
 to editable native layers on installation and library discovery. This works
 without a mapping file or running EffectCraft. A NativeComposition diagnostic
 indicates a supported conversion. Font substitution and styling can change the result.
-The tested subset covers centred point text with a single style, optional Drop
-Shadow, and a stroked rectangle with linear uniform scale. The reader checks
-control IDs against composition, layer and property IDs. It does not infer
-controls from labels, defaults or order.
+FilmCraft reads API 2.3 and tries compatible layouts in 1.x and 2.0 through 2.2.
+It supports single-style point text, optional Drop Shadow, simple stroked rectangles
+and linear keys for position, scale, rotation and opacity. Full-length nested
+compositions can use static translation and uniform scale on the same clock.
+Each author control must resolve to a specific composition, layer and property.
+Text controls may expose font, size, faux bold and faux italic. A slider may bind
+to static rotation or opacity.
 
-Unsupported packages remain **Browse only**. This includes missing projects,
-unresolved bindings, external footage and unsupported animation. No preview
+If a legacy After Effects composition cannot convert, a **Text only** badge
+means FilmCraft can recover visible text fields as independent, centred titles.
+These static titles have native font, size, position and fill controls. The original
+layout, media, effects and animation are lost. Check `placementControls` for the
+controls that will actually appear in Edit and `issues` for `RecoveredTextOnly`.
+
+Other unsupported packages remain **Browse only**. No preview
 becomes a timeline clip. A placed graphic plays from the saved layers even
 if the package is later removed from the library. Older local mapping files
 are ignored. Use `graphics.template.list` to inspect `items` (the full

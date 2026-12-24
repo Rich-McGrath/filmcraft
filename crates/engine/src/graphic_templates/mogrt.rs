@@ -50,7 +50,7 @@ fn item_json(item: &Item) -> Value {
         }
         Role::Editable { default, font } => {
             if let Some(style) = font {
-                v["font"] = json!({"face":style.face,"sizePx":style.size_px});
+                v["font"] = json!({"face":style.face,"sizePx":style.size_px,"editableFamily":style.edit_face,"editableSize":style.edit_size,"editableFaux":style.edit_faux});
             }
             match default {
                 DefaultValue::Text(s) => {
@@ -98,6 +98,7 @@ impl Package {
             "thumbnail": self.poster.is_some(), "partial": entry.browse_only() || !self.warnings.is_empty() || !self.issues.is_empty() || self.omitted != 0,
             "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,
             "layers":t.layers.len(), "fonts":self.fonts, "effects":self.effects, "warnings": self.warnings,
+            "placementControls":t.controls.iter().map(super::control_json).collect::<Vec<_>>(),
             "issues": self.issues, "omitted": self.omitted, "fontsRegistered": 0,
         })
     }
@@ -172,7 +173,13 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         }),
         _ => None,
     };
-    let (template, warnings) = if let Some(mapped) = mapped {
+    let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
+    let recovered =
+        if source.kind == Kind::AfterEffects && legacy && mapped.is_none() { duration.and_then(|d| mapping::titles(source, &id, d, canvas)) } else { None };
+    let (template, warnings) = if let Some(recovered) = recovered {
+        issues.push("RecoveredTextOnly".into());
+        (recovered.template, recovered.warnings)
+    } else if let Some(mapped) = mapped {
         issues.push("NativeStylesApproximate".into());
         if source.kind == Kind::AfterEffects {
             issues.push("NativeComposition".into());
@@ -236,7 +243,13 @@ pub(super) fn install(s: &mut Session, path: &str) -> Result<Value> {
     }
     entry.path = Some(destination);
     library_changed(s);
-    let status = if entry.browse_only() { "Browse only. Timeline placement is unsupported." } else { "Editable graphic. Some styles are approximate." };
+    let status = if entry.browse_only() {
+        "Browse only. Timeline placement is unsupported."
+    } else if entry.text_only() {
+        "Text only. Original animation, media and effects are unavailable."
+    } else {
+        "Editable graphic. Some styles are approximate."
+    };
     s.toast(format!("Installed \"{}\". {status}", entry.template.name));
     Ok(entry_json(&entry))
 }

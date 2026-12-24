@@ -17,7 +17,7 @@ fn build(input: Layer, timescale: u32, duration: Tick) -> Option<EffectInstance>
         Content::Text { value, face, size, fill, shadow } => {
             let mut l = graphic::new_text_layer(&value, pos, size);
             set(&mut l, "font", V::Text(face));
-            set(&mut l, "align", V::Choice(1));
+            set(&mut l, "align", V::Choice(input.alignment));
             set(&mut l, "fill_color", V::Color(fill));
             if let Some(s) = shadow {
                 set(&mut l, "shadow", V::Bool(true));
@@ -43,16 +43,28 @@ fn build(input: Layer, timescale: u32, duration: Tick) -> Option<EffectInstance>
     };
     set(&mut l, "rotation", V::Float(input.rotation));
     set(&mut l, "opacity", V::Float(input.opacity));
-    let mut scale = Param::new(V::Float(input.scale));
-    for (units, v) in input.keys {
+    set(&mut l, "scale", V::Float(input.scale));
+    let mut key = |param: &str, units: i32, value: V| {
         let ticks = (i128::from(units) * i128::from(TICKS_PER_SECOND)).checked_div(i128::from(timescale))?;
         let t = Tick(i64::try_from(ticks).ok()?);
         if t < Tick::ZERO || t > duration {
             return None;
         }
-        scale.put_keyframe(t, V::Float(v));
+        l.params.get_mut(param)?.put_keyframe(t, value);
+        Some(())
+    };
+    for (u, v) in input.keys {
+        key("scale", u, V::Float(v))?
     }
-    l.params.insert("scale".into(), scale);
+    for (u, v) in input.opacities {
+        key("opacity", u, V::Float(v))?
+    }
+    for (u, v) in input.rotations {
+        key("rotation", u, V::Float(v))?
+    }
+    for (u, [x, y]) in input.positions {
+        key("position", u, V::Vec2(Vec2::new(x, y)))?
+    }
     Some(l)
 }
 
@@ -60,20 +72,22 @@ pub(super) fn resolve(source: &Template, comp: Composition, id: &str, duration: 
     let mut layers = Vec::new();
     let mut ids = Vec::new();
     for layer in comp.layers.into_iter().rev() {
-        ids.push(layer.id);
+        ids.push((layer.composition, layer.id));
         layers.push(build(layer, comp.timescale, duration)?);
     }
     ensure_uids(&mut layers);
     let mut controls = Vec::new();
     for item in &source.items {
-        let Role::Editable { default, .. } = &item.role else { continue };
+        let Role::Editable { default, font } = &item.role else { continue };
         let target = comp.controls.get(&item.id)?;
-        let l = layers.get_mut(ids.iter().position(|v| *v == target.layer)?)?;
+        let l = layers.get_mut(ids.iter().position(|v| *v == (target.composition, target.layer))?)?;
         let (param, kind, value) = match (target.channel, default) {
             (Channel::Text, DefaultValue::Text(t)) => ("text", ControlKind::Text, V::Text(t.clone())),
             (Channel::Color, DefaultValue::Rgba(c)) => ("shadow_color", ControlKind::Color, V::Color(c.map(|v| v as f32))),
             (Channel::Only, DefaultValue::Checkbox(b)) => ("shadow_only", ControlKind::Checkbox, V::Bool(*b)),
             (Channel::Opacity, DefaultValue::Slider { value, .. }) => ("shadow_opacity", ControlKind::Slider, V::Float(*value)),
+            (Channel::Rotation, DefaultValue::Slider { value, .. }) => ("rotation", ControlKind::Slider, V::Float(*value)),
+            (Channel::LayerOpacity, DefaultValue::Slider { value, .. }) => ("opacity", ControlKind::Slider, V::Float(*value)),
             _ => return None,
         };
         set(l, param, value);
@@ -82,8 +96,98 @@ pub(super) fn resolve(source: &Template, comp: Composition, id: &str, duration: 
             _ => (None, None),
         };
         controls.push(TemplateControl { id: item.id.clone(), name: item.label.clone(), kind, layer: layer_uid(l), param: param.into(), min, max });
+        if let Some(style) = font {
+            font_controls(&mut controls, item, l, style);
+        }
     }
     let template = GraphicsTemplate { id: id.into(), name: source.name.clone(), canvas, duration, layers, controls, ..Default::default() };
     template.validate().ok()?;
     Some(NativeGraphic { template, warnings: vec!["Converted to native layers. Fonts, styling and layout may differ.".into()] })
+}
+
+fn extra(controls: &mut Vec<TemplateControl>, item: &craft_mogrt::Item, l: &EffectInstance, param: &str, label: &str, kind: ControlKind) {
+    let (min, max) = if param == "size" { (Some(1.), Some(2000.)) } else { (None, None) };
+    controls.push(TemplateControl {
+        id: format!("{}_{param}", item.id),
+        name: format!("{} · {label}", item.label),
+        kind,
+        layer: layer_uid(l),
+        param: param.into(),
+        min,
+        max,
+    });
+}
+
+fn font_controls(controls: &mut Vec<TemplateControl>, item: &craft_mogrt::Item, l: &EffectInstance, style: &craft_mogrt::TextStyle) {
+    if style.edit_face {
+        extra(controls, item, l, "font", "Font", ControlKind::Font)
+    }
+    if style.edit_size {
+        extra(controls, item, l, "size", "Size", ControlKind::Slider)
+    }
+    if style.edit_faux {
+        extra(controls, item, l, "faux_bold", "Faux bold", ControlKind::Checkbox);
+        extra(controls, item, l, "faux_italic", "Faux italic", ControlKind::Checkbox);
+    }
+}
+
+/// Recover visible source text as independent native titles. Never infer a
+/// connection between an unbound effect and a title or play a preview movie.
+pub(super) fn titles(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
+    if !matches!(source.project, Some(craft_mogrt::Project::Aep { .. })) || duration <= Tick::ZERO {
+        return None;
+    }
+    let fields: Vec<_> = source
+        .items
+        .iter()
+        .filter_map(|item| {
+            let Role::Editable { default: DefaultValue::Text(value), font } = &item.role else { return None };
+            (!item.hidden && !value.trim().is_empty()).then_some((item, value, font))
+        })
+        .collect();
+    if fields.is_empty() || fields.len() > 24 || fields.iter().any(|(_, v, _)| v.len() > 4096) {
+        return None;
+    }
+    let [w, h] = canvas.map(f64::from);
+    let line = h * 0.72 / fields.len() as f64;
+    let mut layers = vec![];
+    for (index, (_, value, style)) in fields.iter().enumerate() {
+        let cols = value.lines().map(|s| s.chars().count()).max()?.max(1) as f64;
+        let size = style
+            .as_ref()
+            .and_then(|s| s.size_px)
+            .unwrap_or(h * 0.10)
+            .min(w * 1.2 / cols)
+            .min(line * 0.72 / value.lines().count().max(1) as f64)
+            .clamp(1., 2000.);
+        let pos = Vec2::new(w / 2., h * 0.14 + line * (index as f64 + 0.5) + size * 0.32);
+        let mut l = graphic::new_text_layer(value, pos, size);
+        set(&mut l, "align", V::Choice(1));
+        if let Some(face) = style.as_ref().and_then(|s| s.face.as_ref()) {
+            set(&mut l, "font", V::Text(face.clone()))
+        }
+        layers.push(l);
+    }
+    ensure_uids(&mut layers);
+    let mut controls = vec![];
+    for ((item, _, _), l) in fields.into_iter().zip(&layers) {
+        controls.push(TemplateControl {
+            id: item.id.clone(),
+            name: item.label.clone(),
+            kind: ControlKind::Text,
+            layer: layer_uid(l),
+            param: "text".into(),
+            ..Default::default()
+        });
+        extra(&mut controls, item, l, "font", "Font", ControlKind::Font);
+        extra(&mut controls, item, l, "size", "Size", ControlKind::Slider);
+        extra(&mut controls, item, l, "position", "Position", ControlKind::Position);
+        extra(&mut controls, item, l, "fill_color", "Fill", ControlKind::Color);
+    }
+    let template = GraphicsTemplate { id: id.into(), name: source.name.clone(), canvas, duration, layers, controls, ..Default::default() };
+    template.validate().ok()?;
+    Some(NativeGraphic {
+        template,
+        warnings: vec!["Text only. Recovered title layers with FilmCraft controls. Original layout, animation, effects and media are unavailable.".into()],
+    })
 }

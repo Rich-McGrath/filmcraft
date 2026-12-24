@@ -112,10 +112,18 @@ fn library_rows(input: &LibraryRows, _: &Env) -> Vec<PresetRow<String>> {
             let row = if entry.is_package() {
                 row.badge(TileBadge::new(
                     BadgeSlot::EndTop,
-                    BadgeKind::Text(if entry.browse_only() { tl!("Browse only").into() } else { tl!("Partial").into() }),
+                    BadgeKind::Text(if entry.browse_only() {
+                        tl!("Browse only").into()
+                    } else if entry.text_only() {
+                        tl!("Text only").into()
+                    } else {
+                        tl!("Partial").into()
+                    }),
                     Tone::Neutral,
                     Some(if entry.browse_only() {
                         tl!("Timeline placement is unsupported for this package.").into()
+                    } else if entry.text_only() {
+                        tl!("Editable text only. Original animation, effects and media are unavailable.").into()
                     } else {
                         tl!("Editable native graphic. Text styling and fonts may differ.").into()
                     }),

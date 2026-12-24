@@ -86,6 +86,9 @@ impl LibraryEntry {
     pub fn browse_only(&self) -> bool {
         self.is_package() && self.template.layers.is_empty()
     }
+    pub fn text_only(&self) -> bool {
+        self.package.as_ref().is_some_and(|p| p.issues.iter().any(|s| s == "RecoveredTextOnly"))
+    }
 
     /// A missing package poster must not be mistaken for a rendered frame.
     pub fn preview(&self, width: u32) -> Option<Arc<(u32, u32, Vec<u8>)>> {
