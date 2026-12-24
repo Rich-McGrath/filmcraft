@@ -120,6 +120,8 @@ impl Live {
                         self.notice = Some(
                             if slot.ready.is_some() {
                                 tl!("Ready to update when playback stops.")
+                            } else if key["premiere"] == true {
+                                tl!("Premiere render failed. Check FilmCraft Render and the private sequence. Media unchanged.")
                             } else {
                                 tl!("Render failed. The previous movie is still linked.")
                             }
@@ -154,7 +156,14 @@ impl Live {
             let (tx, rx) = mpsc::channel();
             let home = root.to_owned();
             self.running = Some(rx);
-            self.notice = Some(tl!("Updating animation in the background…").to_string());
+            self.notice = Some(
+                if key["premiere"] == true {
+                    tl!("Checking the cache or connecting to Premiere Pro…")
+                } else {
+                    tl!("Checking the cache or starting After Effects…")
+                }
+                .to_string(),
+            );
             std::thread::spawn(move || {
                 let path = run(python, &home, &key);
                 let _ = tx.send((key, path));
