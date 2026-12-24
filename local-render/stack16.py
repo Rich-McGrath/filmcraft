@@ -90,6 +90,7 @@ with (test/'app.log').open('wb') as log:
                     assert next(x['value'] for x in exe('graphics.template.controls',clip=clip)['controls'] if x['id']==identity)=='Mountain View'
                     record(invalidated=True,changedMovie=movie)
                 elif rep==1 and sys.argv[4]!='idle':
+                    submitted=time.time()-1
                     offset=(app/'status.log').stat().st_size
                     bg=sp.Popen([sys.executable,'-u',app/'prepare16.py','fresh',sys.argv[2]+'-'+test.name,sys.argv[3],sys.argv[4]],stdout=(test/'background.log').open('wb'),stderr=sp.STDOUT,creationflags=sp.CREATE_NO_WINDOW)
                     for _ in range(600):
@@ -105,6 +106,19 @@ with (test/'app.log').open('wb') as log:
                         time.sleep(.04)
                     assert (job/'started.txt').exists()
                 progress=lambda: len(list(job.glob('f?????.png'))) if bg else 0
+                # Optional third pass starts during the AE output write.
+                # Only sample file size for this session's new temporary movie.
+                avi=None
+                if rep==2 and bg:
+                    for _ in range(400):
+                        files=[f for f in app.glob('render-*/source.avi') if f.stat().st_ctime>=submitted and f.stat().st_size>0]
+                        if len(files)==1:
+                            avi=files[0]
+                            break
+                        if b'Preparing alpha movie' in (app/'status.log').read_bytes()[offset:]:break
+                        time.sleep(.1)
+                size=lambda: avi.stat().st_size if avi and avi.exists() else 0
+                start_avi=size()
                 start_png=progress()
                 events=lambda: (app/'status.log').read_bytes()[offset:].decode(errors='replace').splitlines() if bg else []
                 initial=events()
@@ -125,7 +139,7 @@ with (test/'app.log').open('wb') as log:
                     if sample is None and status['shown']>8:sample=status
                 usage=load(cpu,times())
                 (test/f'samples{rep}.json').write_text(json.dumps(observations))
-                runs.append(dict(shown=status['shown'],dropped=status['dropped'],stopped=not status['playing'],seconds=round(elapsed,3),cpu=usage,first=first,sample=sample,audio=status['audio'],start_png=start_png,end_png=progress(),clock=wall,finish=time.strftime('%H:%M:%S'),before=initial,after=events()))
+                runs.append(dict(shown=status['shown'],dropped=status['dropped'],stopped=not status['playing'],seconds=round(elapsed,3),cpu=usage,first=first,sample=sample,audio=status['audio'],start_png=start_png,end_png=progress(),start_avi=start_avi,end_avi=size(),clock=wall,finish=time.strftime('%H:%M:%S'),before=initial,after=events()))
                 record(runs=runs)
                 assert not status['playing']
                 (test/f'stats{rep}.json').write_text(json.dumps(call('perf.stats'),indent=2))
