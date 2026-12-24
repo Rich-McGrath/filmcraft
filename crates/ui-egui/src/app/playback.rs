@@ -15,10 +15,12 @@ impl FilmcraftApp {
         // transport clock, or build an unbounded backlog.
         let current = rate.frame_at(self.session.playhead());
         let due = rate.frame_at(t);
-        // With audio, present a queued frame after a single missed refresh.
-        // Keep the audio clock authoritative and never wait for a decode.
+        // A brief UI stall can cover several refreshes during a background
+        // render. Present the next cached picture while within 100 ms of
+        // audio, then catch up on subsequent repaints. Never shift the clock.
         if self.playback.speed == 1.0
-            && due - current == 2
+            && due - current >= 2
+            && due - current - 1 <= (rate.as_f64() * 0.1).floor() as i64
             && !self.session.voiceover.recording()
             && self.ui.mode != state::Mode::Export
             && let Some(previous) = self.program_shown
