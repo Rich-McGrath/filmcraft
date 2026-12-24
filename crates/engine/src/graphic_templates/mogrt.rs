@@ -161,7 +161,7 @@ pub(super) fn read_bytes(s: &Session, path: &str) -> Result<Vec<u8>> {
 
 pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)> {
     let bytes: Arc<[u8]> = read_bytes(s, path)?.into();
-    let report = craft_mogrt::read(bytes.clone(), &Default::default()).map_err(|e| EngineError::Other(format!("Cannot read .mogrt: {e}")))?;
+    let mut report = craft_mogrt::read(bytes.clone(), &Default::default()).map_err(|e| EngineError::Other(format!("Cannot read .mogrt: {e}")))?;
     let source = &report.template;
     let mut issues = Vec::new();
     for issue in &report.issues {
@@ -200,17 +200,25 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         && mapped.is_none()
         && option_env!("FILMCRAFT_AUTO_HOME")
             .is_some_and(|root| std::path::Path::new(root).join("premiere.ready").is_file() && std::path::Path::new(root).join("render_pp.py").is_file());
-    let live = if premiere {
-        duration.and_then(|d| mapping::live(source, &id, d, canvas))
-    } else if option_env!("FILMCRAFT_AUTO_HOME").is_some() && source.kind == Kind::AfterEffects && mapped.is_none() {
-        let mut editable = source.clone();
-        if let Some(root) = option_env!("FILMCRAFT_AUTO_HOME") {
-            stage::augment(&mut editable, root, &id);
+    // Native eligibility above must use only the original reader report. Share
+    // host-confirmed properties across the library, inspector and live clip.
+    let ae_root = option_env!("FILMCRAFT_AUTO_HOME").filter(|_| source.kind == Kind::AfterEffects && mapped.is_none());
+    if let Some(root) = ae_root
+        && stage::augment(&mut report.template, root, &id).is_some()
+    {
+        issues.push("AfterEffectsConfirmedPosition".into());
+        if report.omitted == 0
+            && report.issues.iter().filter(|i| i.code == craft_mogrt::IssueCode::UnknownControl).all(|i| {
+                i.item_index
+                    .and_then(|n| report.template.items.get(n as usize))
+                    .is_some_and(|item| matches!(item.role, Role::Editable { default: DefaultValue::Pair(_), .. }))
+            })
+        {
+            issues.retain(|i| i != "UnknownControl");
         }
-        duration.and_then(|d| mapping::live(&editable, &id, d, canvas))
-    } else {
-        None
-    };
+    }
+    let source = &report.template;
+    let live = if premiere || ae_root.is_some() { duration.and_then(|d| mapping::live(source, &id, d, canvas)) } else { None };
     let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
     let recovered = if matches!(source.kind, Kind::AfterEffects | Kind::Premiere) && legacy && mapped.is_none() && live.is_none() {
         duration.and_then(|d| mapping::titles(source, &id, d, canvas))

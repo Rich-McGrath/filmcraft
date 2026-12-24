@@ -102,16 +102,26 @@ pub(in crate::graphic_templates) fn augment(source: &mut craft_mogrt::Template, 
         return None;
     }
     let points: std::collections::BTreeMap<String, [f64; 2]> = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    // The host probe matches published names. Duplicate labels cannot be
+    // disambiguated by a digest or a cached ID.
+    let mut names = std::collections::HashMap::new();
+    for item in &source.items {
+        *names.entry(item.label.clone()).or_insert(0usize) += 1;
+    }
+    let mut changed = false;
     for i in &mut source.items {
         if !i.hidden
+            && !i.label.trim().is_empty()
+            && names.get(&i.label) == Some(&1)
             && matches!(i.role, Role::Unknown)
             && let Some(xy) = points.get(&i.id)
             && xy.iter().all(|v| v.abs() <= 100_000.)
         {
+            changed = true;
             i.role = Role::Editable { default: craft_mogrt::Value::Pair(*xy), font: None };
         }
     }
-    Some(())
+    changed.then_some(())
 }
 
 #[cfg(test)]

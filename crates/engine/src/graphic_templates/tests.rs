@@ -1063,3 +1063,36 @@ fn premiere_render_carrier_preserves_published_controls_without_ae() {
     assert!(!carrier.layers[0].params.contains_key("fc_live_ae"));
     assert!(carrier.layers[0].params.contains_key(&carrier.controls[0].param));
 }
+
+#[test]
+fn legacy_points_require_unambiguous_host_confirmation() {
+    use craft_mogrt::{Role, Value};
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    let mut item = source.items.remove(0);
+    item.role = Role::Unknown;
+    item.hidden = false;
+    item.id = "p".into();
+    item.label = "Offset".into();
+    source.items = vec![item.clone()];
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Installed/test");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("points.json");
+    let apply = |src: &mut craft_mogrt::Template| super::mogrt::stage::augment(src, dir.path().to_str().unwrap(), "mogrt:test");
+    for invalid in [r#"{"p":[0]}"#, r#"{"other":[0,0]}"#, r#"{"p":[0,100001]}"#] {
+        std::fs::write(&file, invalid).unwrap();
+        assert!(apply(&mut source).is_none());
+    }
+    std::fs::write(&file, r#"{"p":[32,64]}"#).unwrap();
+    item.id = "q".into();
+    source.items.push(item);
+    assert!(apply(&mut source).is_none());
+    source.items.pop();
+    source.items[0].hidden = true;
+    assert!(apply(&mut source).is_none());
+    source.items[0].hidden = false;
+    assert!(apply(&mut source).is_some());
+    assert!(matches!(source.items[0].role, Role::Editable { default: Value::Pair([32., 64.]), .. }));
+    assert!(apply(&mut source).is_none());
+}
