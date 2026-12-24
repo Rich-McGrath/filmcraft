@@ -8,6 +8,8 @@ use eframe::wgpu;
 use web_time::Instant;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod bank;
+#[cfg(not(target_arch = "wasm32"))]
 mod reuse;
 #[cfg(not(target_arch = "wasm32"))]
 mod spool;
@@ -53,7 +55,40 @@ fn within_recovery(since: &mut Option<Instant>, lag: i64, fps: f64, now: Instant
     true
 }
 
+fn has_stack(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick) -> bool {
+    q.video_tracks
+        .iter()
+        .filter(|t| t.enabled)
+        .flat_map(|t| &t.items)
+        .filter(|it| it.enabled && it.start <= at && it.end() > at && filmcraft_engine::graphic_templates::live_id(it).is_some())
+        .nth(1)
+        .is_some()
+}
+
 impl Stack {
+    // Advance bounded runs of already known pictures without scheduling
+    // redundant decodes. A miss needs the authoritative plan from the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn advance(&mut self, project: &filmcraft_project::Project, q: &filmcraft_project::Sequence) -> Result<(bool, Option<bank::Recipe>), ()> {
+        let Some(s) = &mut self.spool else { return Ok((false, None)) };
+        if s.failed() {
+            return Err(());
+        }
+        let first = self.first.ok_or(())?.frame;
+        for _ in 0..128 {
+            let frame = first + s.count() as i64;
+            if frame >= self.end {
+                return Ok((false, None));
+            }
+            let at = q.settings.frame_rate.tick_of(frame);
+            if let Err(miss) = s.resolve(&mut self.reuse, project, q, at) {
+                return Ok((false, miss));
+            }
+            self.progress = Some(Instant::now());
+        }
+        Ok((first + (s.count() as i64) < self.end, None))
+    }
+
     // Catch up only with committed pictures. Give a brief stall a bounded
     // recovery window, without shifting the clock or queuing work indefinitely.
     pub(crate) fn recover(&mut self, key: FrameKey, lag: i64, fps: f64) -> bool {
@@ -112,6 +147,13 @@ impl Stack {
             return s.committed();
         }
         self.count()
+    }
+    pub(crate) fn layer_stats(&self) -> (usize, u64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = &self.spool {
+            return (s.live_layers(), s.bank.bytes());
+        }
+        (0, 0)
     }
     pub(crate) fn unique(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
@@ -183,16 +225,7 @@ impl FilmcraftApp {
             if !preroll || w != 3840 || h != 2160 || budget == 0 || end <= key.frame {
                 return None;
             }
-            let at = self.session.playhead();
-            if q.video_tracks
-                .iter()
-                .filter(|t| t.enabled)
-                .flat_map(|t| &t.items)
-                .filter(|it| it.enabled && it.start <= at && it.end() > at && filmcraft_engine::graphic_templates::live_id(it).is_some())
-                .take(2)
-                .count()
-                < 2
-            {
+            if !has_stack(q, self.session.playhead()) {
                 return None;
             }
             let long = !fits(end - key.frame, w, h, budget);
@@ -227,30 +260,19 @@ impl FilmcraftApp {
         }
         let first = c.first?;
         c.touched = Some(Instant::now());
-        // Walk repeated sections without scheduling another decode, GPU
-        // composition, readback or write. Bound work per repaint on long runs.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(s) = &mut c.spool {
-            if s.failed() {
+        let mut recipe = match c.advance(&self.session.project, q) {
+            Err(()) => {
                 *c = Stack { failed: true, ..Default::default() };
                 self.ui.status = "Could not finish the 4K preview. Check temporary storage.".into();
                 return None;
             }
-            let rate = self.session.sequence_rate();
-            for i in 0..512 {
-                let frame = first.frame + s.count() as i64;
-                if frame >= end {
-                    break;
-                }
-                let Some(previous) = c.reuse.earlier(rate.tick_of(frame), s.count()) else { break };
-                s.reuse(previous);
-                c.progress = Some(Instant::now());
-                if preroll && i == 511 && frame + 1 < end {
-                    ctx.request_repaint();
-                    return gpu.texture;
-                }
+            Ok((true, _)) if preroll && gpu.last_key == Some(key) => {
+                ctx.request_repaint();
+                return gpu.texture;
             }
-        }
+            Ok((_, recipe)) => recipe,
+        };
         let feed = c.should_feed(preroll);
         if feed && first.frame + (c.count() as i64) < end {
             if !preroll && !c.streaming {
@@ -276,7 +298,7 @@ impl FilmcraftApp {
                 if !c.views.is_empty()
                     && let Some(s) = &mut c.spool
                 {
-                    s.submit(plan.clone());
+                    s.submit(plan.clone(), recipe.take());
                 }
                 if c.views.is_empty() || !c.on_disk() {
                     let (view, size) = gpu.compositor.composite_prepared(&plan.plan, Some(&plan.prepared));
@@ -285,7 +307,7 @@ impl FilmcraftApp {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(s) = &mut c.spool {
-                        let saved = gpu.compositor.read_output().is_some_and(|(_, _, rgba)| s.push(rgba).is_ok());
+                        let saved = gpu.compositor.read_output().is_some_and(|(_, _, rgba)| s.push(rgba, plan.clone(), recipe.take()).is_ok());
                         if !saved {
                             *c = Stack { failed: true, ..Default::default() };
                             self.ui.status = "Could not store the 4K preview. Check temporary disk space.".into();
@@ -311,7 +333,9 @@ impl FilmcraftApp {
                         c.views.push(tex.create_view(&Default::default()));
                     }
                 }
-                c.progress = Some(Instant::now());
+                if first.frame + c.count() as i64 > next.frame {
+                    c.progress = Some(Instant::now());
+                }
                 if preroll {
                     self.ui.status = format!("Preparing 4K preview  {}/{}", c.committed(), end - first.frame);
                 }

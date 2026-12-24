@@ -445,7 +445,7 @@ fn with_opacity(mut img: Image, op: f32) -> Image {
     img
 }
 
-pub(crate) fn opacity_blend(item: &TrackItem, mt: Tick) -> (f32, Blend) {
+pub fn opacity_blend(item: &TrackItem, mt: Tick) -> (f32, Blend) {
     match item.effect("opacity") {
         Some(e) if e.enabled => {
             let op = (e.f64_at("opacity", mt) / 100.0).clamp(0.0, 1.0) as f32;

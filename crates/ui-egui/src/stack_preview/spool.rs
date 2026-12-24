@@ -1,6 +1,19 @@
 //! Lossless scratch storage for long UHD previews. The renderer owns the
 //! writer. A bounded background reader uploads upcoming frames to the GPU.
+use super::bank::{Bank, Recipe};
 use eframe::wgpu;
+use filmcraft_render::plan::FramePlan;
+#[derive(Clone)]
+enum Ready {
+    Disk(u64, usize),
+    Layers(Arc<FramePlan>),
+}
+#[derive(Clone)]
+enum Picture {
+    File(usize),
+    Layers(Arc<FramePlan>),
+}
+
 use std::{
     collections::VecDeque,
     fs::File,
@@ -82,21 +95,25 @@ impl Drop for Reader {
 
 #[derive(Default)]
 struct Index {
-    records: Vec<usize>,
-    offsets: Vec<(u64, usize)>,
+    direct: usize,
+    records: Vec<Picture>,
+    stored: Vec<Ready>,
     committed: usize,
 }
 impl Index {
     fn advance(&mut self) {
-        while self.records.get(self.committed).is_some_and(|&n| n < self.offsets.len()) {
+        while self.records.get(self.committed).is_some_and(|n| match n {
+            Picture::File(i) => *i < self.stored.len(),
+            Picture::Layers(_) => true,
+        }) {
             self.committed += 1;
         }
     }
 }
 
 enum Job {
-    First(Vec<u8>),
-    Plan(Arc<crate::frames::GpuPlan>),
+    First(Vec<u8>, Arc<crate::frames::GpuPlan>, Option<Recipe>),
+    Plan(Arc<crate::frames::GpuPlan>, Option<Recipe>),
 }
 
 pub(super) struct Spool {
@@ -106,6 +123,8 @@ pub(super) struct Spool {
     tx: Option<mpsc::SyncSender<Job>>,
     task: std::thread::JoinHandle<io::Result<()>>,
     submitted: usize,
+    pub(super) bank: Bank,
+    pub(super) layered: usize,
     count: usize,
     total: usize,
     began: web_time::Instant,
@@ -152,6 +171,8 @@ impl Spool {
         let bytes = size.clone();
         let device = device.clone();
         let queue = queue.clone();
+        let bank = Bank::default();
+        let tiles = bank.clone();
         let task = std::thread::Builder::new().name("filmcraft-uhd-writer".into()).spawn(move || {
             let mut packed = Vec::new();
             let mut end = 0;
@@ -159,8 +180,19 @@ impl Spool {
             let mut compositor = filmcraft_gpu::GpuCompositor::new(&device, &queue);
             for job in rx {
                 let rgba = match job {
-                    Job::First(pixels) => pixels,
-                    Job::Plan(plan) => {
+                    Job::First(pixels, plan, recipe) => {
+                        tiles.learn(recipe.as_ref(), &plan.plan);
+                        pixels
+                    }
+                    Job::Plan(plan, recipe) => {
+                        tiles.learn(recipe.as_ref(), &plan.plan);
+                        if let Some(plan) = recipe.as_ref().and_then(|r| tiles.lookup(r)) {
+                            let mut map = progress.lock().map_err(|_| io::ErrorKind::Other)?;
+                            map.stored.push(Ready::Layers(plan));
+                            map.direct += 1;
+                            map.advance();
+                            continue;
+                        }
                         let (_, size) = compositor.composite_prepared(&plan.plan, Some(&plan.prepared));
                         if size != (WIDTH, HEIGHT) {
                             return Err(io::ErrorKind::InvalidData.into());
@@ -172,20 +204,23 @@ impl Spool {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 pack(&rgba, &mut packed);
+                if end + packed.len() as u64 > 48 * 1024 * 1024 * 1024 {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
                 {
                     let mut f = dest.lock().map_err(|_| io::ErrorKind::Other)?;
                     f.seek(SeekFrom::Start(end))?;
                     f.write_all(&packed)?;
                 }
                 let mut map = progress.lock().map_err(|_| io::ErrorKind::Other)?;
-                map.offsets.push((end, packed.len()));
+                map.stored.push(Ready::Disk(end, packed.len()));
                 end += packed.len() as u64;
                 bytes.store(end, Ordering::Relaxed);
                 map.advance();
             }
             Ok(())
         })?;
-        Ok(Self { file, index, size, tx: Some(tx), task, submitted: 0, count: 0, total, began: web_time::Instant::now(), reader: None })
+        Ok(Self { bank, layered: 0, file, index, size, tx: Some(tx), task, submitted: 0, count: 0, total, began: web_time::Instant::now(), reader: None })
     }
     pub(super) fn count(&self) -> usize {
         self.count
@@ -196,8 +231,11 @@ impl Spool {
     pub(super) fn bytes(&self) -> u64 {
         self.size.load(Ordering::Relaxed)
     }
+    pub(super) fn live_layers(&self) -> usize {
+        self.layered + self.index.lock().map_or(0, |i| i.direct)
+    }
     pub(super) fn unique(&self) -> usize {
-        self.submitted
+        self.submitted + self.layered
     }
     pub(super) fn enough(&self, start: usize, fps: f64) -> bool {
         buffered(self.committed(), self.total, start, self.began.elapsed().as_secs_f64(), fps)
@@ -207,7 +245,7 @@ impl Spool {
     }
     fn append(&mut self, earlier: Option<usize>) {
         let mut m = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        let id = earlier.map_or(self.submitted, |i| m.records[i]);
+        let id = earlier.map_or_else(|| Picture::File(self.submitted), |i| m.records[i].clone());
         m.records.push(id);
         m.advance();
         self.count += 1;
@@ -218,17 +256,43 @@ impl Spool {
             self.tx = None;
         }
     }
-    pub(super) fn reuse(&mut self, earlier: usize) {
+    pub(super) fn resolve(
+        &mut self,
+        reuse: &mut super::reuse::Reuse,
+        project: &filmcraft_project::Project,
+        sequence: &filmcraft_project::Sequence,
+        at: filmcraft_time::Tick,
+    ) -> Result<(), Option<Recipe>> {
+        if let Some(previous) = reuse.earlier(at, self.count()) {
+            self.reuse(previous);
+        } else {
+            let recipe = super::bank::recipe(project, sequence, at);
+            let Some(plan) = recipe.as_ref().and_then(|parts| self.bank.lookup(parts)) else { return Err(recipe) };
+            self.layer(plan);
+        }
+        Ok(())
+    }
+    fn reuse(&mut self, earlier: usize) {
         self.append(Some(earlier));
     }
-    pub(super) fn push(&mut self, pixels: Vec<u8>) -> io::Result<()> {
-        self.tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?.try_send(Job::First(pixels)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+    pub(super) fn layer(&mut self, plan: Arc<FramePlan>) {
+        let mut m = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        m.records.push(Picture::Layers(plan));
+        m.advance();
+        self.count += 1;
+        self.layered += 1;
+        if self.count == self.total {
+            self.tx = None;
+        }
+    }
+    pub(super) fn push(&mut self, pixels: Vec<u8>, plan: Arc<crate::frames::GpuPlan>, recipe: Option<Recipe>) -> io::Result<()> {
+        self.tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?.try_send(Job::First(pixels, plan, recipe)).map_err(|_| io::ErrorKind::BrokenPipe)?;
         self.append(None);
         Ok(())
     }
-    pub(super) fn submit(&mut self, plan: Arc<crate::frames::GpuPlan>) {
+    pub(super) fn submit(&mut self, plan: Arc<crate::frames::GpuPlan>, recipe: Option<Recipe>) {
         if let Some(tx) = &self.tx
-            && tx.try_send(Job::Plan(plan)).is_ok()
+            && tx.try_send(Job::Plan(plan, recipe)).is_ok()
         {
             self.append(None);
         }
@@ -247,29 +311,23 @@ impl Spool {
             let mut packed = Vec::new();
             let mut pixels = vec![0; BYTES];
             let extent = wgpu::Extent3d { width: WIDTH, height: HEIGHT, depth_or_array_layers: 1 };
+            let mut compositor = None;
             let mut slots = Vec::with_capacity(SLOTS);
             for (i, n) in (start..total).enumerate() {
-                let (offset, length) = loop {
+                let picture = loop {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
                     let Ok(m) = index.lock() else { return };
                     if n < m.committed {
-                        break m.offsets[m.records[n]];
+                        break match &m.records[n] {
+                            Picture::File(id) => m.stored[*id].clone(),
+                            Picture::Layers(plan) => Ready::Layers(plan.clone()),
+                        };
                     }
                     drop(m);
                     std::thread::sleep(std::time::Duration::from_millis(3));
                 };
-                packed.resize(length, 0);
-                {
-                    let Ok(mut f) = file.lock() else { return };
-                    if f.seek(SeekFrom::Start(offset)).and_then(|_| f.read_exact(&mut packed)).is_err() {
-                        return;
-                    }
-                }
-                if unpack(&packed, &mut pixels).is_none() {
-                    return;
-                }
                 if slots.len() < SLOTS {
                     let texture = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("FilmCraft UHD lookahead"),
@@ -284,13 +342,37 @@ impl Spool {
                     slots.push(texture.create_view(&Default::default()));
                 }
                 let view = &slots[i % SLOTS];
-                queue.write_texture(
-                    view.texture().as_image_copy(),
-                    &pixels,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
-                    extent,
-                );
-                queue.submit([]);
+                match picture {
+                    Ready::Disk(offset, length) => {
+                        packed.resize(length, 0);
+                        {
+                            let Ok(mut f) = file.lock() else { return };
+                            if f.seek(SeekFrom::Start(offset)).and_then(|_| f.read_exact(&mut packed)).is_err() {
+                                return;
+                            }
+                        }
+                        if unpack(&packed, &mut pixels).is_none() {
+                            return;
+                        }
+                        queue.write_texture(
+                            view.texture().as_image_copy(),
+                            &pixels,
+                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(WIDTH * 4), rows_per_image: Some(HEIGHT) },
+                            extent,
+                        );
+                        queue.submit([]);
+                    }
+                    Ready::Layers(plan) => {
+                        let gpu = compositor.get_or_insert_with(|| filmcraft_gpu::GpuCompositor::new(&device, &queue));
+                        let (output, size) = gpu.composite_prepared(&plan, None);
+                        if size != (WIDTH, HEIGHT) {
+                            return;
+                        }
+                        let mut encoder = device.create_command_encoder(&Default::default());
+                        encoder.copy_texture_to_texture(output.texture().as_image_copy(), view.texture().as_image_copy(), extent);
+                        queue.submit([encoder.finish()]);
+                    }
+                }
                 if tx.send(view.clone()).is_err() {
                     return;
                 }
@@ -335,10 +417,10 @@ mod tests {
     }
     #[test]
     fn publication_waits_for_contiguous_writes() {
-        let mut m = Index { records: vec![0, 1, 0], offsets: vec![(0, 4)], committed: 0 };
+        let mut m = Index { records: vec![Picture::File(0), Picture::File(1), Picture::File(0)], stored: vec![Ready::Disk(0, 4)], direct: 0, committed: 0 };
         m.advance();
         assert_eq!(m.committed, 1);
-        m.offsets.push((4, 7));
+        m.stored.push(Ready::Disk(4, 7));
         m.advance();
         assert_eq!(m.committed, 3);
     }

@@ -16,6 +16,8 @@ pub fn stats(app: &FilmcraftApp) -> Value {
         "stackMaxCatchUpFrames": app.gpu.as_ref().map_or(0, |g|g.stack.max_lag),
         "stackUniqueFrames": app.gpu.as_ref().map_or(0, |g|g.stack.unique()),
         "stackDiskBytes": app.gpu.as_ref().map_or(0, |g|g.stack.disk_bytes()),
+        "stackLayerFrames": app.gpu.as_ref().map_or(0,|g|g.stack.layer_stats().0),
+        "stackLayerBytes": app.gpu.as_ref().map_or(0,|g|g.stack.layer_stats().1),
         "stackFrames": app.gpu.as_ref().map_or(0, |g|g.stack.committed()),
         "audioClock": app.playback.audio_clock,
         "speed": app.playback.speed,
