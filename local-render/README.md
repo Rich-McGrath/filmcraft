@@ -30,6 +30,12 @@ Run stack15.py against private saved Wave14/Final timelines. Supply the case (he
 
 The driver checks movie names, Full resolution, 1.0 scale and draft status. Windows GetSystemTimes measures system-wide busy time during playback. Compare counts with timeline length and elapsed time. A pass should show every frame at normal speed. Monitor counters do not measure physical display scanout. Worker load and sample timing can vary.
 
+## Wave 18 preview preparation
+
+The disk path now packs 256-byte blocks and merges adjacent uniform blocks with the same RGBA value. A bounded worker compresses and writes while later frames compose. For repeated live titles, the index compares enabled layers in order at their clip-local times. Only the clip identity and timeline start are normalized. The same source and settings on the same track can reuse the first stored picture. Other footage, unsupported effects, transitions or captions disable this shortcut. The stackUniqueFrames counter counts stored pictures and stackFrames counts covered timeline frames. A new project revision can require fresh preparation.
+
+Use stack18.py with the Wave 17 arguments below. For startup measurement use timing as the background text and one pass. For full runs use new background text and two passes. The 60-second pp case uses 12 sections. The 64-second ae, mixed and heavy cases use eight each. Keep all private media, local projects and test output outside version control.
+
 ## Wave 17 long UHD previews
 
 Use Full resolution at 1× and press Play where two or more live titles overlap. The desktop build retains the Wave 16 GPU cache for short ranges. When the remaining range exceeds its budget, FilmCraft prepares the same full-size composite into an automatically removed temporary file. It stores each 512-byte block verbatim or as one repeated RGBA pixel. Playback reads ahead into a 16-frame GPU window, with a small bounded transfer queue. Changing the project or render revision discards the preview. The worker restarts at the requested frame on replay or a seek outside the window.
