@@ -64,7 +64,9 @@ fn has_captions(s: &Session) -> std::result::Result<(), String> {
 /// Where user graphics templates live: `<data dir>/Graphics Templates` (None without a data
 /// directory).
 pub fn user_templates_dir(s: &Session) -> Option<std::path::PathBuf> {
-    s.prefs_path.as_ref().and_then(|p| p.parent()).map(|d| d.join("Graphics Templates"))
+    // Headless CLI and MCP sessions configure the data directory through
+    // export presets and intentionally leave desktop preferences detached.
+    s.prefs_path.as_ref().and_then(|p| p.parent()).or_else(|| s.export_presets.dir()).map(|d| d.join("Graphics Templates"))
 }
 
 /// A template from the library: built in, or a user file.

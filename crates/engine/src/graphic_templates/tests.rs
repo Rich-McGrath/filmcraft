@@ -7,6 +7,17 @@ use filmcraft_project::{ClipId, ParamValue, TrackItem};
 use filmcraft_render::graphic_clip::{item_layer_specs, layer_bounds};
 use filmcraft_time::Tick;
 
+#[test]
+fn headless_template_library_honours_the_configured_data_directory() {
+    let mut s = Session::default();
+    let dir = tmp_dir("headless-graphics");
+    s.export_presets.set_dir(&dir);
+    assert_eq!(super::user_templates_dir(&s), Some(dir.join("Graphics Templates")));
+    let desktop = tmp_dir("desktop-graphics");
+    s.prefs_path = Some(desktop.join("prefs.json"));
+    assert_eq!(super::user_templates_dir(&s), Some(desktop.join("Graphics Templates")));
+}
+
 fn demo(dir: &str) -> Session {
     let mut s = Session::default();
     s.execute("file.openDemoProject", json!({})).unwrap();

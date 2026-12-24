@@ -1,12 +1,12 @@
 # Native text and rectangles in imported graphics
 
-The native path expands the earlier scope of [EffectCraft issue 1542](https://github.com/storytold/effectcraft/issues/1542), which deferred Premiere-authored graphics. T2 is a user-directed original graphic made in a blank project. It establishes a single graphic with text and a solid rectangle. This branch prepares the mapping. Installing and applying a package requires the separate shared reader and engine integration.
+The native path expands the earlier scope of [EffectCraft issue 1542](https://github.com/storytold/effectcraft/issues/1542), which deferred Premiere-authored graphics. T2 is a user-directed original graphic made in a blank project. It establishes a single graphic with text and a solid rectangle. Install the package in Essential Graphics and drag the supported card to the timeline. The Edit tab opens for the new clip.
 
 ## Mapping boundary
 
-The package reader supplies the compressed project in `Project::Prproj`. Once FilmCraft pins the shared reader, pass that payload to `craft_prproj::read_graphic` and compare the returned canvas and duration with the package metadata. Report discrepancies and keep the original package. No XML, archive or binary component parsing belongs in FilmCraft.
+The package reader supplies the compressed project in `Project::Prproj`. FilmCraft passes that payload to `craft_prproj::read_graphic` and compares the returned canvas and duration with the package metadata. If they differ, the package stays in Browse with placement disabled. No XML, archive or binary component parsing belongs in FilmCraft.
 
-Pass the package's revision-specific ID and display name plus the returned canvas, duration and front-first layers to `filmcraft_interchange::native_graphic`. Each layer carries its label, pixel position, scale percentage and text or rectangle content. Reject unknown content. The mapper builds a validated `GraphicsTemplate` in paint order. Its `instantiate` method fits the destination sequence and clones editable parameters for each placement. The engine can reuse `graphics.template.apply` and its undo boundary. Keep the package with the project when the library entry is removed.
+Pass the package's revision-specific ID and display name plus the returned canvas, duration and front-first layers to `filmcraft_interchange::native_graphic`. Each layer carries its label, pixel position, scale percentage and text or rectangle content. Reject unknown content. The mapper builds a validated `GraphicsTemplate` in paint order. Its `instantiate` method fits the destination sequence and clones editable parameters for each placement. The engine uses `graphics.template.apply` and its undo boundary. On placement, the project stores the original package once by content hash. Removing the library copy leaves the placed clips intact.
 
 The Properties panel can edit both resulting layer types. Only text gets a template text control. A hidden layer label never becomes a control. Preserve source text including whitespace. Carry the referenced face without activating or installing a font.
 
