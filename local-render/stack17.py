@@ -6,6 +6,7 @@ from pathlib import Path
 app=Path(__file__).resolve().parent
 assert Path(sys.argv[3]).name==sys.argv[3] and 1<=int(sys.argv[5])<=5
 test=app/'Wave17'/sys.argv[2]/sys.argv[1]
+if (test.parent/'stop-next-case').exists():sys.exit('Stopped before next case at operator request')
 test.mkdir(parents=True,exist_ok=True)
 def record(**fields):
     state.update(fields)
@@ -119,6 +120,9 @@ with (test/'app.log').open('wb') as log:
                         if (job/'started.txt').exists():break
                         time.sleep(.04)
                     assert (job/'started.txt').exists()
+                    # Give the second Adobe host a few seconds to initialize
+                    # while Premiere begins the first frames.
+                    time.sleep(3)
                 progress=lambda: len(list(job.glob('f?????.png'))) if bg else 0
                 # Optional third pass starts during the AE output write.
                 # Only sample file size for this session's new temporary movie.
