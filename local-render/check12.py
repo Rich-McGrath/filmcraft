@@ -16,6 +16,8 @@ with tempfile.TemporaryDirectory() as work:
     request=dict(id=key,width=128,height=72,controls=[dict(id='x',value='Test')])
     def mock():
         for _ in range(100):
+            for wake in pp.queue.glob('job-*/wake.txt'):
+                wake.with_name('awake.txt').write_text('FilmCraft Render 1.1.0')
             p=next(pp.queue.glob('job-*/request.json'),None)
             if p:break
             time.sleep(.1)

@@ -2,6 +2,8 @@
 !*/
 !.gitignore
 !README.md
+!/auto13.py
+!/test_startup.py
 !/render.py
 !/render_pp.py
 !/preview.py

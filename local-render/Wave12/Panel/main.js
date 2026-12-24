@@ -147,6 +147,14 @@ async function tick(){
   for(const d of await folder.getEntries()){
    if(!d.isFolder||!/^job-[a-z0-9_]+$/.test(d.name))continue;
    const names=(await d.getEntries()).map(f=>f.name);
+   if(names.includes('wake.txt')&&!names.includes('awake.txt')){
+    try{
+     await session(folder);
+     await write(d,'awake.txt','FilmCraft Render 1.1.0');
+     status('Premiere ready');
+    }catch(e){status('Waiting for the private render sequence')}
+    continue;
+   }
    if(!names.includes('request.json')||names.includes('started.txt'))continue;
    await write(d,'started.txt','accepted');
    try{
@@ -164,15 +172,34 @@ async function tick(){
  }catch(e){status(String(e))}
  finally{busy=false}
 }
+const folderKey='filmcraft.renderFolder';
+let epoch=0;
+async function restore(){
+ const generation=epoch;
+ try{
+  const token=localStorage.getItem(folderKey);
+  if(!token)return;
+  const f=await fs.getEntryForPersistentToken(token);
+  if(epoch!==generation||!f||!f.isFolder)return;
+  await f.getEntry('FilmCraftRender.prproj');
+  if(epoch!==generation)return;
+  root=f;
+  status('Reconnected. Waiting for FilmCraft.');
+ }catch(e){status('Folder unavailable. Reconnect to renew access.')}
+}
 document.getElementById('connect').onclick=async()=>{
  try{
   if(busy)return;
   const f=await fs.getFolder();
   if(!f)return;
   await session(f);
-  await write(f,'connected.txt','FilmCraft Render 1.0.7');
+  ++epoch;
+  const token=await fs.createPersistentToken(f);
+  localStorage.setItem(folderKey,token);
+  await write(f,'connected.txt','FilmCraft Render 1.1.0');
   root=f;status('Connected. Waiting for FilmCraft.');
  }catch(e){status(String(e))}
 };
-document.getElementById('stop').onclick=()=>{root=null;status('Paused after current job')};
-setInterval(tick,750);
+document.getElementById('stop').onclick=()=>{++epoch;root=null;status('Paused after current job')};
+restore();
+setInterval(tick,500);

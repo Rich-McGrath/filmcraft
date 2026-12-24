@@ -14,6 +14,49 @@ def probe(p):
 def verify(p,w,h,n):
     v=probe(p)
     check(v['width']==w and v['height']==h and Fraction(v['avg_frame_rate'])==30 and int(v['nb_frames'])==n and v['pix_fmt'].startswith(('yuva','gbrap','rgba','argb','bgra')),'Invalid alpha movie or duration')
+def launch():
+    # Only the operator's private project, never a path from a timeline or package.
+    project=queue/'FilmCraftRender.prproj'
+    check(project.is_file() and not project.is_symlink(),'Missing private Premiere project')
+    exe=r'C:\Program Files\Adobe\Adobe Premiere Pro 2027\Adobe Premiere Pro.exe'
+    log('Opening private Premiere session')
+    proc=subprocess.Popen([exe,str(project)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+    log('Premiere launch requested PID '+str(proc.pid))
+def connect(d):
+    # The challenge lives in a fresh per-request directory. Old connection
+    # records (and even a live process without the panel) cannot satisfy it.
+    (d/'wake.txt').touch(exist_ok=False)
+    def ready():
+        try:return (d/'awake.txt').read_text(encoding='utf-8-sig').startswith('FilmCraft Render 1.')
+        except (FileNotFoundError,PermissionError):return False
+    for _ in range(10):
+        if ready():
+            log('Reused active Premiere connection')
+            return
+        time.sleep(.2)
+    import msvcrt
+    # Only one cold launch even if two FilmCraft instances submit at once.
+    with (queue/'launch.lock').open('a+b') as lock:
+        lock.seek(0)
+        for _ in range(750):
+            if ready():return
+            try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+            except OSError:
+                time.sleep(.2)
+                continue
+            try:
+                if not ready():launch()
+                for _ in range(600):
+                    if ready():
+                        log('Premiere connected after launch')
+                        return
+                    time.sleep(.2)
+                break
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
+    raise TimeoutError('Premiere did not acknowledge the private sequence')
 def main(req):
     key=req['id']
     check(key.startswith('mogrt:') and len(key)==70 and all(c in '0123456789abcdef' for c in key[6:]),'Invalid ID')
@@ -53,13 +96,14 @@ def main(req):
             src.write_bytes(updated)
             body=json.dumps(dict(controls=[],frames=n),allow_nan=False).encode()
             log('Rendering private temporary edit')
+        connect(d)
         (d/'request.tmp').write_bytes(body)
         (d/'request.tmp').rename(d/'request.json')
         log('Waiting for Premiere '+d.name)
         for i in range(900):
             if (d/'failed.txt').is_file():raise RuntimeError((d/'failed.txt').read_text(encoding='utf8')[:300])
             if (d/'done.txt').is_file():break
-            if i>=20 and not (d/'started.txt').exists():raise TimeoutError('Open the Premiere panel and connect the Wave12 folder')
+            if i>=120 and not (d/'started.txt').exists():raise TimeoutError('Premiere stopped responding')
             time.sleep(1)
         else:raise TimeoutError('Premiere export timed out')
         source=d/'output.mov'

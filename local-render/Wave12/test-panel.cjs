@@ -10,11 +10,12 @@ async function check(opts){
  const p={Project:{getActiveProject:()=>proj},SequenceEditor:{getEditor:()=>editor},Constants:{TrackItemType:{CLIP:1},MediaType:{ANY:0},ExportType:{IMMEDIATELY:0}},TickTime:{createWithSeconds:x=>x},TrackItemSelection:{createEmptySelection:f=>f({addItem(){}})},Exporter:{exportSequenceFrame:(seq,t,n)=>{log.push(n);return true}},EncoderManager:{getManager:()=>({exportSequence:()=>{log.push("movie");return true}})}};
  const createFile=async name=>({write:v=>files[name]=v});
  const job={isFolder:true,name:"job-probe",nativePath:"Q:/Wave12/job-probe",getEntries:()=>[{name:"request.json"}],getEntry:n=>({read:()=>JSON.stringify({controls:[{initial:"Hello",value:"Changed",kind:"text",name:"Caption"}],frames:2})}),createFile};
- const folder={nativePath:"Q:/Wave12",getEntries:()=>opts.mov?[job,{name:"Alpha.epr"}]:[job],createFile,getEntry:()=>({nativePath:"preset"})};
- vm.runInNewContext(code,{require:n=>n==="premierepro"?p:{storage:{localFileSystem:{getFolder:()=>folder}}},setTimeout:f=>f(),setInterval:f=>tick=f,document:{getElementById:id=>dom[id]}});
- await dom.connect.onclick();await tick();
+ const folder={isFolder:true,nativePath:"Q:/Wave12",getEntries:()=>opts.mov?[job,{name:"Alpha.epr"}]:[job],createFile,getEntry:()=>({nativePath:"preset"})};
+ const store=opts.restore?{"filmcraft.renderFolder":"saved"}:{};if(opts.restore)job.getEntries=()=>[{name:"wake.txt"}];vm.runInNewContext(code,{localStorage:{getItem:k=>store[k],setItem:(k,v)=>store[k]=v},require:n=>n==="premierepro"?p:{storage:{localFileSystem:{getFolder:()=>folder,createPersistentToken:()=> "saved",getEntryForPersistentToken:async k=>{assert.equal(k,"saved");return folder}}}},setTimeout:f=>f(),setInterval:f=>tick=f,document:{getElementById:id=>dom[id]}});
+ if(opts.restore){await new Promise(resolve=>setImmediate(resolve));await tick();assert(files["awake.txt"]);assert(!files["started.txt"]);return}
+ await dom.connect.onclick();assert.equal(store['filmcraft.renderFolder'],'saved');await tick();
  if(opts.missing||opts.full){assert(files['failed.txt']);assert(!files['done.txt']);assert.equal(log.length,opts.full?0:2)}
  else {assert(files['done.txt']);assert.equal(value,"Changed");assert.equal(log.length,opts.mov?3:6)}
  if(!opts.full)assert.equal(log.at(-1),"cleanup")
 }
-(async()=>{for(const opts of [{},{mov:true},{missing:true},{full:true}])await check(opts);console.log("4 simulated UXP checks passed")})()
+(async()=>{for(const opts of [{restore:true},{},{mov:true},{missing:true},{full:true}])await check(opts);console.log("5 simulated UXP checks passed")})()
