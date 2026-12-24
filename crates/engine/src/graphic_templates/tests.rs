@@ -1048,3 +1048,18 @@ fn premiere_container_warnings_and_unverified_controls_are_distinct() {
     report.issues.first_mut().unwrap().code = craft_mogrt::IssueCode::UnknownControl;
     assert!(!super::mogrt::premiere_candidate(&report));
 }
+
+#[test]
+fn premiere_render_carrier_preserves_published_controls_without_ae() {
+    let Some(bytes) = local_template("02-native-graphic.mogrt") else { return };
+    let source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    let build = |seconds| super::mogrt::mapping::live(&source, "premiere", Tick::from_seconds_f64(seconds), [1920, 1080]);
+    assert!(build(0.).is_none());
+    assert!(build(601.).is_none());
+    let carrier = build(3.).unwrap().template;
+    assert_eq!(carrier.controls.len(), 1);
+    assert_eq!(carrier.controls[0].kind.name(), "text");
+    assert!(carrier.layers[0].params.contains_key("fc_live_pp"));
+    assert!(!carrier.layers[0].params.contains_key("fc_live_ae"));
+    assert!(carrier.layers[0].params.contains_key(&carrier.controls[0].param));
+}

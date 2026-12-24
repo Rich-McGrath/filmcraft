@@ -15,7 +15,7 @@ use filmcraft_project::{ClipId, ItemId};
 fn run(python: &str, root: &Path, request: &Value) -> Option<PathBuf> {
     let mut cmd = Command::new(python)
         .args(["-I"])
-        .arg(root.join("render.py"))
+        .arg(root.join(if request["premiere"] == true { "render_pp.py" } else { "render.py" }))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -84,7 +84,7 @@ impl Live {
         if let Some(seq) = app.session.active_sequence() {
             for it in seq.video_tracks.iter().flat_map(|t| &t.items) {
                 if let Some(id) = filmcraft_engine::graphic_templates::live_id(it) {
-                    jobs.push((it.id, id.to_owned(), seq.settings.width, seq.settings.height));
+                    jobs.push((it.id, id.to_owned(), seq.settings.width, seq.settings.height, it.effects.iter().any(|e| e.params.contains_key("fc_live_pp"))));
                 }
             }
         }
@@ -95,7 +95,7 @@ impl Live {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
         self.next = Some(now + Duration::from_millis(240));
-        for (clip, id, width, height) in jobs {
+        for (clip, id, width, height, premiere) in jobs {
             let Some(digest) = id.strip_prefix("mogrt:").filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())) else { continue };
             if !root.join("Installed").join(digest).join("panel.json").is_file() {
                 self.notice = Some(tl!("Install this template to render edits.").to_string());
@@ -104,7 +104,7 @@ impl Live {
             let Ok(info) = app.session.execute("graphics.template.controls", json!({"clip":clip})) else { continue };
             let Some(fields) = info["controls"].as_array() else { continue };
             let controls: Vec<_> = fields.iter().map(|v| json!({"id":v["id"],"value":v["value"]})).collect();
-            let key = json!({"id":id,"document":app.session.document_epoch,"sequence":app.session.state.active_sequence,"clip":clip,"controls":controls,"width":width,"height":height});
+            let key = json!({"id":id,"premiere":premiere,"document":app.session.document_epoch,"sequence":app.session.state.active_sequence,"clip":clip,"controls":controls,"width":width,"height":height});
             let slot = old.remove(&clip).filter(|s| s.key == key).unwrap_or_else(|| {
                 self.notice = Some(tl!("Waiting for edits to finish…").to_string());
                 Slot { key, due: Some(now + Duration::from_millis(1400)), ready: None }

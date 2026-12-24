@@ -17,8 +17,14 @@ fn safe(name: &str) -> bool {
         })
 }
 fn write(folder: &Path, entry: &LibraryEntry, bytes: Arc<[u8]>) -> Option<()> {
-    let report = craft_mogrt::read(bytes, &Default::default()).ok()?;
+    let report = craft_mogrt::read(bytes.clone(), &Default::default()).ok()?;
     let src = &report.template;
+    if entry.uses_premiere() && src.kind == super::Kind::Premiere {
+        let controls: Vec<_> = src.items.iter().filter(|v| !v.hidden && matches!(v.role, Role::Editable { .. })).map(item_json).collect();
+        let panel = json!({"id":entry.template.id,"provider":"premiere","seconds":entry.template.duration.seconds(),"canvas":entry.template.canvas,"controls":controls});
+        fs::write(folder.join("title.mogrt"), &bytes).ok()?;
+        return fs::write(folder.join("panel.json"), serde_json::to_vec(&panel).ok()?).ok();
+    }
     let Some(Project::Aep { composition_hint, .. }) = &src.project else { return None };
     let mut project = None;
     for (name, data) in craft_mogrt::ae_collection(src).ok()? {

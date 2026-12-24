@@ -86,6 +86,9 @@ impl LibraryEntry {
     pub fn browse_only(&self) -> bool {
         self.is_package() && self.template.layers.is_empty()
     }
+    pub fn uses_premiere(&self) -> bool {
+        self.package.as_ref().is_some_and(|p| p.issues.iter().any(|s| s == "PremiereRender"))
+    }
     pub fn uses_after_effects(&self) -> bool {
         self.package.as_ref().is_some_and(|p| p.issues.iter().any(|s| s == "AfterEffectsRender"))
     }
@@ -1431,5 +1434,5 @@ mod tests;
 /// item is a rendered movie. Only provider-backed graphics use this marker.
 pub fn live_id(it: &TrackItem) -> Option<&str> {
     let id = it.graphic.as_ref()?.template.as_ref()?.id.as_str();
-    (id.starts_with("mogrt:") && it.effects.iter().any(|e| e.params.contains_key("fc_live_ae"))).then_some(id)
+    (id.starts_with("mogrt:") && it.effects.iter().any(|e| e.params.contains_key("fc_live_ae") || e.params.contains_key("fc_live_pp"))).then_some(id)
 }

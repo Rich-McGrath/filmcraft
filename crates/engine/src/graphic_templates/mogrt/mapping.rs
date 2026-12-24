@@ -230,12 +230,17 @@ pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration
 }
 /// A live title has a single control carrier, never a poster or preview movie.
 /// Real controls remain on this clip after a rendered source is linked.
-pub(super) fn live(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
-    if !matches!(source.project, Some(craft_mogrt::Project::Aep { .. })) || duration <= Tick::ZERO || duration.seconds() > 600. || source.items.len() > 512 {
+pub(in crate::graphic_templates) fn live(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
+    let premiere = source.kind == craft_mogrt::Kind::Premiere;
+    if (!premiere && !matches!(source.project, Some(craft_mogrt::Project::Aep { .. })))
+        || duration <= Tick::ZERO
+        || duration.seconds() > 600.
+        || source.items.len() > 512
+    {
         return None;
     }
     let mut layer = graphic::new_text_layer("", Vec2::new(0., 0.), 32.);
-    set(&mut layer, "fc_live_ae", V::Bool(true));
+    set(&mut layer, if premiere { "fc_live_pp" } else { "fc_live_ae" }, V::Bool(true));
     let mut layers = vec![layer];
     ensure_uids(&mut layers);
     let l = layers.first_mut()?;
@@ -275,6 +280,10 @@ pub(super) fn live(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]
     template.validate().ok()?;
     Some(NativeGraphic {
         template,
-        warnings: vec!["After Effects renders this title in the background. Unrecognized properties keep their authored values.".into()],
+        warnings: if premiere {
+            vec!["Premiere Pro renders this title. Keep the private render session open while editing.".into()]
+        } else {
+            vec!["After Effects renders this title in the background. Unrecognized properties keep their authored values.".into()]
+        },
     })
 }
