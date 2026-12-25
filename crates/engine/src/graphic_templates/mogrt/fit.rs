@@ -136,9 +136,70 @@ pub(super) fn fit(t: &mut GraphicsTemplate, package: &Package) -> Option<()> {
     Some(())
 }
 
+// Only for the static typography fallback, never authored motion or placement.
+// Keep each recovered font size editable and fit the layers as one group.
+pub(super) fn separate_titles(t: &mut GraphicsTemplate) -> Option<()> {
+    use filmcraft_render::graphic_clip::{graphic_specs, layer_bounds};
+    let [w, h] = t.canvas;
+    if !(2..=24).contains(&t.layers.len()) || w == 0 || h == 0 {
+        return None;
+    }
+    let specs = graphic_specs(&t.layers, Tick::ZERO, (w, h));
+    let boxes = specs.iter().map(layer_bounds).collect::<Vec<_>>();
+    if boxes.len() != t.layers.len() || !boxes.windows(2).any(|pair| pair[0][3] > pair[1][1]) {
+        return None;
+    }
+    let width = f64::from(w);
+    let height = f64::from(h);
+    let row = height / boxes.len() as f64;
+    let mut fit = 1f64;
+    for [x, y, r, b] in &boxes {
+        if ![x, y, r, b].into_iter().all(|v| v.is_finite()) || r <= x || b <= y {
+            return None;
+        }
+        fit = fit.min(width * 0.9 / (r - x)).min(row * 0.80 / (b - y));
+    }
+    if fit < 0.01 {
+        return None;
+    }
+    let mut next = t.clone();
+    for (i, ((layer, spec), [x, y, r, b])) in next.layers.iter_mut().zip(specs).zip(boxes).enumerate() {
+        let mut pos = spec.transform.position;
+        pos.x = width * 0.5 + (pos.x - (x + r) * 0.5) * fit;
+        pos.y = row * (i as f64 + 0.5) + (pos.y - (y + b) * 0.5) * fit;
+        layer.params.insert("position".into(), Param::new(V::Vec2(pos)));
+        layer.params.insert("scale".into(), Param::new(V::Float(100. * fit)));
+    }
+    next.validate().ok()?;
+    *t = next;
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::measure;
+    use super::*;
+    #[test]
+    fn estimated_rows_separate_overlapping_type_without_changing_source_size() {
+        use filmcraft_render::graphic_clip::{graphic_specs, layer_bounds};
+        let Some(bytes) = crate::graphic_templates::tests::local_template("01-lower-third.mogrt") else { return };
+        let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+        let mut extra =
+            source.items.iter().find(|i| matches!(i.role, craft_mogrt::Role::Editable { default: craft_mogrt::Value::Text(_), .. })).unwrap().clone();
+        extra.id = "second".into();
+        source.items.push(extra);
+        let (graphic, _) = super::super::mapping::titles(&source, "demo", Tick(super::super::TICKS_PER_SECOND), [800, 400]).unwrap();
+        let mut template = graphic.template;
+        let pos = template.layers[0].params["position"].clone();
+        template.layers[1].params.insert("position".into(), pos);
+        for l in &mut template.layers {
+            l.params.insert("size".into(), Param::new(V::Float(300.)));
+        }
+        separate_titles(&mut template).unwrap();
+        let specs = graphic_specs(&template.layers, Tick::ZERO, (800, 400));
+        assert!(layer_bounds(&specs[0])[3] < layer_bounds(&specs[1])[1]);
+        assert_eq!(template.layers[0].params["size"].value, V::Float(300.));
+        assert!(separate_titles(&mut template).is_none());
+    }
 
     #[test]
     fn estimate_only_a_flat_foreground_away_from_the_border() {
