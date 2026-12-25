@@ -119,3 +119,44 @@ fn styles_only_restore_type_without_importing_unplaced_text_or_motion() {
     assert!(!layer.params["position"].is_animated());
     assert_eq!(layer.params["shadow"].value, V::Bool(false));
 }
+
+#[test]
+fn recovered_group_point_requires_unambiguous_confirmation_and_preserves_the_original_canvas() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    let mut subtitle = source.items.iter().find(|i| !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Text(_), .. })).unwrap().clone();
+    subtitle.id = "subtitle".into();
+    source.items.push(subtitle.clone());
+    let mut point = subtitle;
+    point.id = "translation".into();
+    point.label = "Translate text".into();
+    point.role = Role::Editable { default: DefaultValue::Pair([610., 520.]), font: None };
+    source.items.push(point.clone());
+    let (mut graphic, _) = titles(&source, "legacy", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    let count = graphic.template.controls.len();
+    let (before, _) = graphic.template.instantiate((1280, 720));
+    assert!(bind_text_position(&source, "other", &mut graphic).is_none());
+    point.id = "second".into();
+    point.label = "Secondary point".into();
+    source.items.push(point);
+    assert!(bind_text_position(&source, "translation", &mut graphic).is_none());
+    source.items.pop();
+    assert_eq!(graphic.template.controls.len(), count);
+    assert!(bind_text_position(&source, "translation", &mut graphic).is_some());
+    assert!(bind_text_position(&source, "translation", &mut graphic).is_none());
+    graphic.template.validate().unwrap();
+    let (layers, meta) = graphic.template.instantiate((1280, 720));
+    let link = meta.template.unwrap();
+    assert_eq!(link.controls.len(), count + 1);
+    let control = link.controls.iter().find(|c| c.id == "translation").unwrap();
+    assert_eq!(control.kind, ControlKind::Position);
+    assert_eq!(control.layer, layer_uid(&layers[0]));
+    let params = &layers[0].params;
+    assert_eq!(params[&control.param].value, V::Vec2(Vec2::new(610., 520.)));
+    assert_eq!(params["fc_text_group_origin"].value, params[&control.param].value);
+    assert_eq!(params["fc_text_group_canvas"].value, V::Vec2(Vec2::new(1920., 1080.)));
+    assert_eq!(layers.len(), 2);
+    for (old, new) in before.iter().zip(&layers) {
+        assert_eq!(old.params["position"].value, new.params["position"].value);
+    }
+}
