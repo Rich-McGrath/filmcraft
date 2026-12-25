@@ -38,6 +38,7 @@ pub(super) struct Package {
     panel_bindings: Option<(usize, usize)>,
     text_targets: Value,
     text_projection: Value,
+    native_projection: Value,
 }
 
 fn item_json(item: &Item) -> Value {
@@ -146,7 +147,7 @@ impl Package {
             "duration": duration.map(|d| d.0), "seconds": duration.map(|d| d.seconds()),
             "thumbnail": self.poster.is_some(), "partial": entry.browse_only() || !self.warnings.is_empty() || !self.issues.is_empty() || self.omitted != 0,
             "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,
-            "textTargets": self.text_targets, "textProjection":self.text_projection,
+            "textTargets": self.text_targets, "textProjection":self.text_projection,"nativeProjection":self.native_projection,
             "panelBindings": self.panel_bindings.map(|(text,other)|json!({"text":text,"other":other})),
             "layers":t.layers.len(), "fonts":self.fonts, "effects":self.effects, "warnings": self.warnings,
             "placementControls":t.controls.iter().map(super::control_json).collect::<Vec<_>>(),
@@ -293,12 +294,16 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let source = &report.template;
     let live = if premiere || ae_root.is_some() { duration.and_then(|d| mapping::live(source, &id, d, canvas)) } else { None };
     let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
+    let mut native_projection = Value::Null;
     let recovered = if matches!(source.kind, Kind::AfterEffects | Kind::Premiere) && legacy && mapped.is_none() && live.is_none() {
         duration.and_then(|d| {
             if source.kind == Kind::AfterEffects {
-                if let Some(v) = craft_mogrt::composition::graphic_tracks(&report)
-                    .and_then(|comp| mapping::partial_text(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas))
-                {
+                if let Some(v) = craft_mogrt::composition::graphic_tracks(&report).and_then(|comp| {
+                    let details = mapping::projection_summary(&comp);
+                    let result = mapping::partial_text(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas)?;
+                    native_projection = details;
+                    Some(result)
+                }) {
                     issues.push("RecoveredTextTracks".into());
                     return Some((v.0, 0));
                 }
@@ -375,6 +380,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         warnings.push("Some font files were rejected. Text may use a substitute.".into());
     }
     let package = Package {
+        native_projection,
         text_projection,
         panel_bindings,
         text_targets,

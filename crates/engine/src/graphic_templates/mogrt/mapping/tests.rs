@@ -382,3 +382,23 @@ fn instance_sizes_keep_relative_style_and_restore_exactly() {
     set(&mut b, "size", V::Float(30.));
     assert_eq!(relative_size(&a, &b, 40.), Some(60.));
 }
+
+#[test]
+fn projected_shadow_curves_survive_trim_and_a_published_opacity_slider() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    let mut comp = craft_mogrt::composition::decode(&report).unwrap();
+    comp.timescale = 100;
+    let layer = comp.layers.iter_mut().find(|l| matches!(&l.content, Content::Text { shadow: Some(_), .. })).unwrap();
+    let Content::Text { shadow: Some(s), .. } = &mut layer.content else { panic!() };
+    for (i, keys) in s.motion.iter_mut().enumerate() {
+        let x = i as f64;
+        *keys = vec![(0, x), (200, x + 80.)];
+    }
+    let tpl = partial_text(&report.template, comp, Default::default(), "shadow", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap().0.template;
+    let l = tpl.layers.iter().find(|l| l.effect == graphic::TEXT_LAYER).unwrap();
+    for (i, name) in ["shadow_opacity", "shadow_angle", "shadow_distance", "shadow_blur"].iter().enumerate() {
+        assert_eq!(l.params[*name].value_at(Tick(TICKS_PER_SECOND)), V::Float(i as f64 + 40.));
+        assert!(!tpl.controls.iter().any(|c| c.param == *name));
+    }
+}

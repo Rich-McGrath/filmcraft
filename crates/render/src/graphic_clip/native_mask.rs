@@ -95,7 +95,46 @@ impl Track {
     }
 }
 
-pub(super) fn at(layer: &EffectInstance, t: Tick) -> Option<Vec<Sample>> {
+// A text-dependent matte whose expression is unavailable can have a stale
+// rectangle after a text edit. Compute one expansion from the middle key
+// and apply it throughout the track, so a reveal can still start closed.
+// Only the importer marks approximated single rectangles for this path.
+fn fit_text(track: &Track, sample: &mut Sample, bounds: [f32; 4]) {
+    let reference = &track.keys[track.keys.len() / 2].vertices;
+    if !matches!(track.mode, Mode::Intersect) || track.inverted || reference.len() != 4 || reference.iter().any(|v| v[2..].iter().any(|x| *x != 0.)) {
+        return;
+    }
+    // Do not bring a concealed copy back into view. The text and the
+    // reference rectangle must already overlap substantially on both axes.
+    let mut ranges = [(0., 0.); 2];
+    for (axis, range) in ranges.iter_mut().enumerate() {
+        let min = reference.iter().map(|v| v[axis]).fold(f32::INFINITY, f32::min);
+        let max = reference.iter().map(|v| v[axis]).fold(f32::NEG_INFINITY, f32::max);
+        let size = bounds[axis + 2] - bounds[axis];
+        let overlap = max.min(bounds[axis + 2]) - min.max(bounds[axis]);
+        if size <= 0. || !size.is_finite() || max - min < 1. || overlap < size.min(max - min) * 0.5 {
+            return;
+        }
+        *range = (min, max);
+    }
+    for (axis, (min, max)) in ranges.into_iter().enumerate() {
+        let size = bounds[axis + 2] - bounds[axis];
+        let margin = (size * 0.06).clamp(1., 32.);
+        let start = min.min(bounds[axis] - margin);
+        let end = max.max(bounds[axis + 2] + margin);
+        let scale = (end - start) / (max - min);
+        if !(1.0..=16.0).contains(&scale) {
+            continue;
+        }
+        for v in &mut sample.vertices {
+            v[axis] = (v[axis] - min) * scale + start;
+            v[axis + 2] *= scale;
+            v[axis + 4] *= scale;
+        }
+    }
+}
+
+pub(super) fn at(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec) -> Option<Vec<Sample>> {
     let Some(p) = layer.params.get("fc_native_mask") else { return Some(Vec::new()) };
     let ParamValue::Text(json) = &p.value else { return None };
     if json.len() > 1 << 20 {
@@ -105,7 +144,11 @@ pub(super) fn at(layer: &EffectInstance, t: Tick) -> Option<Vec<Sample>> {
     if !(1..=16).contains(&tracks.len()) {
         return None;
     }
-    tracks.iter().map(|track| track.sample(t.0)).collect()
+    let mut samples: Vec<_> = tracks.iter().map(|track| track.sample(t.0)).collect::<Option<_>>()?;
+    if tracks.len() == 1 && matches!(layer.params.get("fc_fit_text_matte").map(|p| &p.value), Some(ParamValue::Bool(true))) {
+        fit_text(&tracks[0], &mut samples[0], super::layer_local_bounds(spec));
+    }
+    Some(samples)
 }
 
 impl Sample {
@@ -243,4 +286,30 @@ pub(super) fn finish(px: &mut [f32], mask: &Mask, shadow: Option<(Mask, [f32; 4]
             }
         }
     }
+}
+
+#[test]
+fn fitted_text_matte_preserves_hidden_start_and_encloses_wider_text() {
+    let key = |tick, w| Key {
+        tick,
+        vertices: [[0., 0.], [w, 0.], [w, 50.], [0., 50.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]).to_vec(),
+        opacity: 1.,
+        feather: 0.,
+        expansion: 0.,
+    };
+    let track = Track { mode: Mode::Intersect, inverted: false, keys: vec![key(0, 0.), key(10, 80.)] };
+    let fitted = |t| {
+        let mut s = track.sample(t).unwrap();
+        fit_text(&track, &mut s, [-20., -8., 120., 45.]);
+        s.vertices
+    };
+    let mut hidden = track.sample(10).unwrap();
+    let original = hidden.vertices.clone();
+    fit_text(&track, &mut hidden, [0., 49., 150., 90.]);
+    assert_eq!(hidden.vertices, original);
+    let start = fitted(0);
+    assert_eq!(start[0][0], start[1][0]);
+    let end = fitted(10);
+    assert!(end[0][0] < -20. && end[1][0] > 120. && end[0][1] < -8.);
+    assert!((fitted(5)[1][0] - (end[0][0] + end[1][0]) * 0.5).abs() < 0.001);
 }
