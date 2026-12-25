@@ -823,7 +823,7 @@ fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: 
 }
 
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
-    let masks = native_mask::at(effect, t)?;
+    let masks = native_mask::at(effect, t, spec)?;
     cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks)
 }
 

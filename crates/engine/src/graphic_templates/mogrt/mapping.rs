@@ -32,6 +32,9 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
                 set(&mut l, "shadow_angle", V::Float(s.direction));
                 set(&mut l, "shadow_distance", V::Float(s.distance));
                 set(&mut l, "shadow_blur", V::Float(s.softness));
+                for (name, track) in ["shadow_opacity", "shadow_angle", "shadow_distance", "shadow_blur"].into_iter().zip(s.motion) {
+                    animate(l.params.get_mut(name)?, clock, duration, track.into_iter().map(|(t, v)| (t, V::Float(v))))?;
+                }
             }
             l
         }
@@ -388,6 +391,26 @@ fn bind_partial(
     }
 }
 
+/// Source-free diagnostics for inspecting a partial projection before
+/// placement. Track counts do not certify visible animation.
+pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
+    let omissions =
+        comp.layers.iter().flat_map(|l| l.omitted_channels().into_iter().chain(l.matte_omissions().iter().copied())).collect::<std::collections::BTreeSet<_>>();
+    let projections = comp.layers.iter().flat_map(|l| l.projected_channels()).collect::<std::collections::BTreeSet<_>>();
+
+    let layers = &comp.layers;
+    serde_json::json!({
+    "channels":omissions,
+    "formulas":projections,
+    "masks":layers.iter().map(|l|l.masks.len()).sum::<usize>(),
+    "maskTracks":layers.iter().flat_map(|l|&l.masks).filter(|m|m.keys.len()>1).count(),
+    "positionTracks":layers.iter().filter(|l|l.positions.len()>1).count(),
+    "scaleTracks":layers.iter().filter(|l|l.keys.len()>1||l.horizontal_keys().len()>1).count(),
+    "opacityTracks":layers.iter().filter(|l|l.opacities.len()>1).count(),
+    "trims":layers.iter().filter(|l|l.visible_time_range().is_some()).count()
+    })
+}
+
 /// Apply only the reader's unambiguous text tracks. Keep the published
 /// defaults, UIDs and editable fallback fields for all other visible titles.
 pub(super) fn partial_text(
@@ -399,7 +422,8 @@ pub(super) fn partial_text(
     canvas: [u32; 2],
 ) -> Option<(NativeGraphic, usize)> {
     let (mut graphic, _) = styled_text(source, styles, id, duration, canvas).or_else(|| titles(source, id, duration, canvas))?;
-    let omissions = comp.layers.iter().flat_map(|l| l.omitted_channels()).collect::<std::collections::BTreeSet<_>>();
+    let approximate = comp.layers.iter().any(|l| !l.masks.is_empty() && l.matte_omissions().contains(&"approximate_matte_bounds"));
+    let sampled = comp.layers.iter().any(|l| l.projected_channels().iter().any(|x| x.starts_with("projected_")));
     let missing_matte = comp.layers.iter().any(|l| l.omitted_matte());
     let missing_animation = comp.layers.iter().any(|l| l.omitted_animation());
     let mut instances = std::collections::HashMap::new();
@@ -436,6 +460,7 @@ pub(super) fn partial_text(
         }
         let key = (input.composition, input.id);
         let matte_lost = input.omitted_matte();
+        let text_matte = input.masks.len() == 1 && input.matte_omissions().iter().any(|x| matches!(*x, "matte_parent_text" | "size_expression"));
         let fixed_rotation = input.rotations.is_empty();
         let fixed_opacity = input.opacities.is_empty();
         let repeated = instances[&key] > 1;
@@ -445,6 +470,9 @@ pub(super) fn partial_text(
             }
             continue;
         };
+        if text_matte {
+            set(&mut native, "fc_fit_text_matte", V::Bool(true));
+        }
         let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
         if repeated || native.params.get("position")?.is_animated() {
             // A generated delta translates all copies without replacing authored keys.
@@ -497,13 +525,19 @@ pub(super) fn partial_text(
             "Partial graphic. Recovered {count} text layers and {plates} rectangles. Unsupported animation, masks, effects and media are omitted."
         )];
     }
-    if !omissions.is_empty() {
-        graphic.warnings.push(format!("Omitted native channels or expressions: {}.", omissions.into_iter().collect::<Vec<_>>().join(", ")));
+    if approximate {
+        graphic.warnings.push("Some matte boundaries are estimated. Text-dependent rectangles may expand to fit edits.".into());
+    }
+    let static_only = template.layers.iter().all(|l| !l.is_animated());
+    if static_only && missing_animation {
+        graphic.warnings.push("Only static text placement was recovered. Original animation is unavailable.".into());
+    } else if sampled {
+        graphic.warnings.push("FilmCraft sampled supported formulas into native keyframes. Some timing or styling may differ.".into());
     }
     if missing_matte {
         graphic.warnings.push("A track matte could not be rendered. Some content may be visible outside the original boundary.".into());
     }
-    if missing_animation {
+    if missing_animation && !static_only {
         graphic.warnings.push("Only supported animation channels were imported.".into());
     }
     Some((graphic, count))

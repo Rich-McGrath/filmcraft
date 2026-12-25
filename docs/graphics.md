@@ -344,7 +344,14 @@ of opacity edits and exclude the first frame at the out point. The reader
 supports signed layer offsets, bounded two-dimensional parent chains,
 and bounded time remapping including reversals and freezes. Simple
 numeric remap expressions can replace the clock or adjust the source
-time by a constant multiplier or offset. Source
+time by a constant multiplier or offset. Supported remaps include bounded
+marker and key lookups, local aliases, conditional expressions and simple
+loops. The reader evaluates a limited grammar without executing JavaScript.
+Supported scalar and point controller expressions are sampled on import.
+A sampled curve does not guarantee that changing the input later will
+recalculate every dependent property. Drop Shadow opacity, direction,
+distance and softness can retain animation through nested compositions.
+Source
 visibility must map to a single continuous interval. Native animation
 supports separate X and Y scale tracks. Combinations that would shear
 the child are rejected. Simultaneous motion is sampled at frame times
@@ -362,7 +369,17 @@ and signed expansion use layer pixels. Mask opacity, uniform feather and
 expansion can change over time. A rectangular matte can be trimmed,
 rotated, faded or scaled independently along its two axes. Partial import can project simple
 rectangular alpha or inverted alpha track mattes from a solid or a filled
-rectangle. Directional feather, luma mattes, unsupported matte sources
+rectangle. Compatible filled rectangles can form an additive matte.
+During partial recovery, stored geometry can approximate a matte whose
+effects or expressions are unsupported. When a single approximate rectangular
+matte depends on text dimensions, the renderer may expand it to fit the
+edited layout. This uses the middle key as a reference and requires at
+least half the smaller span to overlap on each axis. This estimate can
+still clip lettering or reveal extra content. Check the import warnings before
+relying on clipping. The library's `nativeProjection` diagnostics describe
+the recovered channels and masks. Counts indicate available data and
+cannot establish that motion is visible or that the composition matches.
+Directional feather, luma mattes, unsupported matte sources
 and arbitrary expressions still need a compatible external renderer.
 Unsupported matte sources are omitted from partial text recovery and
 the import warns that content outside the matte may be visible. A live project with a previously linked render can play that movie
