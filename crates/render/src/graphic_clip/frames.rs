@@ -1,0 +1,84 @@
+//! Share the exact finished RGBA frame between GPU plans for unchanged layers.
+//! Weak identities keep evicted source buffers out of the cache. A changed
+//! transform, face, animated property or layer order produces a different key.
+use super::{Arc, LayerRaster, compose_tight};
+use filmcraft_frame::VideoFrame;
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock, Weak};
+
+type Output = (Arc<VideoFrame>, i32, i32);
+struct Entry {
+    size: (usize, usize),
+    layers: Vec<Weak<LayerRaster>>,
+    output: Output,
+    bytes: usize,
+}
+
+impl Entry {
+    fn matches(&self, layers: &[Arc<LayerRaster>], size: (usize, usize)) -> bool {
+        self.size == size && self.layers.len() == layers.len() && self.layers.iter().zip(layers).all(|(a, b)| std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)))
+    }
+}
+
+const MAX_BYTES: usize = 192 << 20;
+const MAX_ENTRIES: usize = 48;
+
+pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<Output> {
+    if layers.is_empty() {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<VecDeque<Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let size = (w, h);
+    {
+        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = entries.iter().position(|entry| entry.matches(layers, size)) {
+            let hit = entries.remove(i)?;
+            let out = hit.output.clone();
+            entries.push_front(hit);
+            return Some(out);
+        }
+    }
+    let (img, x, y) = compose_tight(layers, w, h)?;
+    let bytes = img.px.capacity().saturating_mul(size_of::<f32>());
+    let output = (Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px)), x, y);
+    if bytes <= MAX_BYTES && layers.len() <= 128 {
+        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = entries.iter().find(|e| e.matches(layers, size)) {
+            return Some(e.output.clone());
+        }
+        entries.retain(|e| e.layers.iter().all(|l| l.strong_count() > 0));
+        let mut used = entries.iter().map(|e| e.bytes).sum::<usize>();
+        while entries.len() >= MAX_ENTRIES || used + bytes > MAX_BYTES {
+            let Some(old) = entries.pop_back() else { break };
+            used -= old.bytes;
+        }
+        entries.push_front(Entry { size, layers: layers.iter().map(Arc::downgrade).collect(), output: output.clone(), bytes });
+    }
+    Some(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Image;
+    use filmcraft_frame::PixelData;
+    #[test]
+    fn shared_frame_tracks_order_clipping_and_replacement() {
+        let make = |color: [f32; 4]| Arc::new(LayerRaster { x: 1, y: 1, img: Image { w: 2, h: 1, px: color.repeat(2) } });
+        let red = make([1., 0., 0., 1.]);
+        let blue = make([0., 0., 0.5, 0.5]);
+        let layers = [red.clone(), blue.clone()];
+        let (a, x, y) = frame(&layers, 4, 4).unwrap();
+        assert_eq!((x, y), (1, 1));
+        assert!(Arc::ptr_eq(&a, &frame(&layers, 4, 4).unwrap().0));
+        let PixelData::RgbaF32(px) = &a.data else { panic!("expected linear RGBA") };
+        assert_eq!(px.as_slice(), compose_tight(&layers, 4, 4).unwrap().0.px.as_slice());
+        let swapped = frame(&[blue.clone(), red.clone()], 4, 4).unwrap().0;
+        assert!(!Arc::ptr_eq(&a, &swapped));
+        assert_eq!(frame(&layers, 2, 4).unwrap().0.width, 1);
+        assert!(frame(&layers, 1, 4).is_none());
+        let edited = frame(&[red, make([0., 1., 0., 1.])], 4, 4).unwrap().0;
+        assert!(!Arc::ptr_eq(&a, &edited));
+    }
+}
