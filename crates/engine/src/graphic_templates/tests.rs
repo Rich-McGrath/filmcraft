@@ -1127,3 +1127,20 @@ fn native_mogrt_swatch_preserves_alpha_and_invalid_batch_rolls_back() {
     assert_eq!(s.history.undo.len(), undo);
     assert_eq!(swatch(&mut s), "#445566");
 }
+
+#[test]
+fn live_control_query_uses_six_digit_rgb() {
+    let mut s = demo("gt-live-rgb");
+    let c = clip_of(&s.execute("graphics.newText", json!({"text":"Color"})).unwrap());
+    let mut it = item(&s, c);
+    let layer = it.effects.iter_mut().find(|e| filmcraft_project::graphic::is_layer(e)).unwrap();
+    let mut control =
+        super::TemplateControl { layer: super::layer_uid(layer), kind: super::ControlKind::Color, param: "fc_live_0".into(), ..Default::default() };
+    let value = filmcraft_project::Param::new(ParamValue::Color([1., 0., 0., 0.5]));
+    layer.params.insert(control.param.clone(), value.clone());
+    layer.params.insert("fill_color".into(), value);
+    it.graphic.get_or_insert_default().template = Some(filmcraft_project::gtemplate::TemplateLink { id: "mogrt:example".into(), ..Default::default() });
+    assert_eq!(super::control_value(&it, &control, Tick::ZERO), "#ff0000");
+    control.param = "fill_color".into();
+    assert_eq!(super::control_value(&it, &control, Tick::ZERO), "#ff000080");
+}
