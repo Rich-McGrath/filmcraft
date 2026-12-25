@@ -370,6 +370,17 @@ expansion can change over time. A rectangular matte can be trimmed,
 rotated, faded or scaled independently along its two axes. Partial import can project simple
 rectangular alpha or inverted alpha track mattes from a solid or a filled
 rectangle. Compatible filled rectangles can form an additive matte.
+Rectangular groups can retain independent opacity keys, including
+inverted plates. Opacity keys use the composition clock and support
+holds. When the exact curve cannot be sampled, the reader can preserve
+its endpoints with linear interpolation and report `group_linearized`.
+In a partial import, repeated text with estimated multi-plate masks
+can move with its masks into separate rows when unresolved placement
+formulas leave fields overlapping. Authored moving positions remain
+unchanged. The `nativeProjection` counts for `estimatedGroups` and
+`invertedPlates` refer to layers with approximate mask groups and
+individual subtract masks respectively. An opacity change can animate
+a mask without moving its vertices.
 During partial recovery, stored geometry can approximate a matte whose
 effects or expressions are unsupported. When a single approximate rectangular
 matte depends on text dimensions, the renderer may expand it to fit the
