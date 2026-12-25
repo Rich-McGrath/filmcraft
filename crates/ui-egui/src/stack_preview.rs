@@ -73,6 +73,28 @@ fn has_stack(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick) -> bool 
         .is_some()
 }
 
+// Several separately masked ramps can exceed the real-time planning
+// budget even for a single HD title. Reuse the existing in-memory queue
+// only for short spans. The on-disk format is exclusively UHD.
+fn hd_span(w: u32, h: u32, frames: i64, budget: u64) -> bool {
+    (w, h) == (1920, 1080) && fits(frames, w, h, budget.min(2048))
+}
+fn dense_title(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick) -> bool {
+    q.video_tracks
+        .iter()
+        .filter(|t| t.enabled)
+        .flat_map(|t| &t.items)
+        .filter(|it| it.enabled && it.start <= at && it.end() > at && package_title(it.graphic.as_deref()))
+        .any(|it| it.effects.iter().filter(|e| e.params.contains_key("fc_vector_outline") && e.params.contains_key("fc_path_stops")).nth(3).is_some())
+}
+
+fn eligible_span(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick, frames: i64, budget: u64) -> bool {
+    match (q.settings.width, q.settings.height) {
+        (3840, 2160) => has_stack(q, at),
+        (w, h) => hd_span(w, h, frames, budget) && dense_title(q, at),
+    }
+}
+
 fn fixed_layer(e: &filmcraft_project::EffectInstance) -> bool {
     !e.is_animated()
         && !e.params.contains_key("fc_native_mask")
@@ -272,10 +294,10 @@ impl FilmcraftApp {
         let preroll = self.playback.preroll.is_some();
         if !c.contains(key) || c.end != end || c.epoch != self.session.document_epoch {
             let budget = option_env!("FILMCRAFT_STACK_CACHE_MIB")?.parse().ok()?;
-            if !preroll || w != 3840 || h != 2160 || budget == 0 || end <= key.frame {
+            if !preroll || budget == 0 || end <= key.frame {
                 return None;
             }
-            if !has_stack(q, self.session.playhead()) {
+            if !eligible_span(q, self.session.playhead(), end - key.frame, budget) {
                 return None;
             }
             let still = fixed_stack(&self.session.project, q, key.frame, end);
@@ -389,7 +411,8 @@ impl FilmcraftApp {
                     c.progress = Some(Instant::now());
                 }
                 if preroll {
-                    self.ui.status = format!("Preparing 4K preview  {}/{}", c.committed(), end - first.frame);
+                    let resolution = if w == 1920 { "HD" } else { "4K" };
+                    self.ui.status = format!("Preparing {resolution} preview  {}/{}", c.committed(), end - first.frame);
                 }
             }
         }
@@ -459,6 +482,13 @@ mod tests {
         assert!(since.is_none());
         assert!(within_recovery(&mut since, 4, 30.0, now));
         assert!(!within_recovery(&mut since, 4, 30.0, later));
+    }
+    #[test]
+    fn hd_preparation_stays_in_memory_and_respects_the_budget() {
+        assert!(hd_span(1920, 1080, 240, 7680));
+        assert!(!hd_span(1920, 1080, 260, 7680));
+        assert!(!hd_span(1920, 1080, 240, 1024));
+        assert!(!hd_span(3840, 2160, 60, 7680));
     }
     #[test]
     fn native_package_layers_also_qualify_for_uhd_preparation() {

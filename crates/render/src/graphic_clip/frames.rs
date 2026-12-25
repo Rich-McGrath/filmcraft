@@ -64,6 +64,28 @@ mod tests {
     use crate::Image;
     use filmcraft_frame::PixelData;
     #[test]
+    fn overlay_preserves_transparent_and_partial_shape_edges() {
+        let mut img = Image::filled(2, 1, [0., 0., 0.5, 0.5]);
+        img.px[4..].fill(0.);
+        super::super::Overlay { mode: crate::blend::Blend::Normal, color: [1., 0., 0., 1.] }.apply(&mut img);
+        assert_eq!(img.get(0, 0), [0.5, 0., 0., 0.5]);
+        assert_eq!(img.get(1, 0), [0.; 4]);
+    }
+    #[test]
+    fn imported_shape_opacity_matches_original_sdr_ramp() {
+        let mut d = Image::filled(2, 1, [0., 0., 0., 1.]);
+        let mut layer = LayerRaster { x: 0, y: 0, blend: crate::blend::Blend::Normal, encoded_over: true, img: Image::filled(2, 1, [0.5; 4]) };
+        let half = filmcraft_color::srgb_to_linear(0.5) * 0.5;
+        layer.img.px[4..7].fill(half);
+        super::super::composite_raster(&mut d, &layer, 0, 0);
+        for (i, code) in [(0, 128.), (1, 64.)] {
+            assert!((filmcraft_color::linear_to_srgb(d.get(i, 0)[0]) * 255. - code).abs() < 0.51);
+        }
+        let mut clear = Image::new(2, 1);
+        super::super::composite_raster(&mut clear, &layer, 0, 0);
+        assert_eq!(clear.px, layer.img.px);
+    }
+    #[test]
     fn artistic_raster_matches_compositor_at_clipped_edges() {
         for blend in [
             crate::blend::Blend::Screen,
@@ -75,7 +97,7 @@ mod tests {
             let mut actual = Image::filled(2, 1, [0.15, 0.25, 0.05, 0.5]);
             let mut expected = actual.clone();
             let color = [0.25, 0.0, 0.3, 0.5];
-            let layer = LayerRaster { x: -1, y: 0, blend, img: Image::filled(3, 1, color) };
+            let layer = LayerRaster { encoded_over: false, x: -1, y: 0, blend, img: Image::filled(3, 1, color) };
             super::super::composite_raster(&mut actual, &layer, 0, 0);
             crate::blend::composite(&mut expected, &Image::filled(2, 1, color), 1., blend);
             assert_eq!(actual.px, expected.px);
@@ -84,7 +106,9 @@ mod tests {
 
     #[test]
     fn shared_frame_tracks_order_clipping_and_replacement() {
-        let make = |color: [f32; 4]| Arc::new(LayerRaster { blend: crate::blend::Blend::Normal, x: 1, y: 1, img: Image { w: 2, h: 1, px: color.repeat(2) } });
+        let make = |color: [f32; 4]| {
+            Arc::new(LayerRaster { encoded_over: false, blend: crate::blend::Blend::Normal, x: 1, y: 1, img: Image { w: 2, h: 1, px: color.repeat(2) } })
+        };
         let red = make([1., 0., 0., 1.]);
         let blue = make([0., 0., 0.5, 0.5]);
         let layers = [red.clone(), blue.clone()];

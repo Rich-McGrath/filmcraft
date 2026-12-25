@@ -174,6 +174,8 @@ pub struct LayerRaster {
     pub y: i32,
     pub img: Image,
     pub blend: Blend,
+    /// Composite imported SDR paths in display space (Opacity68).
+    pub encoded_over: bool,
 }
 
 fn stroke_kind(k: u32) -> StrokeKind {
@@ -248,6 +250,34 @@ impl Transfer {
         let u = x * Self::N as f32;
         let i = (u as usize).min(Self::N - 1);
         table[i] + (table[i + 1] - table[i]) * (u - i as f32)
+    }
+    // AE's default SDR composition mixes opacity after encoding straight
+    // colors. Preserve linear, premultiplied buffers beyond this operation.
+    #[inline]
+    fn encoded_over(&self, d: &mut [f32], s: &[f32], mode: Blend) -> bool {
+        let (a, b) = (s[3], d[3]);
+        if b <= 0. || a <= 0. || a > 1. || b > 1. || (0..3).any(|i| !(0.0..=a).contains(&s[i]) || !(0.0..=b).contains(&d[i])) {
+            return false;
+        }
+        if b == 1. && matches!(mode, Blend::Normal | Blend::Multiply) {
+            for i in 0..3 {
+                let dst = Self::sample(&self.encode, d[i]);
+                let src = Self::sample(&self.encode, s[i] / a);
+                let mixed = if mode == Blend::Multiply { dst * src } else { src };
+                d[i] = Self::sample(&self.decode, dst + (mixed - dst) * a);
+            }
+            return true;
+        }
+        let out = a + b * (1. - a);
+        let src = std::array::from_fn(|i| Self::sample(&self.encode, s[i] / a));
+        let dst = std::array::from_fn(|i| Self::sample(&self.encode, d[i] / b));
+        let mixed = if mode == Blend::Normal { src } else { crate::blend::blend_rgb(mode, dst, src) };
+        for i in 0..3 {
+            let c = (a * (1. - b) * src[i] + b * (1. - a) * dst[i] + a * b * mixed[i].clamp(0., 1.)) / out;
+            d[i] = out * Self::sample(&self.decode, c.clamp(0., 1.));
+        }
+        d[3] = out;
+        true
     }
     #[inline]
     fn multiply(&self, d: &mut [f32], s: &[f32]) {
@@ -677,7 +707,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
             if opacity < 1.0 {
                 px.iter_mut().for_each(|v| *v *= opacity);
             }
-            return Some(LayerRaster { blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
+            return Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
         }
     }
     if let Some((bm, c)) = &bg {
@@ -727,7 +757,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     if op < 1.0 {
         px.iter_mut().for_each(|v| *v *= op);
     }
-    Some(LayerRaster { blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } })
+    Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } })
 }
 
 type Cache = Mutex<HashMap<u64, (u64, Option<Arc<LayerRaster>>)>>;
@@ -739,12 +769,22 @@ fn raster_cache() -> &'static Cache {
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[], None, Blend::Normal)
+    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None))
 }
 
-fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>, blend: Blend) -> Option<Arc<LayerRaster>> {
+fn cached(
+    spec: &LayerSpec,
+    m: &Xform,
+    cw: usize,
+    ch: usize,
+    masks: &[native_mask::Sample],
+    glow: Option<Glow>,
+    (blend, encoded_over, overlay): (Blend, bool, Option<Overlay>),
+) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     blend.index().hash(&mut hs);
+    encoded_over.hash(&mut hs);
+    overlay.map(|o| (o.mode.index(), o.color.map(f32::to_bits))).hash(&mut hs);
     masks.hash(&mut hs);
     if let Some(g) = glow {
         format!("{g:?}").hash(&mut hs);
@@ -763,6 +803,10 @@ fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mas
     }
     let r = raster_masked(spec, m, cw, ch, masks, glow).map(|mut r| {
         r.blend = blend;
+        r.encoded_over = encoded_over;
+        if let Some(overlay) = overlay {
+            overlay.apply(&mut r.img);
+        }
         Arc::new(r)
     });
     let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -796,6 +840,7 @@ pub fn composite_raster(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32) {
     if ys.is_empty() || xs.is_empty() {
         return;
     }
+    let encoded = r.encoded_over.then(Transfer::shared);
     let multiply = (r.blend == Blend::Multiply).then(Transfer::shared);
     let iw = img.w;
     img.px[ys.start as usize * iw * 4..ys.end as usize * iw * 4].par_chunks_mut(iw * 4).enumerate().for_each(|(row_i, row)| {
@@ -807,6 +852,9 @@ pub fn composite_raster(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32) {
                 continue;
             }
             let d = &mut row[x as usize * 4..x as usize * 4 + 4];
+            if (s[3] < 1. || r.blend != Blend::Normal) && encoded.is_some_and(|t| t.encoded_over(d, s, r.blend)) {
+                continue;
+            }
             if r.blend != Blend::Normal && d[3] > 0. {
                 if let Some(table) = multiply {
                     table.multiply(d, s)
@@ -986,6 +1034,48 @@ fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: 
     item_layer_specs(item, mt, canvas).iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h)).collect()
 }
 
+#[derive(Clone, Copy)]
+struct Overlay {
+    mode: Blend,
+    color: [f32; 4],
+}
+impl Overlay {
+    fn read(effect: &EffectInstance, t: Tick) -> Option<Self> {
+        let color = effect.params.get("fc_style_color")?.value_at(t).as_color()?;
+        let filmcraft_project::ParamValue::Text(mode) = &effect.params.get("fc_style_mode")?.value else { return None };
+        let mode = match mode.as_str() {
+            "normal" => Blend::Normal,
+            "multiply" => Blend::Multiply,
+            "screen" => Blend::Screen,
+            "overlay" => Blend::Overlay,
+            "color" => Blend::Color,
+            _ => return None,
+        };
+        color.iter().all(|x| (0.0..=1.).contains(x)).then_some(Self { color, mode })
+    }
+    fn apply(self, img: &mut Image) {
+        let table = Transfer::shared();
+        let [r, g, b, amount] = self.color;
+        if amount == 0. {
+            return;
+        }
+        img.px.par_chunks_mut(4096).for_each(|row| {
+            for px in row.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                if a <= 0. {
+                    continue;
+                }
+                let base = std::array::from_fn(|i| Transfer::sample(&table.encode, (px[i] / a).clamp(0., 1.)));
+                let mixed = if self.mode == Blend::Normal { [r, g, b] } else { crate::blend::blend_rgb(self.mode, base, [r, g, b]) };
+                for i in 0..3 {
+                    let v = base[i] + amount * (mixed[i] - base[i]);
+                    px[i] = a * Transfer::sample(&table.decode, v.clamp(0., 1.));
+                }
+            }
+        });
+    }
+}
+
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
     let masks = native_mask::at(effect, t, spec)?;
     let blend = match effect.params.get("fc_vector_blend").map(|p| &p.value) {
@@ -999,7 +1089,8 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
         },
         _ => Blend::Normal,
     };
-    cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks, Glow::read(effect, t), blend)
+    let encoded = matches!(effect.params.get("fc_encoded_over").map(|p| &p.value), Some(filmcraft_project::ParamValue::Bool(true)));
+    cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks, Glow::read(effect, t), (blend, encoded, Overlay::read(effect, t)))
 }
 
 fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {
