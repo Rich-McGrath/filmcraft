@@ -175,12 +175,95 @@ pub(super) fn separate_titles(t: &mut GraphicsTemplate) -> Option<()> {
     Some(())
 }
 
+// Width-ratio expressions are not necessarily equality constraints. This
+// fallback is restricted to two colliding groups, one of which depends on
+// the width of another text layer. Use the other group's visible width,
+// and keep each instance's offset relative to its own group's center.
+fn fit_sibling_width(t: &GraphicsTemplate, groups: &[usize]) -> Option<GraphicsTemplate> {
+    use filmcraft_render::graphic_clip::{graphic_specs, text_ink_bounds};
+    let [w, h] = t.canvas;
+    let specs = graphic_specs(&t.layers, Tick::ZERO, (w, h));
+    let mut ink = [[f64::MAX, f64::MAX, f64::MIN, f64::MIN]; 2];
+    let mut depends = [false; 2];
+    for ((layer, spec), &i) in t.layers.iter().zip(&specs).zip(groups) {
+        if !layer.params.contains_key("fc_estimated_group_matte")
+            || ["rotation", "scale", "scale_width"].iter().any(|k| layer.params.get(*k).is_some_and(Param::is_animated))
+        {
+            return None;
+        }
+        depends[i] |= layer.params.contains_key("fc_sibling_width_hint");
+        let [x, y, r, b] = text_ink_bounds(spec)?;
+        let v = &mut ink[i];
+        *v = [v[0].min(x), v[1].min(y), v[2].max(r), v[3].max(b)];
+    }
+    let width = |i: usize| ink[i][2] - ink[i][0];
+    let child = match depends {
+        [true, false] => 0,
+        [false, true] => 1,
+        // Shared unresolved ancestors can tag both lines. Avoid enlarging
+        // either line beyond its native width.
+        [true, true] => usize::from(width(1) > width(0)),
+        _ => return None,
+    };
+    let ratio = width(1 - child) / width(child);
+    if !(0.5..=2.).contains(&ratio) {
+        return None;
+    }
+    let mut scales = [1., 1.];
+    scales[child] = ratio;
+    let heights: [f64; 2] = std::array::from_fn(|i| (ink[i][3] - ink[i][1]) * scales[i]);
+    let gap = heights[0].min(heights[1]) * 0.5;
+    if heights[0] + heights[1] + gap > f64::from(h) * 0.94 || width(1 - child) > f64::from(w) {
+        return None;
+    }
+    let mid = f64::from(h) * 0.5;
+    let centers = [mid - (heights[1] + gap) * 0.5, mid + (heights[0] + gap) * 0.5];
+    let mut next = t.clone();
+    for (layer, &i) in next.layers.iter_mut().zip(groups) {
+        let factor = scales[i];
+        if i == child {
+            for key in ["scale", "scale_width"] {
+                if let Some(scale) = layer.params.get_mut(key) {
+                    scale.map_values(|v| match v {
+                        V::Float(a) => V::Float(a * factor),
+                        other => other,
+                    });
+                }
+            }
+        }
+        let [x, y, r, b] = ink[i];
+        layer.params.get_mut("position")?.map_values(|v| match v {
+            V::Vec2(mut pos) => {
+                pos.x = f64::from(w) * 0.5 + (pos.x - (x + r) * 0.5) * factor;
+                pos.y = centers[i] + (pos.y - (y + b) * 0.5) * factor;
+                V::Vec2(pos)
+            }
+            other => other,
+        });
+        layer.params.insert("fc_fitted_width".into(), Param::new(V::Bool(true)));
+        layer.params.insert("fc_fitted_row".into(), Param::new(V::Choice(i as u32)));
+        layer.params.insert("fc_fitted_source".into(), layer.params.get("text")?.clone());
+    }
+    next.validate().ok()?;
+    Some(next)
+}
+
 /// An omitted expression can collapse two different published titles onto
 /// the same baseline. Offset whole groups, keeping authored differences
 /// within the group and leaving animated placement alone.
 pub(super) fn separate_instances(t: &mut GraphicsTemplate) -> Option<()> {
     use filmcraft_project::gtemplate::{ControlKind, layer_uid};
     use filmcraft_render::graphic_clip::{graphic_specs, layer_bounds};
+    if t.layers.iter().any(|l| l.effect != graphic::TEXT_LAYER) {
+        let mut text = t.clone();
+        text.layers.retain(|l| l.effect == graphic::TEXT_LAYER);
+        text.validate().ok()?;
+        separate_instances(&mut text)?;
+        for (layer, adjusted) in t.layers.iter_mut().filter(|l| l.effect == graphic::TEXT_LAYER).zip(text.layers) {
+            *layer = adjusted;
+        }
+        return Some(());
+    }
     let [w, h] = t.canvas;
     if w == 0 || h == 0 || !(2..=64).contains(&t.layers.len()) {
         return None;
@@ -236,6 +319,12 @@ pub(super) fn separate_instances(t: &mut GraphicsTemplate) -> Option<()> {
     });
     if !collision {
         return None;
+    }
+    if order.len() == 2
+        && let Some(next) = fit_sibling_width(t, &groups)
+    {
+        *t = next;
+        return Some(());
     }
     let gap = f64::from(h) * 0.025;
     let height = boxes.iter().map(|v| v[3] - v[1]).sum::<f64>() + gap * (order.len() - 1) as f64;
@@ -423,6 +512,29 @@ mod tests {
         let specs = graphic_specs(&t.layers, Tick::ZERO, (800, 400));
         assert!(layer_bounds(&specs[0])[3] < layer_bounds(&specs[1])[1]);
         assert_eq!(specs[0].transform.position, specs[2].transform.position);
+    }
+
+    #[test]
+    fn width_hint_uses_glyph_bounds_for_centered_rows() {
+        use filmcraft_render::graphic_clip::{graphic_specs, text_ink_bounds};
+        let Some(bytes) = crate::graphic_templates::tests::local_template("01-lower-third.mogrt") else { return };
+        let source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+        let mut t = super::super::mapping::titles(&source, "test", Tick(super::super::TICKS_PER_SECOND), [800, 400]).unwrap().0.template;
+        t.layers.push(t.layers[0].clone());
+        filmcraft_project::gtemplate::ensure_uids(&mut t.layers);
+        for (i, l) in t.layers.iter_mut().enumerate() {
+            for key in ["fc_estimated_group_matte", "fc_sibling_width_hint"] {
+                l.params.insert(key.into(), Param::new(V::Bool(true)));
+            }
+            l.params.insert("text".into(), Param::new(V::Text(if i == 0 { "Wide" } else { "Wider" }.into())));
+            l.params.insert("size".into(), Param::new(V::Float(50.)));
+        }
+        let fitted = fit_sibling_width(&t, &[0, 1]).unwrap();
+        let specs = graphic_specs(&fitted.layers, Tick::ZERO, (800, 400));
+        let [x, _, r, b] = text_ink_bounds(&specs[0]).unwrap();
+        let [u, y, v, _] = text_ink_bounds(&specs[1]).unwrap();
+        assert!(b < y && ((r - x) - (v - u)).abs() < 1.);
+        assert!(((r + x) - (v + u)).abs() < 1.);
     }
 
     #[test]

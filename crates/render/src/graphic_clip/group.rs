@@ -3,7 +3,84 @@
 use super::{EffectInstance, LayerContent, LayerSpec, Tick, Vec2};
 use filmcraft_project::ParamValue;
 
+// On edited two-line titles, apply the same common-width constraint at
+// evaluation time. Never rewrite position, size, masks or animation keys.
+// Measure using the original point sizes so manual size edits survive.
+fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
+    let mut rows = Vec::new();
+    let mut changed = false;
+    let mut widths = [0.0_f64; 2];
+    let mut inputs = effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e));
+    for (i, s) in specs.iter().enumerate() {
+        let layer = inputs.next()?;
+        if !layer.params.contains_key("fc_fitted_width") {
+            continue;
+        }
+        if rows.len() >= 32 {
+            return None;
+        }
+        let ParamValue::Choice(row @ 0..=1) = layer.params.get("fc_fitted_row")?.value else {
+            return None;
+        };
+        let ParamValue::Text(source) = &layer.params.get("fc_fitted_source")?.value else {
+            return None;
+        };
+        let LayerContent::Text(t) = &s.content else {
+            return None;
+        };
+        changed |= source != &t.text;
+        rows.push((i, row as usize, layer));
+    }
+    if !changed {
+        return None;
+    }
+    for &(i, row, layer) in &rows {
+        let mut measure = specs[i].clone();
+        let LayerContent::Text(t) = &mut measure.content else {
+            return None;
+        };
+        if let Some(size) = layer.params.get("fc_instance_size").and_then(|p| p.value.as_f64()) {
+            t.size = size as f32;
+        }
+        let [x, _, r, _] = super::text_ink_bounds(&measure)?;
+        widths[row] = widths[row].max(r - x);
+    }
+    let (wide, ratio) = shrink(widths)?;
+    for (i, row, _) in rows {
+        if row != wide {
+            continue;
+        }
+        let s = &mut specs[i];
+        let [x, y, r, b] = super::text_ink_bounds(s)?;
+        let center = Vec2::new((x + r) * 0.5, (y + b) * 0.5);
+        let tr = &mut s.transform;
+        tr.position.x = center.x + (tr.position.x - center.x) * ratio;
+        tr.position.y = center.y + (tr.position.y - center.y) * ratio;
+        tr.scale.x *= ratio;
+        tr.scale.y *= ratio;
+    }
+    Some(())
+}
+
+fn shrink([a, b]: [f64; 2]) -> Option<(usize, f64)> {
+    if !a.is_finite() || !b.is_finite() || a <= 0. || b <= 0. {
+        return None;
+    }
+    let ratio = a.min(b) / a.max(b);
+    (0.5..0.999).contains(&ratio).then_some((usize::from(b > a), ratio))
+}
+#[test]
+fn width_reflow_limits() {
+    assert_eq!(shrink([300., 400.]), Some((1, 0.75)));
+    assert_eq!(shrink([400., 300.]), Some((0, 0.75)));
+    assert!(shrink([100., 500.]).is_none());
+    assert!(shrink([0., 0.]).is_none());
+}
+
 pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
+    if effects.iter().any(|l| l.params.contains_key("fc_fitted_width")) {
+        let _ = refit(effects, specs);
+    }
     let mut carriers = effects.iter().filter(|e| e.params.contains_key("fc_text_group_position") && filmcraft_project::graphic::is_layer(e));
     let Some(carrier) = carriers.next() else { return };
     if carriers.next().is_some() {

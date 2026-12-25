@@ -303,6 +303,24 @@ Partial recovery also accepts supported rectangular artwork in the same
 stack as projected text or in an enclosing composition. It excludes
 matte sources and rectangles with unsupported animation or effects.
 
+When a typed solid is behind the recovered text, the reader can also
+project its stored dimensions, anchor, color and supported uniform Fill
+or Tint effects. A single static linear Ramp can be mapped to the native
+gradient angle and offset. It spans the layer bounds, so the distance
+between the original endpoints can differ. Radial and four-color ramps
+are unsupported. Masked solids, unsupported effects and unsafe composites
+are skipped. A layer style group alone does not prove that the style is
+enabled. The library reports unresolved switches and effects separately.
+
+Partial text recovery can follow uniform Fill and Tint effects through
+nested compositions. Intermediate Tint luminance is approximate. Only
+an unmixed color with a verified panel path can replace a generated
+fill control. A shared published color edits all instances that use that
+source. Different color sources on copies of the same text stay independent.
+The import card reports the number of traced layers in
+`nativeProjection.fillSources` and the number of matched panel targets
+in `nativeProjection.fillBindings`.
+
 A single decimal literal on unkeyed leaf opacity or Z rotation can supply
 a constant. A disabled literal leaves the stored value intact. No expression
 code runs. Partial text recovery also recognizes bounded arithmetic and
@@ -325,14 +343,27 @@ hidden controller, recovery can follow multiple direct source-text references
 by composition and layer. The reader rejects ambiguous references. For a
 shared source, recovery supports up to 16 paths. The import reports
 `PartialTextInstances` when only some repeated paths can be placed.
-Text, font, size and fill edits through template controls apply across these
-instances. A shared size edit preserves the ratio between authored
+Text, font and size edits through template controls apply across these
+instances. Generated fill edits apply to instances without a published color link. A shared size edit preserves the ratio between authored
 point sizes. Their transforms stay independent. When an expression
 and a matte are missing, a clipped animated duplicate can be omitted
 if the other copy fits at every sampled point in the middle half of
 the clip. FilmCraft reports this fallback as `PartialTextInstances`. An editable position offset
 moves repeated or animated text while preserving its authored keys. A recovered text target can still
 lack the original surrounding effects or media.
+
+Position and scale recovery supports a limited grammar for vector
+arithmetic, cross-layer references, rectangular text measurements and
+constant conditions. For supported single-line point text, FilmCraft
+measures glyph outlines in unscaled layer space at import. These metrics
+depend on available fonts. The reader also accepts explicit paragraph
+bounds when requested. When two repeated masked fields overlap and
+a cross-layer width ratio is unresolved, FilmCraft may align the rows
+using their ink bounds and estimate a common width. It labels this
+fallback `EstimatedSiblingWidth`. When the source text changes, FilmCraft
+can shrink the wider line to the narrower line within a factor of two.
+Manual point-size changes are kept separate. This estimate does not
+reevaluate the entire expression after an edit.
 
 When a parent transform or keyed time-remap expression cannot be evaluated, partial recovery
 can retain the authored values and keys. The import reports

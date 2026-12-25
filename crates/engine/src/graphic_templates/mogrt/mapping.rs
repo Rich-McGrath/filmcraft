@@ -13,7 +13,17 @@ fn set(layer: &mut EffectInstance, key: &str, value: V) {
     layer.params.insert(key.into(), Param::new(value));
 }
 
+pub(super) fn measure_text(text: &str, face: &str, size: f64, align: u32) -> Option<[f64; 4]> {
+    let mut l = graphic::new_text_layer(text, Vec2::new(0., 0.), size);
+    set(&mut l, "font", V::Text(face.into()));
+    set(&mut l, "align", V::Choice(align));
+    let spec = graphic::eval_layer(&l, Tick::ZERO, (1, 1))?;
+    let [x, y, r, b] = filmcraft_render::graphic_clip::text_ink_bounds(&spec)?;
+    Some([x, y, r - x, b - y])
+}
+
 fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
+    let ramp = input.solid_ramp();
     let window = input.visible_time_range();
     let width = input.horizontal_scale();
     let width_keys = input.horizontal_keys().to_vec();
@@ -49,6 +59,13 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
         }
         _ => return None,
     };
+    if let Some((start, end, angle, offset)) = ramp {
+        set(&mut l, "fill_kind", V::Choice(1));
+        set(&mut l, "gradient_start", V::Color(start));
+        set(&mut l, "gradient_end", V::Color(end));
+        set(&mut l, "gradient_angle", V::Float(angle));
+        set(&mut l, "gradient_offset", V::Float(offset));
+    }
     attach_masks(&mut l, input.masks, clock, duration)?;
     if let Some((start, end)) = window {
         visibility(&mut l, start, end, clock, duration)?;
@@ -400,6 +417,8 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
 
     let layers = &comp.layers;
     serde_json::json!({
+    "fillSources":layers.iter().filter(|l|l.fill_source().is_some()).count(),
+    "fillBindings":comp.controls.values().filter(|t|matches!(t.channel,Channel::FillSource{..})).count(),
     "channels":omissions,
     "formulas":projections,
     "masks":layers.iter().map(|l|l.masks.len()).sum::<usize>(),
@@ -411,6 +430,47 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     "opacityTracks":layers.iter().filter(|l|l.opacities.len()>1).count(),
     "trims":layers.iter().filter(|l|l.visible_time_range().is_some()).count()
     })
+}
+
+fn apply_projection_flags(native: &mut EffectInstance, fill_id: Option<String>, sibling_width: bool, estimated_group: bool, text_matte: bool) {
+    if let Some(id) = fill_id {
+        set(native, "fc_fill_link", V::Text(id));
+    }
+    if sibling_width {
+        set(native, "fc_sibling_width_hint", V::Bool(true));
+    }
+    if estimated_group {
+        set(native, "fc_estimated_group_matte", V::Bool(true));
+    }
+    if text_matte {
+        set(native, "fc_fit_text_matte", V::Bool(true));
+    }
+}
+
+// Trace one published color to all affected instances. A text group can
+// contain several differently colored copies, each with its own source.
+fn bind_fills(source: &Template, template: &mut GraphicsTemplate) {
+    let mut bound = std::collections::HashSet::new();
+    for layer in &template.layers {
+        let Some(V::Text(id)) = layer.params.get("fc_fill_link").map(|p| &p.value) else { continue };
+        let Some(item) = source.items.iter().find(|i| i.id == *id && !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Rgba(_), .. }))
+        else {
+            continue;
+        };
+        let uid = layer_uid(layer);
+        template.controls.retain(|c| c.layer != uid || c.param != "fill_color");
+        if bound.insert(id) {
+            template.controls.push(TemplateControl {
+                id: id.clone(),
+                name: item.label.clone(),
+                kind: ControlKind::Color,
+                layer: uid,
+                param: "fill_color".into(),
+                min: None,
+                max: None,
+            });
+        }
+    }
 }
 
 /// Apply only the reader's unambiguous text tracks. Keep the published
@@ -437,8 +497,15 @@ pub(super) fn partial_text(
     let clock = comp.key_time_ratio();
     let mut plates = 0;
     for input in comp.layers.into_iter().rev() {
+        let fill_id = input.fill_source().and_then(|(comp_id, owner, slot, param)| {
+            comp.controls
+                .iter()
+                .find(|(_, t)| (t.composition, t.layer) == (comp_id, owner) && t.channel == Channel::FillSource { effect: slot, parameter: param })
+                .map(|(id, _)| id.clone())
+        });
         if matches!(input.content, Content::Rectangle { .. }) {
-            if let Some(plate) = build(input, clock, duration) {
+            if let Some(mut plate) = build(input, clock, duration) {
+                apply_projection_flags(&mut plate, fill_id, false, false, false);
                 template.layers.push(plate);
                 ensure_uids(&mut template.layers);
                 order.push(layer_uid(template.layers.last()?));
@@ -461,6 +528,9 @@ pub(super) fn partial_text(
             return None;
         }
         let key = (input.composition, input.id);
+        let hints = input.omitted_channels();
+        let sibling_width =
+            ["scale_rect_other_text", "scale_rect_width", "scale_rect_division"].iter().all(|v| hints.contains(v)) && hints.contains(&"position_rect_height");
         let matte_lost = input.omitted_matte();
         let estimated_group = input.masks.len() > 1 && input.matte_omissions().contains(&"approximate_matte_bounds");
         let text_matte = input.masks.len() == 1 && input.matte_omissions().iter().any(|x| matches!(*x, "matte_parent_text" | "size_expression"));
@@ -473,12 +543,7 @@ pub(super) fn partial_text(
             }
             continue;
         };
-        if estimated_group {
-            set(&mut native, "fc_estimated_group_matte", V::Bool(true));
-        }
-        if text_matte {
-            set(&mut native, "fc_fit_text_matte", V::Bool(true));
-        }
+        apply_projection_flags(&mut native, fill_id, sibling_width, estimated_group, text_matte);
         let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
         if repeated || native.params.get("position")?.is_animated() {
             // A generated delta translates all copies without replacing authored keys.
@@ -520,6 +585,7 @@ pub(super) fn partial_text(
         return None;
     }
     template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
+    bind_fills(source, template);
     template.validate().ok()?;
     let count = order.len() - plates;
     graphic.warnings = vec![format!(

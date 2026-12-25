@@ -131,6 +131,19 @@ pub fn shape_path(s: &ShapeProps) -> filmcraft_text::Path {
     }
 }
 
+/// Visible text outline in canvas space, without line-box padding or effects.
+/// Short titles only. A missing outline cannot authorize inferred reflow.
+pub fn text_ink_bounds(spec: &LayerSpec) -> Option<[f64; 4]> {
+    let LayerContent::Text(t) = &spec.content else { return None };
+    let layout = text_layout(t);
+    if layout.lines.len() != 1 || layout.glyphs.len() > 256 {
+        return None;
+    }
+    let (x, y, r, b) = render::layout_path(&layout, &xform(&layer_matrix(spec))).bounds()?;
+    let bounds = [x, y, r, b].map(f64::from);
+    (bounds.iter().all(|v| v.is_finite()) && x < r && y < b).then_some(bounds)
+}
+
 /// Content bounds `[x0, y0, x1, y1]` of a layer in layer pixels (text box or shape box).
 pub fn layer_local_bounds(spec: &LayerSpec) -> [f32; 4] {
     match &spec.content {
