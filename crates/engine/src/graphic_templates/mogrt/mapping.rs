@@ -467,6 +467,7 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     "pathBlendModes":layers.iter().filter(|l|l.vector_gradient().is_some()).filter_map(|l|l.vector_blend()).collect::<Vec<_>>(),
     "gridLayers":layers.iter().filter(|l|l.grid().is_some()).count(),
     "shapePreviews":layers.iter().filter(|l|l.omitted_channels().contains(&"vector_base_geometry")).count(),
+    "authoredGradients":layers.iter().filter(|l|!l.vector_alpha_stops().is_empty()).count(),
     "vectorGradients":layers.iter().filter(|l|l.vector_gradient().is_some()).count(),
     "radialLayers":layers.iter().filter(|l|l.solid_radial().is_some()).count(),
     "glowLayers":layers.iter().filter(|l|l.glow().is_some()).count(),
@@ -545,6 +546,7 @@ fn palette(layers: &[Layer]) -> Option<[[f32; 4]; 2]> {
 fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<[[f32; 4]; 2]>) -> Option<EffectInstance> {
     let blend = input.vector_blend();
     let stored_path = input.omitted_channels().contains(&"gradient_stored_path");
+    let alpha = input.vector_alpha_stops().to_vec();
     let known = input.vector_gradient_opacity_known();
     let gradient = input.vector_gradient().map(|(radial, a, b, stops)| (radial, a, b, stops.to_vec(), input.vector_gradient_opacity()));
     let mut plate = build(input, clock, duration)?;
@@ -565,8 +567,22 @@ fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<
     if !(2..=64).contains(&stops.len()) {
         return None;
     }
+    if !alpha.is_empty() {
+        // Matching counts can reuse swatch alpha, even with distinct positions.
+        // Different counts require a standalone transparency track.
+        for (i, (at, value)) in alpha.iter().enumerate() {
+            set(&mut plate, &format!("fc_path_alpha_pos_{i}"), V::Float(at * 100.));
+            if alpha.len() == stops.len() {
+                stops[i].1[3] = *value;
+            } else {
+                set(&mut plate, &format!("fc_path_alpha_value_{i}"), V::Float(f64::from(*value) * 100.));
+            }
+        }
+    }
     for (i, (pos, color)) in stops.iter().enumerate() {
-        set(&mut plate, &format!("fc_path_alpha_pos_{i}"), V::Float(pos * 100.));
+        if alpha.is_empty() {
+            set(&mut plate, &format!("fc_path_alpha_pos_{i}"), V::Float(pos * 100.));
+        }
         if i > 0 && i + 1 < stops.len() {
             set(&mut plate, &format!("fc_path_color_{i}"), V::Color(*color));
         }
@@ -672,6 +688,21 @@ fn path_controls(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
             }
         }
         let n = (0..64).take_while(|k| layer.params.contains_key(&format!("fc_path_alpha_pos_{k}"))).count();
+        if layer.params.contains_key("fc_path_alpha_value_0") {
+            for k in 1..63 {
+                let key = format!("fc_path_color_{k}");
+                if !layer.params.contains_key(&key) {
+                    break;
+                }
+                add(format!("Shape {} · Color {}", i + 1, k + 1), &key, ControlKind::Color);
+            }
+            for k in 0..n {
+                let label = format!("Shape {} · Stop {}", i + 1, k + 1);
+                add(format!("{label} opacity (%)"), &format!("fc_path_alpha_value_{k}"), ControlKind::Slider);
+                add(format!("{label} alpha position (%)"), &format!("fc_path_alpha_pos_{k}"), ControlKind::Slider);
+            }
+            continue;
+        }
         for k in 0..n {
             let label = format!("Shape {} · Stop {}", i + 1, k + 1);
             let color = if k == 0 {
@@ -862,7 +893,7 @@ pub(super) fn partial_text(
     )];
     if plates > 0 {
         graphic.warnings = vec![format!(
-            "Partial graphic. Recovered {count} text layers and {plates} rectangles. Unsupported animation, masks, effects and media are omitted."
+            "Partial graphic. Recovered {count} text layers and {plates} shape layers. Unsupported animation, masks, effects and media are omitted."
         )];
     }
     graphic.warnings.extend(path_warnings);

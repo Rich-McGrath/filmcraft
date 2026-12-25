@@ -307,17 +307,29 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let live = if premiere || ae_root.is_some() { duration.and_then(|d| mapping::live(source, &id, d, canvas)) } else { None };
     let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
     let mut native_projection = Value::Null;
-    let recovered = if matches!(source.kind, Kind::AfterEffects | Kind::Premiere) && legacy && mapped.is_none() && live.is_none() {
+    let recovered = if (source.kind == Kind::AfterEffects || (source.kind == Kind::Premiere && legacy)) && mapped.is_none() && live.is_none() {
         duration.and_then(|d| {
             if source.kind == Kind::AfterEffects {
                 if let Some(v) = craft_mogrt::composition::graphic_tracks_with_metrics(&report, mapping::measure_text).and_then(|comp| {
+                    // A current export can contain a verified vector ramp even
+                    // when strict decoding rejects the shape or its anchor.
+                    if !legacy && !comp.layers.iter().any(|l| l.vector_gradient().is_some_and(|(_, _, _, stops)| !stops.is_empty())) {
+                        return None;
+                    }
                     let details = mapping::projection_summary(&comp);
                     let result = mapping::partial_text(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas)?;
+                    if !legacy && !result.0.template.layers.iter().any(|l| l.params.contains_key("fc_path_stops") && !l.params.contains_key("fc_path_preview"))
+                    {
+                        return None;
+                    }
                     native_projection = details;
                     Some(result)
                 }) {
                     issues.push("RecoveredTextTracks".into());
                     return Some((v.0, 0));
+                }
+                if !legacy {
+                    return None;
                 }
                 if let Some(v) = mapping::styled_text(source, craft_mogrt::composition::text_styles(&report), &id, d, canvas) {
                     issues.push("RecoveredTypography".into());

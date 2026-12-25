@@ -482,7 +482,11 @@ change transparency. The fill opacity slider leaves the stroke alone.
 
 In Essential Graphics, expand a shape to see its gradient controls.
 For a shape gradient, **Start point** and **End point** are layer coordinates.
-Each **Stop opacity** slider edits the alpha of the corresponding color.
+FilmCraft imports static shape gradients with midpoint values of 50%
+and up to 64 color and opacity stops combined. When the counts agree,
+each **Stop opacity** slider edits the alpha of the corresponding color.
+When the counts differ, separate opacity sliders control the fade.
+Animated stops and other midpoint values remain unsupported.
 **Alpha position** moves the fade along the axis without moving the colors.
 The slider range is 0–100 percent. Crossing two transparency stops swaps
 their spatial order while preserving each stop's associated opacity.
