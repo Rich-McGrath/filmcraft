@@ -6,7 +6,7 @@ fn animation_samples_both_trim_edges_and_rejects_clock_collisions() {
     let duration = Tick(TICKS_PER_SECOND);
     let mut p = Param::new(V::Float(0.));
     let keys = [(-50, 0.), (50, 100.), (150, 50.)];
-    animate(&mut p, 100, duration, keys.into_iter().map(|(t, x)| (t, V::Float(x)))).unwrap();
+    animate(&mut p, (1, 100), duration, keys.into_iter().map(|(t, x)| (t, V::Float(x)))).unwrap();
     assert_eq!(p.keyframes.len(), 3);
     assert_eq!(p.keyframes[0].time, Tick::ZERO);
     assert_eq!(p.keyframes[2].time, duration);
@@ -15,7 +15,7 @@ fn animation_samples_both_trim_edges_and_rejects_clock_collisions() {
     assert_eq!(p.value_at(duration), V::Float(75.));
     for timescale in [0, 100] {
         let mut p = Param::new(V::Float(0.));
-        assert!(animate(&mut p, timescale, duration, [(0, V::Float(10.)), (0, V::Float(20.))].into_iter()).is_none());
+        assert!(animate(&mut p, (1, timescale), duration, [(0, V::Float(10.)), (0, V::Float(20.))].into_iter()).is_none());
     }
 }
 
@@ -159,4 +159,17 @@ fn recovered_group_point_requires_unambiguous_confirmation_and_preserves_the_ori
     for (old, new) in before.iter().zip(&layers) {
         assert_eq!(old.params["position"].value, new.params["position"].value);
     }
+}
+
+#[test]
+fn fractional_frame_clock_preserves_key_landing_and_clip_end() {
+    let mut p = Param::new(V::Float(0.));
+    let frame = Tick(TICKS_PER_SECOND / 30000 * 1001);
+    let duration = Tick(240 * frame.0);
+    let keys = [(0, V::Float(0.)), (1024, V::Float(10.)), (240 * 1024, V::Float(100.))];
+    animate(&mut p, (1001, 30720000), duration, keys.into_iter()).unwrap();
+    assert_eq!(p.keyframes[1].time, frame);
+    assert_eq!(p.keyframes[2].time, duration);
+    assert_eq!(p.value_at(duration), V::Float(100.));
+    assert!(animate(&mut p, (0, 1), duration, [(0, V::Float(0.))].into_iter()).is_none());
 }
