@@ -350,6 +350,15 @@ fn text_instances(effects: &[EffectInstance], primary: usize, param: &str) -> Ve
     result
 }
 
+// A shared size edit must be reversible when the original instances
+// use different point sizes. Never compound deltas from prior edits.
+fn relative_size(primary: &EffectInstance, copy: &EffectInstance, requested: f64) -> Option<f64> {
+    let original = |l: &EffectInstance| l.params.get("fc_instance_size")?.value.as_f64().filter(|s| *s > 0. && s.is_finite());
+    let from = original(primary)?;
+    let to = original(copy)?;
+    Some(if requested == from { to } else { (to * (requested / from)).clamp(1., 2000.) })
+}
+
 /// Set template controls `values` ({control id or name: value}) on `clip`, each as its own
 /// property change (callers fold the undo steps).
 fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, Value>, merge: Option<&str>) -> Result<usize> {
@@ -410,7 +419,15 @@ fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, 
             }
         }
         for index in text_instances(&it.effects, ei, &c.param) {
-            set_props(s, clip, index, &props, tl, "Change Template Property", merge)?;
+            let mut values = props.clone();
+            if index != ei
+                && c.param == "size"
+                && let Some(request) = props.get("size").and_then(Value::as_f64)
+                && let Some(size) = relative_size(&it.effects[ei], &it.effects[index], request)
+            {
+                values.insert("size".into(), json!(size));
+            }
+            set_props(s, clip, index, &values, tl, "Change Template Property", merge)?;
         }
         n += 1;
     }
