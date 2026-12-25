@@ -234,6 +234,17 @@ on a 1920×1080 sequence scales both axes by 0.5. Keyframe times and interpolati
 Imported layers that omit either scale parameter use its definition default before fitting;
 explicit values and keyframes are retained and scaled.
 
+**Editing imported controls.** Use the IDs from `graphics.template.controls` when
+several properties share a name. A failed `graphics.template.set` batch rolls back
+all changes in that batch. For native MOGRT layers, a six-digit hex color keeps
+the current alpha. Supply `#rrggbbaa` to change transparency too.
+
+When native linear motion crosses a clip boundary, FilmCraft samples the curve
+at the boundary before removing any keys outside the clip. Text-only recovery
+keeps optional empty fields editable if at least one visible field has text.
+Generated formatting controls use distinct IDs even if a published field already
+uses a name such as `main_size`.
+
 **Installing a .mogrt package.** Install routes these files to a dedicated package reader,
 separately from the native JSON reader. This changes the earlier blanket refusal
 ([FilmCraft #3453](https://github.com/storytold/filmcraft/issues/3453),
