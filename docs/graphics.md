@@ -267,7 +267,7 @@ Check `renderMode` before placing a package.
 | `native` | FilmCraft draws editable layers. Styling may differ. |
 | `premiere` | The configured Premiere Pro renderer supplies a linked movie. |
 | `afterEffects` | The configured After Effects renderer supplies a linked movie. |
-| `textOnly` | FilmCraft recovers editable text without original animation, effects or media. |
+| `textOnly` | FilmCraft recovers editable text. Some text tracks can preserve motion or shadows. The overall design is incomplete. |
 | `browseOnly` | The package stays in the library. It cannot be placed. |
 
 A build without a configured Adobe renderer uses only the native, text-only
@@ -311,10 +311,17 @@ retains up to 192 MiB of these frames and up to 384 MiB of layer rasters.
 These limits exclude active render jobs and GPU preview textures.
 
 If a legacy composition cannot convert, a **Text only** badge
-means FilmCraft can recover visible text fields as independent, centred titles.
-These static titles have native font, size, position and fill controls. The original
-layout, media, effects and animation are lost. Check `placementControls` for the
-controls that will actually appear in Edit and `issues` for `RecoveredTextOnly`.
+means FilmCraft can recover visible text fields. Check `placementControls` for
+the controls available in Edit. The `issues` list reports `RecoveredTextOnly`
+and can include `NativeBlocker:<reason>` for the first conversion problem.
+
+* `RecoveredTextTracks` preserves supported motion and shadows on matched
+  root text layers. Animated position has no static position override.
+* `RecoveredTypography` recovers face, size and fill when layer placement
+  cannot be established. The font must be available locally.
+* Other fields use independent titles with native formatting controls.
+
+Missing masks, effects, timing or media can change the result significantly.
 
 Other unsupported packages remain **Browse only**. No preview
 becomes a timeline clip. A placed graphic plays from the saved layers even
