@@ -20,6 +20,8 @@ pub(crate) struct Stack {
     end: i64,
     epoch: u64,
     views: Vec<wgpu::TextureView>,
+    // Only when every visible input is invariant for the entire cached span.
+    still: bool,
     #[cfg(not(target_arch = "wasm32"))]
     spool: Option<spool::Spool>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -69,6 +71,42 @@ fn has_stack(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick) -> bool 
         .filter(|it| it.enabled && it.start <= at && it.end() > at && package_title(it.graphic.as_deref()))
         .nth(1)
         .is_some()
+}
+
+fn fixed_layer(e: &filmcraft_project::EffectInstance) -> bool {
+    !e.is_animated()
+        && !e.params.contains_key("fc_native_mask")
+        && (filmcraft_project::graphic::is_layer(e) || matches!(e.effect.as_str(), "motion" | "opacity" | "time_remap"))
+}
+
+fn fixed_stack(project: &filmcraft_project::Project, q: &filmcraft_project::Sequence, first: i64, end: i64) -> bool {
+    use filmcraft_project::{ItemKind, graphic_design::RollMode};
+    if end <= first || q.multicam.is_some() || !q.caption_tracks.is_empty() {
+        return false;
+    }
+    let start = q.settings.frame_rate.tick_of(first);
+    let last = q.settings.frame_rate.tick_of(end - 1);
+    let mut count = 0;
+    for track in q.video_tracks.iter().filter(|tr| tr.enabled) {
+        if !track.transitions.is_empty() || !track.effects.is_empty() {
+            return false;
+        }
+        for it in track.items.iter().filter(|it| it.enabled && it.start <= last && it.end() > start) {
+            if it.start > start
+                || it.end() <= last
+                || it.multicam.is_some()
+                || it.has_opacity_masks()
+                || !matches!(project.item(it.item).map(|i| &i.kind), Some(ItemKind::Graphic { .. }))
+                || !package_title(it.graphic.as_deref())
+                || it.graphic.as_ref().is_none_or(|m| m.roll.mode != RollMode::Off)
+                || !it.effects.iter().all(fixed_layer)
+            {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    count >= 2
 }
 
 impl Stack {
@@ -135,6 +173,12 @@ impl Stack {
         if let Some(s) = &self.spool {
             return s.count();
         }
+        if self.still
+            && !self.views.is_empty()
+            && let Some(first) = self.first
+        {
+            return (self.end - first.frame) as usize;
+        }
         self.views.len()
     }
     fn on_disk(&self) -> bool {
@@ -166,7 +210,7 @@ impl Stack {
         if let Some(s) = &self.spool {
             return s.unique();
         }
-        self.count()
+        self.views.len()
     }
     pub(crate) fn disk_bytes(&self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
@@ -234,7 +278,8 @@ impl FilmcraftApp {
             if !has_stack(q, self.session.playhead()) {
                 return None;
             }
-            let long = !fits(end - key.frame, w, h, budget);
+            let still = fixed_stack(&self.session.project, q, key.frame, end);
+            let long = !still && !fits(end - key.frame, w, h, budget);
             #[cfg(target_arch = "wasm32")]
             if long {
                 return None;
@@ -254,6 +299,7 @@ impl FilmcraftApp {
             };
             *c = Stack {
                 first: Some(key),
+                still,
                 end,
                 epoch: self.session.document_epoch,
                 progress: Some(Instant::now()),
@@ -348,7 +394,7 @@ impl FilmcraftApp {
             }
         }
         let index = (key.frame - first.frame) as usize;
-        let mut view = c.views.get(index).cloned();
+        let mut view = c.views.get(if c.still { 0 } else { index }).cloned();
         #[cfg(not(target_arch = "wasm32"))]
         if preroll && let Some(s) = &c.spool {
             c.streaming = s.enough(index, self.session.sequence_rate().as_f64());
@@ -426,6 +472,18 @@ mod tests {
         assert!(package_title(Some(&meta)));
     }
 
+    #[test]
+    fn fixed_stacks_exclude_keyed_graphics_and_mask_motion() {
+        use filmcraft_project::{ParamValue, graphic};
+        use filmcraft_time::Tick;
+        let mut layer = graphic::new_text_layer("Demo", Default::default(), 32.);
+        assert!(fixed_layer(&layer));
+        layer.params.get_mut("opacity").unwrap().put_keyframe(Tick(14), ParamValue::Float(75.));
+        assert!(!fixed_layer(&layer));
+        let mut mask = graphic::new_text_layer("Mask", Default::default(), 32.);
+        mask.params.insert("fc_native_mask".into(), filmcraft_project::Param::new(ParamValue::Text("[]".into())));
+        assert!(!fixed_layer(&mask));
+    }
     #[test]
     fn bounded_uhd_storage() {
         assert!(fits(240, 3840, 2160, 7680));

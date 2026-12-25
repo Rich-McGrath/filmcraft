@@ -306,7 +306,8 @@ can use arithmetic on the stored value, a clamped affine function of time
 or a five-argument linear time ramp. Text and parent positions can use
 two-component linear ramps. Ramp times must map exactly to composition
 ticks. A parent fade can scale a static child, or a constant parent can
-scale the child's opacity curve. Simultaneous curves remain unsupported.
+scale the child's opacity curve. Partial recovery also samples simultaneous
+opacity changes.
 A hidden text controller may pass through its stored string. For an
 unresolved uppercase expression, FilmCraft can expose its own Uppercase
 checkbox. It changes the display style and preserves the typed string.
@@ -315,25 +316,47 @@ rules produce native keys without executing scripts. Unsupported expressions
 can still leave a template in text-only mode. The import card's
 `textProjection` field reports which verified text targets have a unique
 visible path, multiple supported instances or a skipped projection. For a
-hidden controller, recovery can follow a single direct source-text reference
+hidden controller, recovery can follow multiple direct source-text references
 by composition and layer. The reader rejects ambiguous references. For a
-shared source, up to 16 paths can be recovered if all can be transformed.
+shared source, recovery supports up to 16 paths. The import reports
+`PartialTextInstances` when only some repeated paths can be placed.
 Text, font, size and fill edits through template controls apply across these
-instances. Their transforms stay independent. A recovered text target can still
+instances. Their transforms stay independent. An editable position offset
+moves repeated or animated text while preserving its authored keys. A recovered text target can still
 lack the original surrounding effects or media.
+
+When a parent transform or keyed time-remap expression cannot be evaluated, partial recovery
+can retain the authored values and keys. The import reports
+`OmittedParentExpression` for this case. Trim boundaries are independent
+of opacity edits and exclude the first frame at the out point. The reader
+supports signed layer offsets, bounded two-dimensional parent chains,
+and bounded time remapping including reversals and freezes. Source
+visibility must map to a single continuous interval. Native animation
+supports separate X and Y scale tracks. Combinations that would shear
+the child are rejected. Simultaneous motion is sampled at frame times
+and authored key boundaries, up to 512 samples per projected layer. Transform tracks can contain hold segments
+and sampled cubic easing. Cubic position paths use an approximate
+arc-length table. Time comparisons with two literal alternatives can
+create steps in scalar and position channels.
 
 Native text and shape layers support closed cubic masks with add, subtract
 and intersect operations, inversion and opacity. Animated paths require
 matching vertex counts and linear interpolation. Mask coordinates currently
 assume the source canvas matches the layer bounds. This assumption still
-needs validation against a mask-bearing original export. Feather, expansion,
-track mattes and arbitrary expressions still need a compatible external
-renderer. A live project with a previously linked render can play that movie
+needs validation against a mask-bearing original export. Uniform feather
+and signed expansion use layer pixels. Partial import can project simple
+rectangular alpha or inverted alpha track mattes from a solid or a filled
+rectangle. Directional feather, luma mattes, unsupported matte sources
+and arbitrary expressions still need a compatible external renderer.
+Unsupported matte sources are omitted from partial text recovery and
+the import warns that content outside the matte may be visible. A live project with a previously linked render can play that movie
 without the renderer while the file stays available. Changing its controls
 requires rendering again.
 
 Full-resolution 4K playback preparation can include stacked native MOGRT
-layers. Unchanged layers share a composed frame in the GPU plan. The cache
+layers. When the entire range contains only unchanged native titles with
+no animated parameters, masks, cuts, transitions or rolls, the preview
+reuses one composited GPU texture. Changes to the document invalidate it. Unchanged layers share a composed frame in the GPU plan. The cache
 retains up to 192 MiB of these frames and up to 384 MiB of layer rasters.
 These limits exclude active render jobs and GPU preview textures.
 

@@ -14,6 +14,9 @@ fn set(layer: &mut EffectInstance, key: &str, value: V) {
 }
 
 fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
+    let window = input.visible_time_range();
+    let width = input.horizontal_scale();
+    let width_keys = input.horizontal_keys().to_vec();
     let pos = Vec2::new(input.position[0], input.position[1]);
     let mut l = match input.content {
         Content::Text { value, face, size, fill, shadow } => {
@@ -44,14 +47,49 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
         _ => return None,
     };
     attach_masks(&mut l, input.masks, clock, duration)?;
+    if let Some((start, end)) = window {
+        visibility(&mut l, start, end, clock, duration)?;
+    }
     set(&mut l, "rotation", V::Float(input.rotation));
     set(&mut l, "opacity", V::Float(input.opacity));
     set(&mut l, "scale", V::Float(input.scale));
+    if let Some(horizontal) = width {
+        set(&mut l, "uniform_scale", V::Bool(false));
+        set(&mut l, "scale_width", V::Float(horizontal));
+        animate(l.params.get_mut("scale_width")?, clock, duration, width_keys.into_iter().map(|(t, v)| (t, V::Float(v))))?;
+    }
     for (name, keys) in [("scale", input.keys), ("opacity", input.opacities), ("rotation", input.rotations)] {
         animate(l.params.get_mut(name)?, clock, duration, keys.into_iter().map(|(t, v)| (t, V::Float(v))))?;
     }
     animate(l.params.get_mut("position")?, clock, duration, input.positions.into_iter().map(|(t, [x, y])| (t, V::Vec2(Vec2::new(x, y)))))?;
     Some(l)
+}
+
+// The gate is separate from opacity so edits cannot extend a trimmed layer.
+fn visibility(layer: &mut EffectInstance, start: i32, end: i32, clock: (u64, u64), duration: Tick) -> Option<()> {
+    if start >= end || clock.0 == 0 || clock.1 == 0 || duration <= Tick::ZERO {
+        return None;
+    }
+    let at = |unit| {
+        let scaled = (i128::from(unit) * i128::from(TICKS_PER_SECOND)).checked_mul(i128::from(clock.0))?;
+        let div = i128::from(clock.1);
+        i64::try_from(scaled.div_euclid(div) + i128::from(scaled.rem_euclid(div) != 0)).ok()
+    };
+    let (first, last) = (at(start)?.clamp(0, duration.0), at(end)?.clamp(0, duration.0));
+    if first == 0 && last == duration.0 {
+        return Some(());
+    }
+    let mut gate = Param::new(V::Float(0.));
+    if first < last {
+        if first > 0 {
+            gate.put_keyframe(Tick(first - 1), V::Float(0.));
+        }
+        gate.put_keyframe(Tick(first), V::Float(1.));
+        gate.put_keyframe(Tick(last - 1), V::Float(1.));
+        gate.put_keyframe(Tick(last), V::Float(0.));
+    }
+    layer.params.insert("fc_native_visibility".into(), gate);
+    Some(())
 }
 
 /// Convert the same rational clock as layer animation. Preserve the first
@@ -75,7 +113,7 @@ fn attach_masks(layer: &mut EffectInstance, masks: Vec<craft_mogrt::composition:
                 return None;
             }
             prev = Some(tick);
-            keys.push(serde_json::json!({"tick":tick,"vertices":vertices,"opacity":m.opacity}));
+            keys.push(serde_json::json!({"tick":tick,"vertices":vertices,"opacity":m.opacity,"feather":m.feather,"expansion":m.expansion}));
             if tick >= duration.0 {
                 break;
             }
@@ -325,6 +363,8 @@ pub(super) fn partial_text(
     canvas: [u32; 2],
 ) -> Option<(NativeGraphic, usize)> {
     let (mut graphic, _) = styled_text(source, styles, id, duration, canvas).or_else(|| titles(source, id, duration, canvas))?;
+    let missing_matte = comp.layers.iter().any(|l| l.omitted_matte());
+    let missing_animation = comp.layers.iter().any(|l| l.omitted_animation());
     let mut instances = std::collections::HashMap::new();
     for l in &comp.layers {
         *instances.entry((l.composition, l.id)).or_insert(0usize) += 1;
@@ -358,6 +398,14 @@ pub(super) fn partial_text(
             continue;
         };
         let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
+        if repeated || native.params.get("position")?.is_animated() {
+            // A generated delta translates all copies without replacing authored keys.
+            set(&mut native, "fc_native_offset", V::Vec2(Vec2::new(0., 0.)));
+            for c in template.controls.iter_mut().filter(|c| c.layer == uid && c.param == "position") {
+                c.param = "fc_native_offset".into();
+                c.name.push_str(" offset");
+            }
+        }
         if repeated {
             if instances[&key] > 16 {
                 return None;
@@ -365,7 +413,6 @@ pub(super) fn partial_text(
             // One source can appear under several different parent transforms.
             // Keep those transforms independent, with a common text/style edit.
             set(&mut native, "fc_text_instance", V::Text(format!("{}:{}", key.0, key.1)));
-            template.controls.retain(|c| c.layer != uid || c.param != "position");
             if order.contains(&uid) {
                 native.params.insert("text".into(), layer.params.get("text")?.clone());
                 template.layers.push(native);
@@ -376,10 +423,6 @@ pub(super) fn partial_text(
         }
         native.params.insert("text".into(), layer.params.remove("text")?);
         layer.params = native.params;
-        if layer.params.get("position")?.is_animated() {
-            // A scalar position edit would erase the imported motion.
-            template.controls.retain(|c| c.layer != uid || c.param != "position");
-        }
         // A slider on a different composition can reuse the same layer ID.
         // Only the reader's exact target permits binding it to this layer.
         for item in source.items.iter().filter(|i| !i.hidden) {
@@ -411,6 +454,12 @@ pub(super) fn partial_text(
         "Text only. Recovered motion or placement for {count} of {} text layers. Unsupported animation, masks, effects and media are omitted.",
         template.layers.len()
     )];
+    if missing_matte {
+        graphic.warnings.push("A track matte could not be rendered. Some content may be visible outside the original boundary.".into());
+    }
+    if missing_animation {
+        graphic.warnings.push("Only supported animation channels were imported.".into());
+    }
     Some((graphic, count))
 }
 
