@@ -15,6 +15,7 @@ use super::{LibraryEntry, entry_json, library_changed, thumbnail_dimensions, use
 use crate::{EngineError, Result, Session};
 
 mod fit;
+mod identity;
 pub(super) mod mapping;
 pub(super) mod stage;
 
@@ -35,6 +36,7 @@ pub(super) struct Package {
     pub(super) warnings: Vec<String>,
     omitted: u32,
     panel_bindings: Option<(usize, usize)>,
+    text_targets: Value,
 }
 
 fn item_json(item: &Item) -> Value {
@@ -127,6 +129,7 @@ impl Package {
             "duration": duration.map(|d| d.0), "seconds": duration.map(|d| d.seconds()),
             "thumbnail": self.poster.is_some(), "partial": entry.browse_only() || !self.warnings.is_empty() || !self.issues.is_empty() || self.omitted != 0,
             "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,
+            "textTargets": self.text_targets,
             "panelBindings": self.panel_bindings.map(|(text,other)|json!({"text":text,"other":other})),
             "layers":t.layers.len(), "fonts":self.fonts, "effects":self.effects, "warnings": self.warnings,
             "placementControls":t.controls.iter().map(super::control_json).collect::<Vec<_>>(),
@@ -275,6 +278,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     } else {
         None
     };
+    let mut text_targets = json!({});
     let (template, warnings) = if let Some(v) = live {
         issues.push(if premiere { "PremiereRender" } else { "AfterEffectsRender" }.into());
         (v.template, v.warnings)
@@ -287,6 +291,12 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         }
         if placements > 0 {
             issues.push("StaticTextPlacement".into());
+        }
+        if panel_bindings.is_some_and(|(n, _)| n > 0) {
+            text_targets = identity::attach(&mut recovered.template, &craft_mogrt::composition::verified_text_targets(&report));
+            if text_targets.as_object().is_some_and(|m| !m.is_empty()) {
+                issues.push("VerifiedTextTargets".into());
+            }
         }
         issues.push("RecoveredTextOnly".into());
         (recovered.template, recovered.warnings)
@@ -324,6 +334,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     }
     let package = Package {
         panel_bindings,
+        text_targets,
         embedded_fonts,
         poster,
         author_app,

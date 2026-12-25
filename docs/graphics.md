@@ -352,6 +352,14 @@ when a layer cannot be projected. Generated controls and the approximate
 group offset do not count as author bindings. Check `placementControls` for
 the actual controls on the clip.
 
+For recovered titles, `textTargets` maps a published control ID to its
+verified composition ID, source text layer ID and FilmCraft layer UID. This
+keeps the same identity when the panel order changes. FilmCraft rejects
+ambiguous destinations and keeps ordinary local UIDs when the combined
+identifier cannot be represented exactly by a JSON client. An author can
+use a hidden text layer as a controller. Recovering that link does not
+reproduce the expressions, masks or effects that use its value.
+
 Missing masks, effects, timing or media can change the result significantly.
 
 Other unsupported packages remain **Browse only**. No preview
