@@ -92,6 +92,10 @@ fn item_json(item: &Item) -> Value {
 
 impl Package {
     pub(super) fn adjust_title(&mut self, t: &mut GraphicsTemplate) {
+        if self.issues.iter().any(|v| v == "RecoveredTypography") && fit::separate_titles(t).is_some() {
+            self.issues.push("EstimatedTextLayout".into());
+            self.warnings.push("Overlapping text was fitted into separate rows. Original positions are unavailable.".into());
+        }
         if self.issues.iter().any(|v| v == "RecoveredTextOnly")
             && !self.issues.iter().any(|v| matches!(v.as_str(), "StaticTextPlacement" | "RecoveredTextTracks" | "RecoveredTypography"))
             && fit::fit(t, self).is_some()
