@@ -257,10 +257,24 @@ For a readable package, the library keeps the original bytes under a content dig
 Installing identical bytes twice keeps one copy. Packages with matching display names
 and different contents have distinct IDs. Browse uses the package poster, name and
 duration. A **Browse only** label means placement is unsupported. The install and list
-results expose `partial`, `canApply`, `issues` and `omitted`. Unknown dimensions or
+results expose `partial`, `canApply`, `issues`, `omitted` and `renderMode`. Unknown dimensions or
 durations are null. The poster is never used as a timeline frame.
 
-A **Partial** label identifies supported static Premiere graphics with limited styling.
+Check `renderMode` before placing a package.
+
+| Value | What happens on placement |
+|---|---|
+| `native` | FilmCraft draws editable layers. Styling may differ. |
+| `premiere` | The configured Premiere Pro renderer supplies a linked movie. |
+| `afterEffects` | The configured After Effects renderer supplies a linked movie. |
+| `textOnly` | FilmCraft recovers editable text without original animation, effects or media. |
+| `browseOnly` | The package stays in the library. It cannot be placed. |
+
+A build without a configured Adobe renderer uses only the native, text-only
+and browse-only paths. A poster, a successful control edit or a full playback
+frame count alone cannot establish agreement with the original design.
+
+A **Partial** label identifies supported native graphics with limited styling.
 Apply or drag to place a graphic, then use Edit or the Properties panel to edit the
 native layers. A single unambiguous text control keeps its author ID. Text size and
 fill use defaults, fonts may be substituted, and unsupported styling such as strokes
@@ -277,11 +291,14 @@ FilmCraft reads API 2.3 and tries compatible layouts in 1.x and 2.0 through 2.2.
 It supports single-style point text, optional Drop Shadow, simple stroked rectangles
 and linear keys for position, scale, rotation and opacity. Full-length nested
 compositions can use static translation and uniform scale on the same clock.
+A linear parent scale can animate a child whose own scale and position are
+static. The child's position follows the parent's anchor. Concurrent parent
+and child scaling can produce nonlinear motion and is excluded.
 Each author control must resolve to a specific composition, layer and property.
 Text controls may expose font, size, faux bold and faux italic. A slider may bind
 to static rotation or opacity.
 
-If a legacy After Effects composition cannot convert, a **Text only** badge
+If a legacy composition cannot convert, a **Text only** badge
 means FilmCraft can recover visible text fields as independent, centred titles.
 These static titles have native font, size, position and fill controls. The original
 layout, media, effects and animation are lost. Check `placementControls` for the
