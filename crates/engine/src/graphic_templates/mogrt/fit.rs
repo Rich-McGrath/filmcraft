@@ -355,6 +355,108 @@ pub(super) fn separate_instances(t: &mut GraphicsTemplate) -> Option<()> {
     Some(())
 }
 
+// Readability fallback for two repeated title groups with estimated mattes.
+// A single, fully visible representative per group must stay in the frame
+// while its other instances remain clipped. Do not move verified layouts.
+type ProjectedRow = ([f64; 4], usize);
+fn displaced_rows(t: &GraphicsTemplate) -> Option<[ProjectedRow; 2]> {
+    use filmcraft_render::graphic_clip::{graphic_specs, text_ink_bounds};
+    let [w, h] = t.canvas;
+    let (cw, ch) = (f64::from(w), f64::from(h));
+    let mut groups = std::collections::BTreeMap::new();
+    for (i, layer) in t.layers.iter().enumerate().filter(|(_, l)| l.effect == graphic::TEXT_LAYER) {
+        let V::Text(key) = &layer.params.get("fc_text_instance")?.value else { return None };
+        if key.is_empty()
+            || !layer.params.get("position")?.is_animated()
+            || !layer.params.contains_key("fc_native_mask")
+            || !matches!(layer.params.get("fc_fit_text_matte")?.value, V::Bool(true))
+        {
+            return None;
+        }
+        groups.entry(key).or_insert_with(Vec::new).push(i);
+    }
+    if groups.len() != 2 || groups.values().any(|g| g.len() < 2) {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let snapshots = [7, 8, 9].map(|n| graphic_specs(&t.layers, Tick(t.duration.0 / 16 * n), (w, h)));
+    for indices in groups.into_values() {
+        let mut chosen = None;
+        for (j, specs) in snapshots.iter().enumerate() {
+            let mut visible = None;
+            for &i in &indices {
+                let s = specs.get(i)?;
+                let bounds @ [x, y, r, b] = text_ink_bounds(s)?;
+                if s.enabled && s.transform.opacity > 0. && x >= 0. && y >= 0. && r <= cw && b <= ch {
+                    if visible.replace(i).is_some() {
+                        return None;
+                    }
+                    if j == 1 {
+                        rows.push((bounds, i));
+                    }
+                }
+            }
+            let i = visible?;
+            if chosen.replace(i).is_some_and(|prev| prev != i) {
+                return None;
+            }
+        }
+    }
+    rows.sort_by(|a, b| (a.0[3] - a.0[1]).total_cmp(&(b.0[3] - b.0[1])));
+    rows.try_into().ok()
+}
+
+pub(super) fn projected_rows(t: &mut GraphicsTemplate) -> Option<()> {
+    use filmcraft_geom::Vec2;
+    use filmcraft_project::gtemplate::{ControlKind, TemplateControl, layer_uid};
+    if t.duration.0 < 16
+        || t.layers.len() > 32
+        || !t.layers.iter().any(|l| l.params.contains_key("fc_width_curve"))
+        || t.layers.iter().any(|l| l.params.contains_key("fc_center_rows"))
+    {
+        return None;
+    }
+    let rows = displaced_rows(t)?;
+    let [w, h] = t.canvas.map(f64::from);
+    let [(small, _), (large, _)] = rows;
+    let heights = [small[3] - small[1], large[3] - large[1]];
+    let side_gap = (small[0] - large[2]).max(large[0] - small[2]);
+    let center = (large[0] + large[2]) * 0.5;
+    // Require one central heading and one substantially smaller, detached
+    // line in the outer quarter. Preserve normal adjacent rows and columns.
+    if heights[0] >= heights[1] * 0.75 || side_gap <= 0. || (center - w * 0.5).abs() > w * 0.25 || ((small[0] + small[2]) * 0.5 - w * 0.5).abs() <= w * 0.25 {
+        return None;
+    }
+    let height = heights[0] + heights[1] + h * 0.025;
+    if height > h * 0.9 {
+        return None;
+    }
+    let mut next = t.clone();
+    let mut top = (h - height) * 0.5;
+    // Correct only the two measured instances. Translating a clipped
+    // sibling by the same delta could expose it inside the frame.
+    for ([x, y, r, b], i) in rows {
+        let delta = Vec2::new((w - x - r) * 0.5, top - y);
+        top += b - y + h * 0.025;
+        next.layers[i].params.insert("fc_row_shift".into(), Param::new(V::Vec2(delta)));
+    }
+    let carrier = &mut next.layers[rows[0].1];
+    carrier.params.insert("fc_center_rows".into(), Param::new(V::Bool(true)));
+    carrier.params.insert("fc_rows_canvas".into(), Param::new(V::Vec2(Vec2::new(w, h))));
+    next.controls.push(TemplateControl {
+        id: "filmcraft.centerRows".into(),
+        name: "Center title rows".into(),
+        kind: ControlKind::Checkbox,
+        layer: layer_uid(carrier),
+        param: "fc_center_rows".into(),
+        min: None,
+        max: None,
+    });
+    next.validate().ok()?;
+    *t = next;
+    Some(())
+}
+
 // A lost matte can expose the edge of an otherwise hidden duplicate.
 // Only omit a persistently clipped copy when its sibling remains entirely
 // in frame at every sampled point in the central half of the timeline.
@@ -427,6 +529,58 @@ pub(super) fn clipped_copies(t: &mut GraphicsTemplate) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn estimated_centering_is_reversible_and_scales_with_the_canvas() {
+        use filmcraft_geom::Vec2;
+        use filmcraft_render::graphic_clip::{graphic_specs, text_ink_bounds};
+        let Some(bytes) = crate::graphic_templates::tests::local_template("01-lower-third.mogrt") else { return };
+        let source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+        let mut t = super::super::mapping::titles(&source, "sample", Tick(800), [800, 400]).unwrap().0.template;
+        t.layers = vec![t.layers[0].clone(); 4];
+        filmcraft_project::gtemplate::ensure_uids(&mut t.layers);
+        for (i, l) in t.layers.iter_mut().enumerate() {
+            let main = i % 2 == 0;
+            let x = if i >= 2 {
+                1200.
+            } else if main {
+                400.
+            } else {
+                700.
+            };
+            for (key, value) in [
+                ("text", V::Text("Ink".into())),
+                ("align", V::Choice(1)),
+                ("size", V::Float(if main { 64. } else { 24. })),
+                ("fc_native_mask", V::Text("[]".into())),
+                ("fc_text_instance", V::Text((i % 2).to_string())),
+                ("fc_fit_text_matte", V::Bool(true)),
+                ("fc_width_curve", V::Text(serde_json::to_string(&[1.; 17]).unwrap())),
+            ] {
+                l.params.insert(key.into(), Param::new(value));
+            }
+            let pos = l.params.get_mut("position").unwrap();
+            pos.put_keyframe(Tick(0), V::Vec2(Vec2::new(x - 10., 250.)));
+            pos.put_keyframe(Tick(800), V::Vec2(Vec2::new(x + 10., 250.)));
+        }
+        let before = graphic_specs(&t.layers, Tick(400), (800, 400));
+        let mut fixed = t.clone();
+        fixed.layers[1].params.remove("fc_fit_text_matte");
+        assert!(projected_rows(&mut fixed).is_none());
+        projected_rows(&mut t).unwrap();
+        assert!(t.layers[2..].iter().all(|l| !l.params.contains_key("fc_row_shift")));
+        assert!(projected_rows(&mut t).is_none());
+        for (w, h) in [(800, 400), (1600, 800)] {
+            let (layers, _) = t.instantiate((w, h));
+            let specs = graphic_specs(&layers, Tick(400), (w, h));
+            let [x, y, r, _] = text_ink_bounds(&specs[0]).unwrap();
+            let [u, _, v, b] = text_ink_bounds(&specs[1]).unwrap();
+            assert!(b < y && (x + r - f64::from(w)).abs() < 1. && (u + v - f64::from(w)).abs() < 1.);
+        }
+        t.layers[1].params.get_mut("fc_center_rows").unwrap().value = V::Bool(false);
+        let after = graphic_specs(&t.layers, Tick(400), (800, 400));
+        assert!(before.iter().zip(&after).all(|(a, b)| a.transform.position == b.transform.position));
+    }
+
     #[test]
     fn incomplete_matte_copies_require_a_visible_animated_sibling() {
         use filmcraft_geom::Vec2;

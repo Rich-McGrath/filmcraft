@@ -474,6 +474,25 @@ glow falloff can differ. A published color can drive multiple fills and glow
 endpoints when they share a verified source. Converted colors without a direct
 binding remain sampled at import.
 
+For animated groups with a recovered width curve and estimated mattes,
+FilmCraft checks for two separated rows of repeated text. If each group has a
+single consistent on-canvas copy at the middle samples and the smaller row
+is detached near the edge, **Center title rows** adjusts those two copies.
+This is an estimate based on glyph bounds. Turn it off to see the imported
+positions. Edits to position remain relative to the original animation.
+
+When the glow palette is unavailable but the effect and numeric settings are
+present, **Use text color for unresolved glow** draws an approximate halo with
+the current text fill. Turning this off omits those halos. An unresolved
+radius formula can fall back to its stored value. Some closed vector shapes
+use recovered path keyframes as their outlines. Unresolved foreground opacity
+can prevent a shape from being drawn.
+
+In plain native graphics stacks, the preview planner can skip lower clips
+when the upper graphic covers the entire output with fully opaque pixels.
+A partial edge, reduced opacity, a transition or a non-normal clip blend
+preserves the underlying composition.
+
 A private native build can set `FILMCRAFT_POINT_CACHE` at compile time to the
 local FilmCraft renderer data folder. It reads only a bounded point map at
 `Installed/<package digest>/points.json` for a matching package. It does not

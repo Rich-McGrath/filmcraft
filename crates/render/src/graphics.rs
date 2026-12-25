@@ -27,11 +27,18 @@ pub fn premul_linear(c: [f32; 4]) -> [f32; 4] {
 
 /// Blend two sRGB straight colours in linear light, then premultiply. `t` is 0 at `start`.
 pub fn premul_linear_lerp(start: [f32; 4], end: [f32; 4], t: f32) -> [f32; 4] {
-    let t = t.clamp(0.0, 1.0);
+    linear_ramp(start, end)(t)
+}
+
+/// Convert the fixed endpoints once per gradient instead of once per pixel.
+pub(crate) fn linear_ramp(start: [f32; 4], end: [f32; 4]) -> impl Fn(f32) -> [f32; 4] {
     let s = [srgb_to_linear(start[0]), srgb_to_linear(start[1]), srgb_to_linear(start[2]), start[3].clamp(0.0, 1.0)];
     let e = [srgb_to_linear(end[0]), srgb_to_linear(end[1]), srgb_to_linear(end[2]), end[3].clamp(0.0, 1.0)];
-    let a = s[3] * (1.0 - t) + e[3] * t;
-    [(s[0] * (1.0 - t) + e[0] * t) * a, (s[1] * (1.0 - t) + e[1] * t) * a, (s[2] * (1.0 - t) + e[2] * t) * a, a]
+    move |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        let a = s[3] * (1.0 - t) + e[3] * t;
+        [(s[0] * (1.0 - t) + e[0] * t) * a, (s[1] * (1.0 - t) + e[1] * t) * a, (s[2] * (1.0 - t) + e[2] * t) * a, a]
+    }
 }
 
 /// Composite `color` (premultiplied linear) through coverage `m` placed at (`x0`, `y0`), scaled by

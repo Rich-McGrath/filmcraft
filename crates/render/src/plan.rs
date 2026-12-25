@@ -407,9 +407,70 @@ fn push_adjustment(sc: Scene, item: &TrackItem, out: &mut PlanStack) {
 
 /// Push the layers of every video track of the scene's sequence at its time, bottom track first
 /// (the sequence must be [`layered_at`] that time).
+// For a stack of plain native graphics, build from the front until an
+// actual full-frame opaque result makes the remaining tracks invisible.
+// Never infer opacity from template metadata, bounds or the previous frame.
+fn covers_output(layer: &PlanLayer, w: usize, h: usize) -> bool {
+    if layer.opacity != 1.
+        || layer.blend != Blend::Normal
+        || layer.fx.is_some()
+        || layer.matrix != Affine::IDENTITY
+        || (layer.frame.width as usize, layer.frame.height as usize) != (w, h)
+    {
+        return false;
+    }
+    let filmcraft_frame::PixelData::RgbaF32(px) = &layer.frame.data else { return false };
+    px.len() == w * h * 4 && px.as_chunks::<4>().0.iter().all(|p| p[3] == 1.)
+}
+
+fn native_stack(sc: Scene, w: usize, h: usize) -> Option<Vec<PlanLayer>> {
+    if sc.nest != 0 || sc.seq.video_tracks.len() < 2 {
+        return None;
+    }
+    let mut items = Vec::new();
+    for track in sc.seq.video_tracks.iter().filter(|v| v.enabled) {
+        if !track.effects.is_empty() || track.transitions.iter().any(|x| x.range().contains(sc.t)) {
+            return None;
+        }
+        let Some(item) = track.item_at(sc.t).filter(|i| i.enabled) else { continue };
+        if item.has_standard_effects()
+            || item.has_opacity_masks()
+            || is_adjustment(sc.project, item)
+            || !matches!(sc.project.item(item.item)?.kind, ItemKind::Graphic { .. })
+            || items.len() >= 16
+        {
+            return None;
+        }
+        items.push(item);
+    }
+    if items.len() < 2 || !items.last()?.effects.iter().any(|e| e.params.contains_key("fc_gradient_radius")) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for item in items.into_iter().rev() {
+        let mut one = PlanStack::default();
+        push_item(sc, item, 1., None, &mut one);
+        let mut plan = one.into_layers(w, h)?;
+        let full = matches!(plan.as_slice(),[layer] if covers_output(layer,w,h));
+        plan.reverse();
+        out.extend(plan);
+        if full {
+            break;
+        }
+    }
+    out.reverse();
+    Some(out)
+}
+
 fn push_tracks(sc: Scene, layers: &mut PlanStack) {
     let Scene { project, seq, t, opts, .. } = sc;
     let (w, h) = output_size(seq, opts.scale);
+    if let Some(stack) = native_stack(sc, w, h) {
+        for layer in stack {
+            layers.push(layer);
+        }
+        return;
+    }
     for tr in &seq.video_tracks {
         if layers.exhausted {
             return;
@@ -816,6 +877,27 @@ fn execute_layers(canvas: &mut crate::Image, layers: &[PlanLayer]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn culling_requires_every_output_pixel_to_be_opaque() {
+        let make = |alpha| {
+            let mut px = vec![1.; 16];
+            px[15] = alpha;
+            PlanLayer::new(Arc::new(VideoFrame::rgba_f32(2, 2, px)), Affine::IDENTITY, 1., Blend::Normal)
+        };
+        let mut full = make(1.);
+        assert!(covers_output(&full, 2, 2));
+        assert!(!covers_output(&full, 3, 2));
+        assert!(!covers_output(&make(0.99999), 2, 2));
+        full.opacity = 0.99;
+        assert!(!covers_output(&full, 2, 2));
+        full.opacity = 1.;
+        full.matrix = Affine::translate(0.01, 0.);
+        assert!(!covers_output(&full, 2, 2));
+        full.matrix = Affine::IDENTITY;
+        full.blend = Blend::Dissolve;
+        assert!(!covers_output(&full, 2, 2));
+    }
 
     #[test]
     fn quarter_turns_place_a_frame_as_rotated_turns_it() {
