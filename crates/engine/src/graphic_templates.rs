@@ -307,7 +307,13 @@ fn control_value(it: &TrackItem, c: &TemplateControl, mt: Tick) -> Value {
             json!({"family": t, "style": style})
         }
         ParamValue::Text(t) => json!(t),
-        ParamValue::Color(c) => json!(filmcraft_color::to_hex(c)),
+        ParamValue::Color(mut rgba) => {
+            // Live control transport and existing FilmCraft templates use RGB.
+            if c.param.starts_with("fc_live_") || it.graphic.as_ref().and_then(|g| g.template.as_ref()).is_none_or(|link| !link.id.starts_with("mogrt:")) {
+                rgba[3] = 1.;
+            }
+            json!(filmcraft_color::to_hex(rgba))
+        }
         ParamValue::Vec2(v) => json!([v.x, v.y]),
         ParamValue::Bool(b) => json!(b),
         ParamValue::Float(f) => json!(f),
