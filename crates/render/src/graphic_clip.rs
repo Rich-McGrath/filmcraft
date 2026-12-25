@@ -25,6 +25,7 @@ use crate::image::Image;
 
 mod embedded;
 mod group;
+mod native_mask;
 pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
 
 /// f64 affine → the text crate's f32 transform.
@@ -417,6 +418,10 @@ fn paint_mixed_gradient(input: MixedGradient<'_>) {
 
 /// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
 pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
+    raster_masked(spec, m, cw, ch, &[])
+}
+
+fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample]) -> Option<LayerRaster> {
     if !spec.enabled || spec.transform.opacity <= 0.0 {
         return None;
     }
@@ -480,6 +485,8 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
     if w * h > 64 << 20 {
         return None;
     }
+    let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, m, (x0, y0), w, h)?) };
+    let mut under = None;
     let mut cover = Mask::new(w, h);
     if let Some(l) = &text {
         render::draw(l, m, &mut cover, (x0, y0));
@@ -505,12 +512,21 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
         if let Some((bm, _)) = &bg {
             u.max_with(bm);
         }
+        if let Some(alpha) = &clip {
+            for (a, b) in u.a.iter_mut().zip(&alpha.a) {
+                *a *= b;
+            }
+        }
         if sh.size > 0.0 {
             u = mask::stroke(&u, sh.size * s, StrokeKind::Outer);
         }
         let u = mask::offset(&u, shadow_dev.0.round() as i32, shadow_dev.1.round() as i32);
         let u = mask::blur(&u, sh.blur * s / 3.0);
-        over_mask(&mut px, &u, premul_linear(sh.color));
+        if clip.is_some() && !sh.only {
+            under = Some((u, premul_linear(sh.color)));
+        } else {
+            over_mask(&mut px, &u, premul_linear(sh.color));
+        }
         if sh.only {
             let opacity = spec.transform.opacity;
             if opacity < 1.0 {
@@ -556,6 +572,9 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
     for stroke in strokes.iter().rev() {
         stroke_cover.visit(stroke, |k| !outer(k), |sm, style| over_mask(&mut px, sm, premul_linear(style.color)));
     }
+    if let Some(alpha) = clip {
+        native_mask::finish(&mut px, &alpha, under);
+    }
     let op = spec.transform.opacity;
     if op < 1.0 {
         px.iter_mut().for_each(|v| *v *= op);
@@ -572,7 +591,12 @@ fn raster_cache() -> &'static Cache {
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
+    cached(spec, m, cw, ch, &[])
+}
+
+fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample]) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
+    masks.hash(&mut hs);
     filmcraft_text::fonts::generation().hash(&mut hs);
     filmcraft_text::fonts::PrivateFonts::cache_key().hash(&mut hs);
     format!("{spec:?}").hash(&mut hs);
@@ -585,7 +609,7 @@ pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) ->
         e.0 = now;
         return e.1.clone();
     }
-    let r = raster_layer(spec, m, cw, ch).map(Arc::new);
+    let r = raster_masked(spec, m, cw, ch, masks).map(Arc::new);
     let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
     // Bound retained pixels too. A single UHD RGBA-f32 image can use 127 MiB.
     const BUDGET: usize = 384 << 20;
@@ -719,9 +743,17 @@ fn content_bounds(specs: &[LayerSpec]) -> Option<[f64; 4]> {
 /// layers (their `enabled` is false).
 pub fn item_layer_specs(item: &TrackItem, mt: Tick, canvas: (u32, u32)) -> Vec<(usize, LayerSpec)> {
     let (t, u, d) = graphic_time(item, mt);
+    let (idx, mut specs) = indexed_specs(&item.effects, t, canvas);
+    if let Some(meta) = item.graphic.as_deref() {
+        apply_roll(meta, &mut specs, u, d, canvas);
+    }
+    idx.into_iter().zip(specs).collect()
+}
+
+fn indexed_specs(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> (Vec<usize>, Vec<LayerSpec>) {
     let mut idx = Vec::new();
     let mut specs = Vec::new();
-    for (i, e) in item.effects.iter().enumerate() {
+    for (i, e) in effects.iter().enumerate() {
         if filmcraft_project::graphic::is_layer(e)
             && let Some(s) = eval_layer(e, t, canvas)
         {
@@ -730,11 +762,8 @@ pub fn item_layer_specs(item: &TrackItem, mt: Tick, canvas: (u32, u32)) -> Vec<(
         }
     }
     apply_pins(&mut specs, canvas);
-    group::translate(&item.effects, t, canvas, &mut specs);
-    if let Some(meta) = item.graphic.as_deref() {
-        apply_roll(meta, &mut specs, u, d, canvas);
-    }
-    idx.into_iter().zip(specs).collect()
+    group::translate(effects, t, canvas, &mut specs);
+    (idx, specs)
 }
 
 /// Move every layer by the roll / crawl offset at clip time `u` of a clip `d` long.
@@ -752,19 +781,19 @@ pub fn apply_roll(meta: &GraphicMeta, specs: &mut [LayerSpec], u: Tick, d: Tick,
 /// Draw all layers of a graphic clip at media time `mt` onto `out`; `m` maps graphic canvas
 /// pixels to `out` pixels.
 pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
-    let specs: Vec<LayerSpec> = item_layer_specs(item, mt, canvas).into_iter().map(|(_, s)| s).collect();
-    draw_specs(&specs, m, out);
+    let t = graphic_time(item, mt).0;
+    for (index, spec) in item_layer_specs(item, mt, canvas) {
+        if let Some(r) = layer_at(&item.effects[index], t, &spec, m, out.w, out.h) {
+            composite_raster(out, &r, 0, 0);
+        }
+    }
 }
 
 /// Draw a graphic's layers (an effect list, without clip settings) at time `t` onto `out`.
 pub fn render_graphic_layers(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
-    draw_specs(&graphic_specs(effects, t, canvas), m, out);
-}
-
-fn draw_specs(specs: &[LayerSpec], m: &Affine, out: &mut Image) {
-    for spec in specs {
-        let lm = xform(&m.then_apply(&layer_matrix(spec)));
-        if let Some(r) = raster_layer_cached(spec, &lm, out.w, out.h) {
+    let (idx, specs) = indexed_specs(effects, t, canvas);
+    for (i, spec) in idx.into_iter().zip(specs) {
+        if let Some(r) = layer_at(&effects[i], t, &spec, m, out.w, out.h) {
             composite_raster(out, &r, 0, 0);
         }
     }
@@ -789,7 +818,13 @@ pub(crate) fn plan_graphic(
 }
 
 fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
-    item_layer_specs(item, mt, canvas).iter().filter_map(|(_, spec)| raster_layer_cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h)).collect()
+    let t = graphic_time(item, mt).0;
+    item_layer_specs(item, mt, canvas).iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h)).collect()
+}
+
+fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
+    let masks = native_mask::at(effect, t)?;
+    cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks)
 }
 
 fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {
