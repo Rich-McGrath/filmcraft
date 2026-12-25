@@ -207,7 +207,10 @@ pub(super) fn separate_instances(t: &mut GraphicsTemplate) -> Option<()> {
     let mut boxes = vec![[f64::MAX, f64::MAX, f64::MIN, f64::MIN]; order.len()];
     let mut groups = Vec::new();
     for (e, s) in t.layers.iter().zip(&specs) {
-        if e.effect != graphic::TEXT_LAYER || e.params.contains_key("fc_native_mask") {
+        // The estimated plates are in layer coordinates. Moving the whole
+        // instance translates them with the text and preserves their keys.
+        let fixed_mask = e.params.contains_key("fc_native_mask") && !matches!(e.params.get("fc_estimated_group_matte").map(|p| &p.value), Some(V::Bool(true)));
+        if e.effect != graphic::TEXT_LAYER || fixed_mask {
             return None;
         }
         let pos = e.params.get("position")?;
@@ -407,6 +410,13 @@ mod tests {
         pos.put_keyframe(Tick::ZERO, V::Vec2(filmcraft_geom::Vec2::new(400., 200.)));
         pos.put_keyframe(Tick(5), V::Vec2(filmcraft_geom::Vec2::new(450., 240.)));
         assert!(separate_instances(&mut animated).is_none());
+        for layer in &mut t.layers {
+            layer.params.insert("fc_native_mask".into(), Param::new(V::Text("[]".into())));
+        }
+        assert!(separate_instances(&mut t).is_none());
+        for layer in &mut t.layers {
+            layer.params.insert("fc_estimated_group_matte".into(), Param::new(V::Bool(true)));
+        }
         t.layers.push(t.layers[0].clone());
         filmcraft_project::gtemplate::ensure_uids(&mut t.layers);
         separate_instances(&mut t).unwrap();

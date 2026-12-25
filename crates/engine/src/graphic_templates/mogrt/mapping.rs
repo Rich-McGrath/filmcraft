@@ -403,6 +403,8 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     "channels":omissions,
     "formulas":projections,
     "masks":layers.iter().map(|l|l.masks.len()).sum::<usize>(),
+    "invertedPlates":layers.iter().flat_map(|l|&l.masks).filter(|m|m.mode=="subtract").count(),
+    "estimatedGroups":layers.iter().filter(|l|l.masks.len()>1 && l.matte_omissions().contains(&"approximate_matte_bounds")).count(),
     "maskTracks":layers.iter().flat_map(|l|&l.masks).filter(|m|m.keys.len()>1).count(),
     "positionTracks":layers.iter().filter(|l|l.positions.len()>1).count(),
     "scaleTracks":layers.iter().filter(|l|l.keys.len()>1||l.horizontal_keys().len()>1).count(),
@@ -460,6 +462,7 @@ pub(super) fn partial_text(
         }
         let key = (input.composition, input.id);
         let matte_lost = input.omitted_matte();
+        let estimated_group = input.masks.len() > 1 && input.matte_omissions().contains(&"approximate_matte_bounds");
         let text_matte = input.masks.len() == 1 && input.matte_omissions().iter().any(|x| matches!(*x, "matte_parent_text" | "size_expression"));
         let fixed_rotation = input.rotations.is_empty();
         let fixed_opacity = input.opacities.is_empty();
@@ -470,6 +473,9 @@ pub(super) fn partial_text(
             }
             continue;
         };
+        if estimated_group {
+            set(&mut native, "fc_estimated_group_matte", V::Bool(true));
+        }
         if text_matte {
             set(&mut native, "fc_fit_text_matte", V::Bool(true));
         }
