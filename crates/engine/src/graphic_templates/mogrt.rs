@@ -101,6 +101,12 @@ impl Package {
             );
         }
         if self.issues.iter().any(|v| v == "OmittedParentExpression") && fit::separate_instances(t).is_some() {
+            if t.layers.iter().any(|l| l.params.contains_key("fc_fitted_width")) {
+                self.issues.push("EstimatedSiblingWidth".into());
+                self.warnings.push(
+                    "FilmCraft estimated a missing width formula from the other text line. Text edits can refit the wider line within a limited range.".into(),
+                );
+            }
             self.issues.push("EstimatedTextLayout".into());
             self.warnings.push("Recovered title groups overlap without their expressions. FilmCraft estimated separate rows for readability.".into());
         }
@@ -298,7 +304,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let recovered = if matches!(source.kind, Kind::AfterEffects | Kind::Premiere) && legacy && mapped.is_none() && live.is_none() {
         duration.and_then(|d| {
             if source.kind == Kind::AfterEffects {
-                if let Some(v) = craft_mogrt::composition::graphic_tracks(&report).and_then(|comp| {
+                if let Some(v) = craft_mogrt::composition::graphic_tracks_with_metrics(&report, mapping::measure_text).and_then(|comp| {
                     let details = mapping::projection_summary(&comp);
                     let result = mapping::partial_text(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas)?;
                     native_projection = details;

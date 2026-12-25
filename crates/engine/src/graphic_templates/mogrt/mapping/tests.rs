@@ -402,3 +402,26 @@ fn projected_shadow_curves_survive_trim_and_a_published_opacity_slider() {
         assert!(!tpl.controls.iter().any(|c| c.param == *name));
     }
 }
+
+#[test]
+fn shared_color_links_do_not_override_unrelated_text_instances() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    let item = source.items.iter().find(|i| matches!(i.role, Role::Editable { default: DefaultValue::Rgba(_), .. })).unwrap();
+    let mut t = titles(&source, "test", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap().0.template;
+    t.layers = vec![t.layers[0].clone(); 3];
+    ensure_uids(&mut t.layers);
+    for (i, l) in t.layers.iter_mut().enumerate() {
+        set(l, "fc_text_instance", V::Text(if i == 2 { "b" } else { "a" }.into()));
+        if i != 1 {
+            set(l, "fc_fill_link", V::Text(item.id.clone()));
+        }
+    }
+    bind_fills(&source, &mut t);
+    assert_eq!(t.controls.iter().filter(|c| c.id == item.id && c.param == "fill_color").count(), 1);
+    let targets = crate::graphic_templates::text_instances;
+    assert_eq!(targets(&t.layers, 0, "fill_color"), vec![0, 2]);
+    assert_eq!(targets(&t.layers, 1, "fill_color"), vec![1]);
+    assert_eq!(targets(&t.layers, 0, "text"), vec![0, 1]);
+    t.validate().unwrap();
+}

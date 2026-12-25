@@ -337,8 +337,21 @@ fn text_instances(effects: &[EffectInstance], primary: usize, param: &str) -> Ve
     if !matches!(param, "text" | "font" | "font_style" | "size" | "fill_color" | "caps" | "fc_native_offset") {
         return result;
     }
+    let fill = |i: usize| match &effects[i].params.get("fc_fill_link")?.value {
+        ParamValue::Text(id) if !id.is_empty() && graphic::is_layer(&effects[i]) => Some(id.as_str()),
+        _ => None,
+    };
+    if param == "fill_color"
+        && let Some(key) = fill(primary)
+    {
+        result.extend((0..effects.len()).filter(|&i| i != primary && fill(i) == Some(key)));
+        return result;
+    }
     let group = |i: usize| {
         let layer = &effects[i];
+        if param == "fill_color" && fill(i).is_some() {
+            return None;
+        }
         match &layer.params.get("fc_text_instance")?.value {
             ParamValue::Text(id) if layer.effect == graphic::TEXT_LAYER && !id.is_empty() => Some(id.as_str()),
             _ => None,
