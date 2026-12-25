@@ -55,12 +55,18 @@ fn within_recovery(since: &mut Option<Instant>, lag: i64, fps: f64, now: Instant
     true
 }
 
+// The GPU plan includes native layers as well as linked render movies.
+// Only live titles qualify for the clip-local disk shortcuts in reuse/bank.
+fn package_title(meta: Option<&filmcraft_project::graphic_design::GraphicMeta>) -> bool {
+    meta.and_then(|m| m.template.as_ref()).is_some_and(|t| t.id.starts_with("mogrt:"))
+}
+
 fn has_stack(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick) -> bool {
     q.video_tracks
         .iter()
         .filter(|t| t.enabled)
         .flat_map(|t| &t.items)
-        .filter(|it| it.enabled && it.start <= at && it.end() > at && filmcraft_engine::graphic_templates::live_id(it).is_some())
+        .filter(|it| it.enabled && it.start <= at && it.end() > at && package_title(it.graphic.as_ref()))
         .nth(1)
         .is_some()
 }
@@ -408,6 +414,18 @@ mod tests {
         assert!(within_recovery(&mut since, 4, 30.0, now));
         assert!(!within_recovery(&mut since, 4, 30.0, later));
     }
+    #[test]
+    fn native_package_layers_also_qualify_for_uhd_preparation() {
+        use filmcraft_project::{graphic_design::GraphicMeta, gtemplate::TemplateLink};
+        let mut meta = GraphicMeta::default();
+        assert!(!package_title(None));
+        assert!(!package_title(Some(&meta)));
+        meta.template = Some(TemplateLink { id: "local-title".into(), ..Default::default() });
+        assert!(!package_title(Some(&meta)));
+        meta.template = Some(TemplateLink { id: "mogrt:example".into(), ..Default::default() });
+        assert!(package_title(Some(&meta)));
+    }
+
     #[test]
     fn bounded_uhd_storage() {
         assert!(fits(240, 3840, 2160, 7680));
