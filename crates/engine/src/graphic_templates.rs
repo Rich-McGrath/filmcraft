@@ -332,6 +332,27 @@ fn mt_at_playhead(s: &Session, it: &TrackItem) -> Tick {
     it.source_time_at(s.playhead().clamp(it.start, it.end() - Tick(1)))
 }
 
+const COLOR_LINKS: [(&str, &str); 3] = [("fc_fill_link", "fill_color"), ("fc_glow_a_link", "fc_glow_a"), ("fc_glow_b_link", "fc_glow_b")];
+
+fn control_targets<'a>(effects: &[EffectInstance], primary: usize, param: &'a str) -> Vec<(usize, &'a str)> {
+    let link = |layer: &EffectInstance, key: &str| match &layer.params.get(key)?.value {
+        ParamValue::Text(id) if !id.is_empty() && graphic::is_layer(layer) => Some(id.clone()),
+        _ => None,
+    };
+    if let Some(id) = COLOR_LINKS.iter().find(|(_, p)| *p == param).and_then(|(k, _)| link(&effects[primary], k)) {
+        let mut out = Vec::new();
+        for (i, l) in effects.iter().enumerate() {
+            for (key, name) in COLOR_LINKS {
+                if l.params.contains_key(name) && link(l, key).as_ref() == Some(&id) {
+                    out.push((i, name));
+                }
+            }
+        }
+        return out;
+    }
+    text_instances(effects, primary, param).into_iter().map(|i| (i, param)).collect()
+}
+
 fn text_instances(effects: &[EffectInstance], primary: usize, param: &str) -> Vec<usize> {
     let mut result = vec![primary];
     if !matches!(param, "text" | "font" | "font_style" | "size" | "fill_color" | "caps" | "fc_native_offset") {
@@ -431,8 +452,13 @@ fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, 
                 props.insert(c.param.clone(), v.clone());
             }
         }
-        for index in text_instances(&it.effects, ei, &c.param) {
+        for (index, target) in control_targets(&it.effects, ei, &c.param) {
             let mut values = props.clone();
+            if target != c.param
+                && let Some(value) = values.remove(&c.param)
+            {
+                values.insert(target.into(), value);
+            }
             if index != ei
                 && c.param == "size"
                 && let Some(request) = props.get("size").and_then(Value::as_f64)
