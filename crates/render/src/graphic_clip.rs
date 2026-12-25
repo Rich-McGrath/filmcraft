@@ -228,6 +228,67 @@ fn invert_xform(m: &Xform) -> Option<Xform> {
     Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
 }
 
+// Repeated transfer functions dominate large animated Multiply layers.
+// Interpolate bounded SDR values and keep the reference path for HDR.
+struct Transfer {
+    encode: Vec<f32>,
+    decode: Vec<f32>,
+}
+impl Transfer {
+    const N: usize = 8192;
+    fn shared() -> &'static Self {
+        static TABLE: OnceLock<Transfer> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let samples = |f: fn(f32) -> f32| (0..=Self::N).map(|i| f(i as f32 / Self::N as f32)).collect();
+            Self { encode: samples(filmcraft_color::linear_to_srgb), decode: samples(filmcraft_color::srgb_to_linear) }
+        })
+    }
+    #[inline]
+    fn sample(table: &[f32], x: f32) -> f32 {
+        let u = x * Self::N as f32;
+        let i = (u as usize).min(Self::N - 1);
+        table[i] + (table[i + 1] - table[i]) * (u - i as f32)
+    }
+    #[inline]
+    fn multiply(&self, d: &mut [f32], s: &[f32]) {
+        let a = s[3];
+        if d[3] != 1. || a <= 0. || a > 1. || (0..3).any(|c| !(0.0..=a).contains(&s[c]) || !(0.0..=1.).contains(&d[c])) {
+            crate::blend::blend_pixel(d, s, Blend::Multiply);
+            return;
+        }
+        for c in 0..3 {
+            let mixed = Self::sample(&self.encode, d[c]) * Self::sample(&self.encode, s[c] / a);
+            d[c] = d[c] * (1. - a) + a * Self::sample(&self.decode, mixed);
+        }
+    }
+}
+
+fn path_ramp(g: &filmcraft_project::graphic::VectorGradient) -> impl Fn(f32, f32) -> [f32; 4] + Sync + '_ {
+    let table = Transfer::shared();
+    // Shape gradients interpolate encoded samples (AEP fixture 481).
+    // Convert the result before compositing into the linear framebuffer.
+    let [dx, dy] = g.axis;
+    let inv = 1. / (dx * dx + dy * dy);
+    move |x: f32, y: f32| {
+        let (x, y) = (x - g.origin[0], y - g.origin[1]);
+        let t = if g.radial { ((x * x + y * y) * inv).sqrt() } else { (x * dx + y * dy) * inv };
+        let i = g.stops.partition_point(|(p, _)| *p <= t).clamp(1, g.stops.len() - 1);
+        let (lo, a) = g.stops[i - 1];
+        let (hi, b) = g.stops[i];
+        let u = if hi > lo {
+            ((t - lo) / (hi - lo)).clamp(0., 1.)
+        } else if t >= hi {
+            1.
+        } else {
+            0.
+        };
+        let at = |j: usize| a[j] * (1. - u) + b[j] * u;
+        let alpha = at(3).clamp(0., 1.) * g.opacity;
+        let color = |j| Transfer::sample(&table.decode, at(j).clamp(0., 1.)) * alpha;
+        [color(0), color(1), color(2), alpha]
+    }
+}
+
 /// Paint `grad` through `msk`. 0° runs left to right across `lb` in layer space; the angle is
 /// clockwise on screen and turns with `inv` (the device→layer transform).
 fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [f32; 4], inv: &Xform, origin: (i32, i32)) {
@@ -241,6 +302,7 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
     let half = corners.iter().map(|(x, y)| ((x - cx) * ax + (y - cy) * ay).abs()).fold(1e-3_f32, f32::max);
     let w = msk.w;
     let ramp = linear_ramp(grad.start, grad.end);
+    let path = grad.vector.as_ref().filter(|g| g.stops.len() >= 2).map(path_ramp);
     let center = 1.0 - grad.offset / 50.0;
     px.par_chunks_mut(4 * w).enumerate().for_each(|(row, dest)| {
         let py = origin.1 as f32 + row as f32 + 0.5;
@@ -258,7 +320,7 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
                 None => ((((lx - cx) * ax + (ly - cy) * ay) / half) + center) * 0.5,
             }
             .clamp(0., 1.);
-            let c = ramp(t);
+            let c = path.as_ref().map_or_else(|| ramp(t), |f| f(lx, ly));
             let k = 1.0 - c[3] * cov;
             for i in 0..4 {
                 p[i] = c[i] * cov + p[i] * k;
@@ -688,6 +750,7 @@ pub fn composite_raster(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32) {
     if ys.is_empty() || xs.is_empty() {
         return;
     }
+    let multiply = (r.blend == Blend::Multiply).then(Transfer::shared);
     let iw = img.w;
     img.px[ys.start as usize * iw * 4..ys.end as usize * iw * 4].par_chunks_mut(iw * 4).enumerate().for_each(|(row_i, row)| {
         let sy = (ys.start + row_i as i32 - ry) as usize;
@@ -699,7 +762,11 @@ pub fn composite_raster(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32) {
             }
             let d = &mut row[x as usize * 4..x as usize * 4 + 4];
             if r.blend != Blend::Normal && d[3] > 0. {
-                crate::blend::blend_pixel(d, s, r.blend);
+                if let Some(table) = multiply {
+                    table.multiply(d, s)
+                } else {
+                    crate::blend::blend_pixel(d, s, r.blend);
+                }
                 continue;
             }
             let k = 1.0 - s[3];

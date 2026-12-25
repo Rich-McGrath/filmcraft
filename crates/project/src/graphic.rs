@@ -204,6 +204,49 @@ pub struct LinearGradient {
     pub offset: f32,
     /// Optional radial center relative to the top left, and radius in local pixels.
     pub radial: Option<[f32; 3]>,
+    /// A path gradient uses absolute layer coordinates, independent of
+    /// the animated contour's current bounding box.
+    pub vector: Option<VectorGradient>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorGradient {
+    pub origin: [f32; 2],
+    pub axis: [f32; 2],
+    pub radial: bool,
+    pub stops: Vec<(f32, [f32; 4])>,
+    pub opacity: f32,
+}
+
+fn path_gradient(e: &EffectInstance, t: Tick) -> Option<VectorGradient> {
+    let ParamValue::Text(data) = &e.params.get("fc_path_stops")?.value else { return None };
+    if data.len() > 16384 {
+        return None;
+    }
+    let mut stops: Vec<(f32, [f32; 4])> = serde_json::from_str(data).ok()?;
+    if !(2..=64).contains(&stops.len())
+        || stops.windows(2).any(|p| p[0].0 > p[1].0)
+        || stops.iter().any(|(p, c)| !(0.0..=1.).contains(p) || c.iter().any(|x| !(0.0..=1.).contains(x)))
+    {
+        return None;
+    }
+    let point = |key: &str| {
+        let ParamValue::Vec2(p) = e.params.get(key)?.value_at(t) else { return None };
+        (p.x.abs() <= 100000. && p.y.abs() <= 100000.).then_some([p.x as f32, p.y as f32])
+    };
+    let origin = point("fc_path_from")?;
+    let end = point("fc_path_to")?;
+    let axis = [end[0] - origin[0], end[1] - origin[1]];
+    if axis[0] * axis[0] + axis[1] * axis[1] < 1e-6 {
+        return None;
+    }
+    stops.first_mut()?.1 = cc(e, "gradient_start", t);
+    stops.last_mut()?.1 = cc(e, "gradient_end", t);
+    let opacity = ff(e, "fc_path_opacity", t) / 100.;
+    if !(0.0..=1.).contains(&opacity) {
+        return None;
+    }
+    Some(VectorGradient { origin, axis, radial: bb(e, "fc_path_radial", t), stops, opacity })
 }
 
 /// Fill / strokes / background / shadow of a layer (colours are sRGB-encoded straight RGBA).
@@ -455,6 +498,11 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
     };
     let s = ff(e, "scale", t) as f64 / 100.0;
     let sw = if bb(e, "uniform_scale", t) { s } else { ff(e, "scale_width", t) as f64 / 100.0 };
+    let vector = path_gradient(e, t);
+    let show_gradient = bb(e, "fill", t)
+        && ch(e, "fill_kind", t) == 1
+        && (!e.params.contains_key("fc_path_stops") || vector.is_some())
+        && (!e.params.contains_key("fc_path_preview") || bb(e, "fc_path_preview", t));
     Some(LayerSpec {
         name: ss(e, "name", t),
         enabled: e.enabled,
@@ -463,7 +511,8 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
         content,
         appearance: Appearance {
             fill: bb(e, "fill", t).then(|| cc(e, "fill_color", t)),
-            gradient: (bb(e, "fill", t) && ch(e, "fill_kind", t) == 1).then(|| LinearGradient {
+            gradient: show_gradient.then(|| LinearGradient {
+                vector,
                 start: cc(e, "gradient_start", t),
                 end: cc(e, "gradient_end", t),
                 angle: ff(e, "gradient_angle", t),

@@ -474,6 +474,21 @@ glow falloff can differ. A published color can drive multiple fills and glow
 endpoints when they share a verified source. Converted colors without a direct
 binding remain sampled at import.
 
+Partial imports can draw linear and radial gradients on closed shape paths.
+The gradient stays in layer coordinates while the contour moves. FilmCraft
+exposes start color, end color and fill opacity for each recovered gradient.
+A six-digit RGB edit preserves the endpoint alpha. Use eight-digit RGBA to
+change transparency. The opacity slider affects the fill independently of
+the stroke.
+
+The reader distinguishes an omitted default ramp from unavailable custom
+colors. Where a background palette is available, **Preview missing gradient
+colors** can show substitute colors or a white fade for unsupported stops.
+Switch it off to omit these fills without hiding the underlying artwork.
+Import warnings identify preview fills, estimated opacity and saved contours
+used in place of unsupported path expressions. These controls belong to
+FilmCraft and leave the original template unchanged.
+
 For animated groups with a recovered width curve and estimated mattes,
 FilmCraft checks for two separated rows of repeated text. If each group has a
 single consistent on-canvas copy at the middle samples and the smaller row

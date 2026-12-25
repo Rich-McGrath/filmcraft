@@ -578,6 +578,47 @@ fn mask_rect(left: i32, right: i32) -> [[i32; 6]; 4] {
 }
 
 #[test]
+fn vector_ramp_stays_in_layer_space_as_the_path_moves() {
+    use serde_json::json;
+    let mut l = masked_shape(json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-30,30)},{"tick":100,"vertices":mask_rect(-10,40)}]}]));
+    let stops = json!([[0, [1, 0, 0, 1]], [0.5, [0, 1, 0, 1]], [1, [0, 0, 1, 1]]]);
+    for (k, v) in [
+        ("fc_vector_outline", ParamValue::Bool(true)),
+        ("fc_path_preview", ParamValue::Bool(true)),
+        ("fc_path_stops", ParamValue::Text(stops.to_string())),
+        ("fc_path_from", ParamValue::Vec2(Vec2::new(-19.5, 0.5))),
+        ("fc_path_to", ParamValue::Vec2(Vec2::new(20.5, 0.5))),
+        ("fc_path_radial", ParamValue::Bool(false)),
+        ("fc_path_opacity", ParamValue::Float(50.)),
+        ("fill_color", ParamValue::Color([0.; 4])),
+        ("fill_kind", ParamValue::Choice(1)),
+        ("gradient_start", ParamValue::Color([1., 0., 0., 1.])),
+        ("gradient_end", ParamValue::Color([0., 0., 1., 1.])),
+    ] {
+        l.params.insert(k.into(), filmcraft_project::Param::new(v));
+    }
+    let render = |l: &EffectInstance, t| {
+        let mut img = Image::new(160, 120);
+        render_graphic_layers(std::slice::from_ref(l), Tick(t), (160, 120), &Affine::IDENTITY, &mut img);
+        img
+    };
+    let a = render(&l, 0);
+    assert!(a.get(60, 60)[0] > 0.49 && a.get(80, 60)[1] > 0.49 && a.get(100, 60)[2] > 0.49);
+    assert!((a.get(70, 60)[0] - 0.107).abs() < 0.001);
+    assert_eq!(a.get(80, 60), render(&l, 100).get(80, 60));
+    assert_eq!(render(&l, 100).get(60, 60)[3], 0.);
+    set(&mut l, "gradient_start", ParamValue::Color([1.; 4]));
+    assert!(render(&l, 0).get(60, 60)[1] > 0.49);
+    set(&mut l, "fc_path_radial", ParamValue::Bool(true));
+    assert!(render(&l, 0).get(60, 80)[1] > 0.49);
+    set(&mut l, "fc_path_stops", ParamValue::Text("[]".into()));
+    assert_eq!(render(&l, 0).get(80, 60)[3], 0.);
+    set(&mut l, "fc_path_stops", ParamValue::Text(stops.to_string()));
+    set(&mut l, "fc_path_preview", ParamValue::Bool(false));
+    assert_eq!(render(&l, 0).get(80, 60)[3], 0.);
+}
+
+#[test]
 fn closed_shape_path_strokes_the_contour_instead_of_its_carrier() {
     let mut layer = masked_shape(serde_json::json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-20,20)}]}]));
     set(&mut layer, "stroke", ParamValue::Bool(true));
@@ -694,5 +735,22 @@ fn native_mask_edge_width_scales_with_layer_axes_and_rejects_invalid_radii() {
     assert!((a + inverse.get(190, 60)[3] - 1.).abs() < 0.001);
     for (f, e) in [(-1, 0), (4097, 0), (10, -4097), (0, 4097)] {
         assert!(ink_box(&render(f, e, false)).is_none());
+    }
+}
+
+#[test]
+fn multiply_transfer_matches_reference_on_dark_and_translucent_values() {
+    let table = super::Transfer::shared();
+    for i in 0..4096 {
+        let level = i as f32 / 4095.;
+        for a in [0.01, 0.5, 1.] {
+            let s = [a * level, a * (1. - level), a * 0.5, a];
+            for mut d in [[0.0031, level, level * level, 1.], [1., 0.2, 0.9, 1.], [0.1, 0.2, 0.4, 0.5], [1.2, 0.1, 0., 1.]] {
+                let mut reference = d;
+                crate::blend::blend_pixel(&mut reference, &s, crate::blend::Blend::Multiply);
+                table.multiply(&mut d, &s);
+                assert!(d.into_iter().zip(reference).all(|(a, b)| (a - b).abs() < 0.000002));
+            }
+        }
     }
 }
