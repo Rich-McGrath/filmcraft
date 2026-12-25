@@ -610,6 +610,15 @@ fn grid_controls(template: &mut GraphicsTemplate) {
     }
 }
 
+// Effects and masks that would keep foreground decorations clear of
+// the lettering can be missing. Only move incomplete paths, keeping
+// the order of verified layers and of the paths themselves stable.
+fn keep_preview_behind_text(layers: &mut [EffectInstance]) {
+    if let Some(first) = layers.iter().position(|l| l.effect == graphic::TEXT_LAYER) {
+        layers[first..].sort_by_key(|l| !l.params.contains_key("fc_base_preview"));
+    }
+}
+
 fn shape_preview(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
     let Some(first) = template.layers.iter().find(|l| l.params.contains_key("fc_base_preview")) else { return };
     template.controls.push(TemplateControl {
@@ -622,7 +631,7 @@ fn shape_preview(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
         max: None,
     });
     warnings
-        .push("Some paths are shown without their original effects or transforms. Disable Preview shapes without effects to hide these approximations.".into());
+        .push("Some paths are shown behind the text without their original effects or transforms. Disable Preview shapes without effects to hide these approximations.".into());
 }
 
 fn path_controls(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
@@ -844,6 +853,7 @@ pub(super) fn partial_text(
     grid_controls(template);
     shape_preview(template, &mut path_warnings);
     path_controls(template, &mut path_warnings);
+    keep_preview_behind_text(&mut template.layers);
     template.validate().ok()?;
     let count = order.len() - plates;
     graphic.warnings = vec![format!(

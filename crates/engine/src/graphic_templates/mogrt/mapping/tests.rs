@@ -483,3 +483,17 @@ fn editable_alpha_uses_the_swatch_channel_with_a_separate_position() {
     assert_eq!(alpha.slider_value(&V::Color([0., 0., 0., 0.75])), Some(75.));
     assert!(t.controls.iter().any(|c| c.param == "fc_path_alpha_pos_1" && c.max == Some(100.)));
 }
+
+#[test]
+fn incomplete_artwork_cannot_cover_editable_text() {
+    let shape = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(50., 50.), vec![]);
+    let text = graphic::new_text_layer("Example", Vec2::new(0., 0.), 20.);
+    let mut layers = vec![shape.clone(), text.clone(), shape.clone(), text, shape.clone(), shape];
+    ensure_uids(&mut layers);
+    let ids = layers.iter().map(layer_uid).collect::<Vec<_>>();
+    for i in [2, 5] {
+        set(&mut layers[i], "fc_base_preview", V::Bool(true));
+    }
+    keep_preview_behind_text(&mut layers);
+    assert_eq!(layers.iter().map(layer_uid).collect::<Vec<_>>(), [0, 2, 5, 1, 3, 4].map(|i| ids[i]));
+}

@@ -496,7 +496,8 @@ used in place of unsupported path expressions. These controls belong to
 FilmCraft and leave the original template unchanged.
 
 **Preview shapes without effects** toggles partial contours when a shape's
-original effects could not be drawn. Several contours can come from the
+original effects could not be drawn. These previews stay behind editable
+text to keep the lettering readable. Several contours can come from the
 same source layer. Check the result for missing repetitions and differences
 in strokes, stacking and animation.
 
