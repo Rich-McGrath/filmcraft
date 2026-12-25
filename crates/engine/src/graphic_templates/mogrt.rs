@@ -34,6 +34,7 @@ pub(super) struct Package {
     pub(super) issues: Vec<String>,
     pub(super) warnings: Vec<String>,
     omitted: u32,
+    panel_bindings: Option<(usize, usize)>,
 }
 
 fn item_json(item: &Item) -> Value {
@@ -126,6 +127,7 @@ impl Package {
             "duration": duration.map(|d| d.0), "seconds": duration.map(|d| d.seconds()),
             "thumbnail": self.poster.is_some(), "partial": entry.browse_only() || !self.warnings.is_empty() || !self.issues.is_empty() || self.omitted != 0,
             "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,
+            "panelBindings": self.panel_bindings.map(|(text,other)|json!({"text":text,"other":other})),
             "layers":t.layers.len(), "fonts":self.fonts, "effects":self.effects, "warnings": self.warnings,
             "placementControls":t.controls.iter().map(super::control_json).collect::<Vec<_>>(),
             "issues": self.issues, "omitted": self.omitted, "fontsRegistered": 0, "embeddedFonts": self.embedded_fonts,
@@ -219,6 +221,9 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         }),
         _ => None,
     };
+    // Count author targets before the optional point cache is consulted.
+    // A parseable panel path alone does not imply a rendered layer.
+    let panel_bindings = (source.kind == Kind::AfterEffects).then(|| craft_mogrt::composition::panel_summary(&report)).flatten();
     let premiere = source.kind == Kind::Premiere
         && mapped.is_none()
         && option_env!("FILMCRAFT_AUTO_HOME")
@@ -318,6 +323,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         warnings.push("Some font files were rejected. Text may use a substitute.".into());
     }
     let package = Package {
+        panel_bindings,
         embedded_fonts,
         poster,
         author_app,

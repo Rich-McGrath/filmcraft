@@ -316,7 +316,12 @@ the controls available in Edit. The `issues` list reports `RecoveredTextOnly`
 and can include `NativeBlocker:<reason>` for the first conversion problem.
 
 * `RecoveredTextTracks` preserves supported motion and shadows on matched
-  root text layers. Animated position has no static position override.
+  root and projected child text layers. Parent and child linear position
+  curves combine at the key times of both tracks. Animated position has no
+  static position override. Where a published control targets the recovered
+  layer, FilmCraft can retain shadow color, opacity and shadow-only controls,
+  plus static rotation and layer opacity. It skips incompatible or ambiguous
+  bindings and leaves animated transforms intact.
 * `RecoveredTypography` recovers face, size and fill when layer placement
   cannot be established. The font must be available locally.
 * `ApproximateGroupPosition` means an earlier local confirmation of a single
@@ -339,6 +344,13 @@ For exact whole-frame matches between a nominal or decimal rate and its
 NTSC equivalent, FilmCraft converts key times with a rational clock.
 Otherwise keyframe times stay on the composition clock. A discrepancy that would
 change visible frames without a matching work area still blocks conversion.
+
+A library card can report `panelBindings` with counts for `text` and `other`
+author targets identified before projection. A null value means no count was
+available. These counts can exceed the number of supported editable properties
+when a layer cannot be projected. Generated controls and the approximate
+group offset do not count as author bindings. Check `placementControls` for
+the actual controls on the clip.
 
 Missing masks, effects, timing or media can change the result significantly.
 
