@@ -590,10 +590,8 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
         let Some(size) = crate::source_size(project, item.item) else { return false };
         let (w, h) = output_size(seq, opts.scale);
         let m = Affine::scale(opts.scale as f64, opts.scale as f64).then_apply(&motion_matrix(seq, item, size, None, mt));
-        if let Some((img, x, y)) =
-            crate::graphic_clip::with_template_fonts(project, item, || crate::graphic_clip::render_graphic_tight(item, mt, size, &m, w, h))
-        {
-            out.push(PlanLayer::new(cpu_frame(img), Affine::translate(x as f64, y as f64), op * extra_opacity, bl));
+        if let Some((img, x, y)) = crate::graphic_clip::with_template_fonts(project, item, || crate::graphic_clip::plan_graphic(item, mt, size, &m, w, h)) {
+            out.push(PlanLayer::new(img, Affine::translate(x as f64, y as f64), op * extra_opacity, bl));
         }
         return true;
     }

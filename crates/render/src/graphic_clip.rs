@@ -586,10 +586,22 @@ pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) ->
     }
     let r = raster_layer(spec, m, cw, ch).map(Arc::new);
     let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if c.len() >= 96
-        && let Some(k) = c.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| *k)
-    {
-        c.remove(&k);
+    // Bound retained pixels too. A single UHD RGBA-f32 image can use 127 MiB.
+    const BUDGET: usize = 384 << 20;
+    let cost = |v: &Option<Arc<LayerRaster>>| v.as_ref().map_or(0, |v| v.img.px.capacity().saturating_mul(size_of::<f32>()));
+    let incoming = cost(&r);
+    if incoming > BUDGET {
+        return r;
+    }
+    if let Some(hit) = c.get(&key) {
+        return hit.1.clone();
+    }
+    let mut used = c.values().map(|v| cost(&v.1)).sum::<usize>();
+    while c.len() >= 96 || used + incoming > BUDGET {
+        let Some(k) = c.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| *k) else { break };
+        if let Some((_, old)) = c.remove(&k) {
+            used -= cost(&old);
+        }
     }
     c.insert(key, (now, r.clone()));
     r
@@ -757,8 +769,27 @@ fn draw_specs(specs: &[LayerSpec], m: &Affine, out: &mut Image) {
 
 /// All layers composed into one tight image (for the GPU plan): `(image, x, y)` in output pixels.
 pub fn render_graphic_tight(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Option<(Image, i32, i32)> {
-    let rasters: Vec<Arc<LayerRaster>> =
-        item_layer_specs(item, mt, canvas).iter().filter_map(|(_, spec)| raster_layer_cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h)).collect();
+    compose_tight(&tight_rasters(item, mt, canvas, m, w, h), w, h)
+}
+
+mod frames;
+
+pub(crate) fn plan_graphic(
+    item: &TrackItem,
+    mt: Tick,
+    canvas: (u32, u32),
+    m: &Affine,
+    w: usize,
+    h: usize,
+) -> Option<(Arc<filmcraft_frame::VideoFrame>, i32, i32)> {
+    frames::frame(&tight_rasters(item, mt, canvas, m, w, h), w, h)
+}
+
+fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
+    item_layer_specs(item, mt, canvas).iter().filter_map(|(_, spec)| raster_layer_cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h)).collect()
+}
+
+fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {
     let x0 = rasters.iter().map(|r| r.x).min()?.max(0);
     let y0 = rasters.iter().map(|r| r.y).min()?.max(0);
     let x1 = rasters.iter().map(|r| r.x + r.img.w as i32).max()?.min(w as i32);
@@ -767,7 +798,7 @@ pub fn render_graphic_tight(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &
         return None;
     }
     let mut img = Image::new((x1 - x0) as usize, (y1 - y0) as usize);
-    for r in &rasters {
+    for r in rasters {
         composite_raster(&mut img, r, -x0, -y0);
     }
     Some((img, x0, y0))
