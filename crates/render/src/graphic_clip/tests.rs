@@ -550,3 +550,67 @@ fn group_point_moves_both_titles_in_canvas_units_without_moving_the_plate() {
         assert_eq!(placed[i].1.transform.position, pos);
     }
 }
+
+fn masked_shape(value: serde_json::Value) -> EffectInstance {
+    let mut layer = new_shape_layer(0, Vec2::new(80., 60.), Vec2::new(100., 80.), vec![]);
+    set(&mut layer, "fill_color", ParamValue::Color([1., 0., 0., 1.]));
+    layer.params.insert("fc_native_mask".into(), filmcraft_project::Param::new(ParamValue::Text(value.to_string())));
+    layer
+}
+
+fn mask_rect(left: i32, right: i32) -> [[i32; 6]; 4] {
+    [[left, -40, 0, 0, 0, 0], [right, -40, 0, 0, 0, 0], [right, 40, 0, 0, 0, 0], [left, 40, 0, 0, 0, 0]]
+}
+
+#[test]
+fn native_mask_animates_on_cpu_and_gpu_plans_without_stale_frames() {
+    use filmcraft_frame::PixelData;
+    use serde_json::json;
+    let layer = masked_shape(json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-40,-20)},{"tick":100,"vertices":mask_rect(20,40),"opacity":0.5}]}]));
+    let mut unmasked = layer.clone();
+    unmasked.params.remove("fc_native_mask");
+    let canvas = (160, 120);
+    let item = graphic_item(vec![layer]);
+    let mut plain = Image::new(160, 120);
+    render_graphic_layers(&[unmasked], Tick::ZERO, canvas, &Affine::IDENTITY, &mut plain);
+    assert!(plain.get(80, 60)[3] > 0.99);
+    for (time, x, opacity) in [(0, 50, 1.), (50, 80, 0.75), (100, 110, 0.5), (50, 80, 0.75), (0, 50, 1.)] {
+        let mut cpu = Image::new(160, 120);
+        render_graphic(&item, Tick(time), canvas, &Affine::IDENTITY, &mut cpu);
+        let (frame, dx, dy) = plan_graphic(&item, Tick(time), canvas, &Affine::IDENTITY, 160, 120).unwrap();
+        let PixelData::RgbaF32(px) = &frame.data else { panic!() };
+        for col in [50, 80, 110] {
+            let p = cpu.get(col, 60);
+            let expected = if col == x { opacity } else { 0. };
+            assert!((p[3] - expected).abs() < 0.001);
+            assert!((p[0] - p[3]).abs() < 0.001);
+            let i = ((60 - dy as usize) * frame.width as usize + col - dx as usize) * 4;
+            assert_eq!(px.as_slice()[i + 3], p[3]);
+        }
+    }
+}
+
+#[test]
+fn native_masks_compose_in_layer_space_and_reject_mismatched_topology() {
+    use serde_json::json;
+    let masks = json!([
+        {"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-40,40)}]},
+        {"mode":"subtract","keys":[{"tick":0,"vertices":mask_rect(-10,10)}]},
+        {"mode":"intersect","inverted":true,"keys":[{"tick":0,"vertices":mask_rect(0,50)}]}
+    ]);
+    let render = |v| {
+        let mut img = Image::new(320, 240);
+        render_graphic_layers(&[masked_shape(v)], Tick::ZERO, (160, 120), &Affine::scale(2., 2.), &mut img);
+        img
+    };
+    let img = render(masks);
+    assert!(img.get(110, 120)[3] > 0.99);
+    assert_eq!(img.get(160, 120)[3], 0.);
+    assert_eq!(img.get(210, 120)[3], 0.);
+    let lens = json!([[-30, 0, 0, 30, 0, -30], [30, 0, 0, -30, 0, 30]]);
+    let curved = render(json!([{"mode":"add","keys":[{"tick":0,"vertices":lens}]}]));
+    assert!(curved.get(160, 90)[3] > 0.99);
+    assert_eq!(curved.get(160, 60)[3], 0.);
+    let broken = render(json!([{"mode":"add","keys":[{"tick":0,"vertices":lens},{"tick":100,"vertices":mask_rect(-10,10)}]}]));
+    assert!(ink_box(&broken).is_none());
+}
