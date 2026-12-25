@@ -457,6 +457,23 @@ and can include `NativeBlocker:<reason>` for the first conversion problem.
   cannot establish the original layer or effect binding.
 * Other fields use independent titles with native formatting controls.
 
+For a supported point-text expression that fits its own width, the importer
+samples 17 uniform scale factors from one quarter to four times the original
+ink width. FilmCraft interpolates these factors when editing a single unrotated
+line, leaving the animation keys intact. Wider changes and unsupported expressions
+keep the imported scale. Measurements use the stored string, which may differ
+from the result of a text expression.
+
+Partial imports can also recover solid layers with linear or radial gradients
+behind the text, a closed filled Bézier matte and a soft glow behind masked
+pixels. A single text animator with a default or full-range selector can supply
+an estimated fill. Layer style switches and gradient overlay stops remain
+unverified. Check the result
+against the original. Matte strokes, gradient alpha, color conversions and
+glow falloff can differ. A published color can drive multiple fills and glow
+endpoints when they share a verified source. Converted colors without a direct
+binding remain sampled at import.
+
 A private native build can set `FILMCRAFT_POINT_CACHE` at compile time to the
 local FilmCraft renderer data folder. It reads only a bounded point map at
 `Installed/<package digest>/points.json` for a matching package. It does not

@@ -25,8 +25,10 @@ use crate::image::Image;
 
 mod embedded;
 mod group;
+mod native_glow;
 mod native_mask;
 pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
+use native_glow::Glow;
 
 /// f64 affine → the text crate's f32 transform.
 pub fn xform(a: &Affine) -> Xform {
@@ -246,7 +248,14 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
                 continue;
             }
             let (lx, ly) = apply(inv, origin.0 as f32 + col as f32 + 0.5, py);
-            let t = (((((lx - cx) * ax + (ly - cy) * ay) / half) + center) * 0.5).clamp(0.0, 1.0);
+            let t = match grad.radial {
+                Some([x, y, r]) => {
+                    let (dx, dy) = (lx - lb[0] - x, ly - lb[1] - y);
+                    (dx * dx + dy * dy).sqrt() / r
+                }
+                None => ((((lx - cx) * ax + (ly - cy) * ay) / half) + center) * 0.5,
+            }
+            .clamp(0., 1.);
             let c = premul_linear_lerp(start, end, t);
             let k = 1.0 - c[3] * cov;
             for i in 0..4 {
@@ -431,10 +440,28 @@ fn paint_mixed_gradient(input: MixedGradient<'_>) {
 
 /// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
 pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
-    raster_masked(spec, m, cw, ch, &[])
+    raster_masked(spec, m, cw, ch, &[], None)
 }
 
-fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample]) -> Option<LayerRaster> {
+fn stroke_extent(spec: &LayerSpec) -> f32 {
+    spec.appearance
+        .strokes
+        .iter()
+        .flat_map(|stroke| std::iter::once(stroke.style).chain(stroke.runs.iter().copied()))
+        .filter(StrokeStyle::active)
+        .map(|stroke| {
+            if stroke.kind == 2 {
+                0.0
+            } else if stroke.kind == 1 {
+                stroke.width / 2.0
+            } else {
+                stroke.width
+            }
+        })
+        .fold(0.0f32, f32::max)
+}
+
+fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>) -> Option<LayerRaster> {
     if !spec.enabled || spec.transform.opacity <= 0.0 {
         return None;
     }
@@ -450,29 +477,12 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
         }
         LayerContent::Shape(_) => None,
     };
-    let lb = match &text {
-        Some(l) => l.bounds,
-        None => layer_local_bounds(spec),
-    };
+    let lb = text.as_ref().map_or_else(|| layer_local_bounds(spec), |l| l.bounds);
     let shape = match &spec.content {
         LayerContent::Shape(sh) => Some(shape_path(sh).transformed(m)),
         _ => None,
     };
-    let stroke_out = ap
-        .strokes
-        .iter()
-        .flat_map(|stroke| std::iter::once(stroke.style).chain(stroke.runs.iter().copied()))
-        .filter(StrokeStyle::active)
-        .map(|stroke| {
-            if stroke.kind == 2 {
-                0.0
-            } else if stroke.kind == 1 {
-                stroke.width / 2.0
-            } else {
-                stroke.width
-            }
-        })
-        .fold(0.0f32, f32::max);
+    let stroke_out = stroke_extent(spec);
     let overhang = text.as_ref().map_or(0.0, |l| l.glyphs.iter().map(|g| g.size).fold(0.0f32, f32::max) * 0.35);
     let mut bb = bbox_of(m, lb, overhang + stroke_out + 2.0 / s);
     if let Some((_, pad, _)) = ap.background {
@@ -485,8 +495,10 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
         let grow = (sh.size + sh.blur) * s + 2.0;
         bb = union(bb, [bb[0] + shadow_dev.0 - grow, bb[1] + shadow_dev.1 - grow, bb[2] + shadow_dev.0 + grow, bb[3] + shadow_dev.1 + grow]);
     }
+    let spread = glow.map_or(0., |g| g.spread(s));
+    bb = [bb[0] - spread, bb[1] - spread, bb[2] + spread, bb[3] + spread];
     // clip to the canvas, keeping enough margin for blur to read content just outside it
-    let margin = ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
+    let margin = spread + ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
     let x0 = bb[0].floor().max(-margin) as i32;
     let y0 = bb[1].floor().max(-margin) as i32;
     let x1 = bb[2].ceil().min(cw as f32 + margin) as i32;
@@ -588,6 +600,9 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     if let Some(alpha) = clip {
         native_mask::finish(&mut px, &alpha, under);
     }
+    if let Some(g) = glow {
+        g.paint(&mut px, w, h, s);
+    }
     let op = spec.transform.opacity;
     if op < 1.0 {
         px.iter_mut().for_each(|v| *v *= op);
@@ -604,12 +619,15 @@ fn raster_cache() -> &'static Cache {
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[])
+    cached(spec, m, cw, ch, &[], None)
 }
 
-fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample]) -> Option<Arc<LayerRaster>> {
+fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     masks.hash(&mut hs);
+    if let Some(g) = glow {
+        format!("{g:?}").hash(&mut hs);
+    }
     filmcraft_text::fonts::generation().hash(&mut hs);
     filmcraft_text::fonts::PrivateFonts::cache_key().hash(&mut hs);
     format!("{spec:?}").hash(&mut hs);
@@ -622,7 +640,7 @@ fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mas
         e.0 = now;
         return e.1.clone();
     }
-    let r = raster_masked(spec, m, cw, ch, masks).map(Arc::new);
+    let r = raster_masked(spec, m, cw, ch, masks, glow).map(Arc::new);
     let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
     // Bound retained pixels too. A single UHD RGBA-f32 image can use 127 MiB.
     const BUDGET: usize = 384 << 20;
@@ -837,7 +855,7 @@ fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: 
 
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
     let masks = native_mask::at(effect, t, spec)?;
-    cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks)
+    cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks, Glow::read(effect, t))
 }
 
 fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {

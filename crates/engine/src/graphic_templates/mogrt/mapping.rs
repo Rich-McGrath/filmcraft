@@ -23,7 +23,11 @@ pub(super) fn measure_text(text: &str, face: &str, size: f64, align: u32) -> Opt
 }
 
 fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
+    let response = input.width_response();
+    let glow = input.glow();
+    let glow_end = input.glow_end();
     let ramp = input.solid_ramp();
+    let radial = input.solid_radial();
     let window = input.visible_time_range();
     let width = input.horizontal_scale();
     let width_keys = input.horizontal_keys().to_vec();
@@ -31,6 +35,10 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
     let mut l = match input.content {
         Content::Text { value, face, size, fill, shadow } => {
             let mut l = graphic::new_text_layer(&value, pos, size);
+            if let Some(curve) = response {
+                set(&mut l, "fc_width_source", V::Text(value));
+                set(&mut l, "fc_width_curve", V::Text(serde_json::to_string(&curve).ok()?));
+            }
             set(&mut l, "font", V::Text(face));
             set(&mut l, "align", V::Choice(input.alignment));
             set(&mut l, "fill_color", V::Color(fill));
@@ -59,6 +67,22 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
         }
         _ => return None,
     };
+    if let Some((rgb, radius, gain, threshold)) = glow {
+        set(&mut l, "fc_glow_a", V::Color(rgb));
+        if let Some(end) = glow_end {
+            set(&mut l, "fc_glow_b", V::Color(end));
+        }
+        set(&mut l, "fc_glow_radius", V::Float(radius));
+        set(&mut l, "fc_glow_gain", V::Float(gain));
+        set(&mut l, "fc_glow_threshold", V::Float(threshold));
+    }
+    if let Some((start, end, [x, y], radius)) = radial {
+        set(&mut l, "fill_kind", V::Choice(1));
+        set(&mut l, "gradient_start", V::Color(start));
+        set(&mut l, "gradient_end", V::Color(end));
+        set(&mut l, "fc_gradient_center", V::Vec2(Vec2::new(x, y)));
+        set(&mut l, "fc_gradient_radius", V::Float(radius));
+    }
     if let Some((start, end, angle, offset)) = ramp {
         set(&mut l, "fill_kind", V::Choice(1));
         set(&mut l, "gradient_start", V::Color(start));
@@ -417,6 +441,8 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
 
     let layers = &comp.layers;
     serde_json::json!({
+    "radialLayers":layers.iter().filter(|l|l.solid_radial().is_some()).count(),
+    "glowLayers":layers.iter().filter(|l|l.glow().is_some()).count(),
     "fillSources":layers.iter().filter(|l|l.fill_source().is_some()).count(),
     "fillBindings":comp.controls.values().filter(|t|matches!(t.channel,Channel::FillSource{..})).count(),
     "channels":omissions,
@@ -449,30 +475,40 @@ fn apply_projection_flags(native: &mut EffectInstance, fill_id: Option<String>, 
 
 // Trace one published color to all affected instances. A text group can
 // contain several differently colored copies, each with its own source.
-fn bind_fills(source: &Template, template: &mut GraphicsTemplate) {
-    let mut bound = std::collections::HashSet::new();
-    for layer in &template.layers {
-        let Some(V::Text(id)) = layer.params.get("fc_fill_link").map(|p| &p.value) else { continue };
-        let Some(item) = source.items.iter().find(|i| i.id == *id && !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Rgba(_), .. }))
-        else {
-            continue;
-        };
-        let uid = layer_uid(layer);
-        template.controls.retain(|c| c.layer != uid || c.param != "fill_color");
-        if bound.insert(id) {
-            template.controls.push(TemplateControl {
-                id: id.clone(),
-                name: item.label.clone(),
-                kind: ControlKind::Color,
-                layer: uid,
-                param: "fill_color".into(),
-                min: None,
-                max: None,
-            });
+fn link_glow(layer: &mut EffectInstance, ids: [Option<String>; 2]) {
+    for (id, k) in ids.into_iter().zip(["fc_glow_a", "fc_glow_b"]) {
+        if let Some(id) = id
+            && layer.params.contains_key(k)
+        {
+            set(layer, &format!("{k}_link"), V::Text(id));
         }
     }
 }
-
+fn bind_fills(source: &Template, template: &mut GraphicsTemplate) {
+    let mut bound = std::collections::HashSet::new();
+    for layer in &template.layers {
+        for (key, param) in super::super::COLOR_LINKS {
+            let Some(V::Text(id)) = layer.params.get(key).map(|p| &p.value) else { continue };
+            let Some(item) = source.items.iter().find(|i| i.id == *id && !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Rgba(_), .. }))
+            else {
+                continue;
+            };
+            let uid = layer_uid(layer);
+            template.controls.retain(|c| c.layer != uid || c.param != param);
+            if bound.insert(id) {
+                template.controls.push(TemplateControl {
+                    id: id.clone(),
+                    name: item.label.clone(),
+                    kind: ControlKind::Color,
+                    layer: uid,
+                    param: param.into(),
+                    min: None,
+                    max: None,
+                });
+            }
+        }
+    }
+}
 /// Apply only the reader's unambiguous text tracks. Keep the published
 /// defaults, UIDs and editable fallback fields for all other visible titles.
 pub(super) fn partial_text(
@@ -497,12 +533,14 @@ pub(super) fn partial_text(
     let clock = comp.key_time_ratio();
     let mut plates = 0;
     for input in comp.layers.into_iter().rev() {
-        let fill_id = input.fill_source().and_then(|(comp_id, owner, slot, param)| {
+        let lookup = |(comp_id, owner, slot, param)| {
             comp.controls
                 .iter()
                 .find(|(_, t)| (t.composition, t.layer) == (comp_id, owner) && t.channel == Channel::FillSource { effect: slot, parameter: param })
                 .map(|(id, _)| id.clone())
-        });
+        };
+        let fill_id = input.fill_source().and_then(lookup);
+        let glow_ids = input.glow_sources().map(|s| s.and_then(lookup));
         if matches!(input.content, Content::Rectangle { .. }) {
             if let Some(mut plate) = build(input, clock, duration) {
                 apply_projection_flags(&mut plate, fill_id, false, false, false);
@@ -543,6 +581,7 @@ pub(super) fn partial_text(
             }
             continue;
         };
+        link_glow(&mut native, glow_ids);
         apply_projection_flags(&mut native, fill_id, sibling_width, estimated_group, text_matte);
         let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
         if repeated || native.params.get("position")?.is_animated() {
@@ -597,6 +636,12 @@ pub(super) fn partial_text(
             "Partial graphic. Recovered {count} text layers and {plates} rectangles. Unsupported animation, masks, effects and media are omitted."
         )];
     }
+    if template.layers.iter().any(|l| l.params.contains_key("fc_gradient_radius")) {
+        graphic.warnings.push("Radial background is approximate. Scatter, matte strokes and transparency may differ.".into());
+    }
+    if template.layers.iter().any(|l| l.params.contains_key("fc_glow_radius")) {
+        graphic.warnings.push("Glow is estimated from masked pixels. Color, falloff and blending may differ.".into());
+    }
     if approximate {
         graphic.warnings.push("Some matte boundaries are estimated. Text-dependent rectangles may expand to fit edits.".into());
     }
@@ -604,7 +649,9 @@ pub(super) fn partial_text(
     if static_only && missing_animation {
         graphic.warnings.push("Only static text placement was recovered. Original animation is unavailable.".into());
     } else if sampled {
-        graphic.warnings.push("FilmCraft sampled supported formulas into native keyframes. Some timing or styling may differ.".into());
+        graphic
+            .warnings
+            .push("FilmCraft sampled supported formulas into native keyframes. Text measurements use stored defaults and may differ after edits.".into());
     }
     if missing_matte {
         graphic.warnings.push("A track matte could not be rendered. Some content may be visible outside the original boundary.".into());

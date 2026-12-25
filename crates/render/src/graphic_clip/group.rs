@@ -77,7 +77,53 @@ fn width_reflow_limits() {
     assert!(shrink([0., 0.]).is_none());
 }
 
+// A local width response modifies the animated scale about the authored
+// anchor. No expression text or script engine is required during playback.
+fn width_factor(curve: &[f64; 17], ratio: f64) -> Option<f64> {
+    if !(0.25..=4.).contains(&ratio) || curve[8] != 1. || curve.iter().any(|x| !x.is_finite() || *x <= 0.) {
+        return None;
+    }
+    let x = ratio.log2() * 4. + 8.;
+    let i = (x as usize).min(15);
+    let f = curve[i] + (curve[i + 1] - curve[i]) * (x - i as f64);
+    (0.125..=8.).contains(&f).then_some(f)
+}
+
+fn respond(layer: &EffectInstance, spec: &mut LayerSpec) -> Option<()> {
+    let ParamValue::Text(source) = &layer.params.get("fc_width_source")?.value else { return None };
+    let LayerContent::Text(now) = &spec.content else { return None };
+    if source == &now.text || now.text.len() > 1024 || source.len() > 1024 || spec.transform.rotation != 0. {
+        return None;
+    }
+    let ParamValue::Text(data) = &layer.params.get("fc_width_curve")?.value else { return None };
+    if data.len() > 512 {
+        return None;
+    }
+    let curve = serde_json::from_str::<[f64; 17]>(data).ok()?;
+    let mut stored = spec.clone();
+    let LayerContent::Text(orig) = &mut stored.content else { return None };
+    orig.text.clone_from(source);
+    let width = |s: &LayerSpec| {
+        let [x, _, r, _] = super::text_ink_bounds(s)?;
+        Some(r - x)
+    };
+    let f = width_factor(&curve, width(spec)? / width(&stored)?)?;
+    spec.transform.scale.x *= f;
+    spec.transform.scale.y *= f;
+    Some(())
+}
+
+#[test]
+fn width_factor_interpolates_and_limits_extrapolation() {
+    let curve = std::array::from_fn(|i| 2f64.powf((8. - i as f64) / 4.));
+    assert_eq!(width_factor(&curve, 2.), Some(0.5));
+    assert_eq!(width_factor(&curve, 0.), None);
+}
+
 pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
+    for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs.iter_mut()) {
+        let _ = respond(layer, spec);
+    }
     if effects.iter().any(|l| l.params.contains_key("fc_fitted_width")) {
         let _ = refit(effects, specs);
     }

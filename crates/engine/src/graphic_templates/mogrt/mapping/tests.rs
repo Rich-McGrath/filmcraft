@@ -417,7 +417,10 @@ fn shared_color_links_do_not_override_unrelated_text_instances() {
             set(l, "fc_fill_link", V::Text(item.id.clone()));
         }
     }
+    set(&mut t.layers[1], "fc_glow_a_link", V::Text(item.id.clone()));
+    set(&mut t.layers[1], "fc_glow_a", V::Color([1.; 4]));
     bind_fills(&source, &mut t);
+    assert_eq!(crate::graphic_templates::control_targets(&t.layers, 0, "fill_color"), vec![(0, "fill_color"), (1, "fc_glow_a"), (2, "fill_color")]);
     assert_eq!(t.controls.iter().filter(|c| c.id == item.id && c.param == "fill_color").count(), 1);
     let targets = crate::graphic_templates::text_instances;
     assert_eq!(targets(&t.layers, 0, "fill_color"), vec![0, 2]);

@@ -202,6 +202,8 @@ pub struct LinearGradient {
     pub angle: f32,
     /// Offset along the ramp, as a percentage of its full span.
     pub offset: f32,
+    /// Optional radial center relative to the top left, and radius in local pixels.
+    pub radial: Option<[f32; 3]>,
 }
 
 /// Fill / strokes / background / shadow of a layer (colours are sRGB-encoded straight RGBA).
@@ -466,6 +468,11 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
                 end: cc(e, "gradient_end", t),
                 angle: ff(e, "gradient_angle", t),
                 offset: ff(e, "gradient_offset", t).clamp(-100.0, 100.0),
+                radial: e.params.get("fc_gradient_radius").and_then(|r| {
+                    let radius = r.value_at(t).as_f64()?;
+                    let p = vv(e, "fc_gradient_center", t);
+                    ((0.001..=100000.).contains(&radius) && p.x.abs() <= 100000. && p.y.abs() <= 100000.).then_some([p.x as f32, p.y as f32, radius as f32])
+                }),
             }),
             strokes,
             background,

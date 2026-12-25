@@ -345,6 +345,21 @@ fn linear_gradient_blends_in_linear_light_and_turns_with_the_layer() {
 }
 
 #[test]
+fn radial_gradient_uses_source_coordinates() {
+    let mut shape = new_shape_layer(0, Vec2::new(100.0, 100.0), Vec2::new(80.0, 40.0), vec![]);
+    set(&mut shape, "fill_kind", ParamValue::Choice(1));
+    set(&mut shape, "gradient_start", ParamValue::Color([0., 0., 0., 1.]));
+    set(&mut shape, "gradient_end", ParamValue::Color([1.; 4]));
+    shape.params.insert("fc_gradient_center".into(), filmcraft_project::Param::new(ParamValue::Vec2(Vec2::new(20.5, 20.5))));
+    shape.params.insert("fc_gradient_radius".into(), filmcraft_project::Param::new(ParamValue::Float(15.)));
+    let mut img = Image::new(200, 200);
+    render_graphic_layers(&[shape], Tick::ZERO, (200, 200), &Affine::IDENTITY, &mut img);
+    assert!(img.get(80, 100)[0] < 0.01);
+    assert!(img.get(95, 100)[0] > 0.99);
+    assert_eq!(img.get(88, 100), img.get(80, 108));
+}
+
+#[test]
 fn gradient_position_slides_the_ramp_without_moving_the_shape() {
     let mut shape = new_shape_layer(0, Vec2::new(100.0, 100.0), Vec2::new(80.0, 40.0), vec![]);
     set(&mut shape, "fill_kind", ParamValue::Choice(1));
