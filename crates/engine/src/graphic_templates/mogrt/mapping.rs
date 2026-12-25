@@ -80,6 +80,34 @@ fn animate(param: &mut Param, clock: (u64, u64), duration: Tick, keys: impl Iter
     Some(())
 }
 
+/// Apply only a published value with a known channel and an actual destination.
+/// In particular every new text layer has shadow parameters, even when its
+/// source has no shadow. Those defaults are not an effect binding.
+fn bind(layer: &mut EffectInstance, item: &craft_mogrt::Item, channel: Channel) -> Option<TemplateControl> {
+    let Role::Editable { default, .. } = &item.role else { return None };
+    if matches!(channel, Channel::Color | Channel::Opacity | Channel::Only) && layer.params.get("shadow")?.value != V::Bool(true) {
+        return None;
+    }
+    let (param, kind, value) = match (channel, default) {
+        (Channel::Text, DefaultValue::Text(t)) => ("text", ControlKind::Text, V::Text(t.clone())),
+        (Channel::Color, DefaultValue::Rgba(c)) => ("shadow_color", ControlKind::Color, V::Color(c.map(|v| v as f32))),
+        (Channel::Only, DefaultValue::Checkbox(b)) => ("shadow_only", ControlKind::Checkbox, V::Bool(*b)),
+        (Channel::Opacity, DefaultValue::Slider { value, min: Some(0.), max: Some(100.) }) => ("shadow_opacity", ControlKind::Slider, V::Float(*value)),
+        (Channel::Rotation, DefaultValue::Slider { value, .. }) => ("rotation", ControlKind::Slider, V::Float(*value)),
+        (Channel::LayerOpacity, DefaultValue::Slider { value, .. }) => ("opacity", ControlKind::Slider, V::Float(*value)),
+        _ => return None,
+    };
+    if layer.params.get(param)?.is_animated() {
+        return None;
+    }
+    let (min, max) = match default {
+        DefaultValue::Slider { min, max, .. } => (*min, *max),
+        _ => (None, None),
+    };
+    set(layer, param, value);
+    Some(TemplateControl { id: item.id.clone(), name: item.label.clone(), kind, layer: layer_uid(layer), param: param.into(), min, max })
+}
+
 pub(super) fn resolve(source: &Template, comp: Composition, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
     let mut layers = Vec::new();
     let mut ids = Vec::new();
@@ -92,30 +120,14 @@ pub(super) fn resolve(source: &Template, comp: Composition, id: &str, duration: 
     let mut controls = Vec::new();
     let mut ids_for_controls = ControlIds::new(source);
     for item in &source.items {
-        let Role::Editable { default, font } = &item.role else { continue };
+        let Role::Editable { font, .. } = &item.role else { continue };
         let target = comp.controls.get(&item.id)?;
         let l = layers.get_mut(ids.iter().position(|v| *v == (target.composition, target.layer))?)?;
-        let (param, kind, value) = match (target.channel, default) {
-            (Channel::Text, DefaultValue::Text(t)) => ("text", ControlKind::Text, V::Text(t.clone())),
-            (Channel::Color, DefaultValue::Rgba(c)) => ("shadow_color", ControlKind::Color, V::Color(c.map(|v| v as f32))),
-            (Channel::Only, DefaultValue::Checkbox(b)) => ("shadow_only", ControlKind::Checkbox, V::Bool(*b)),
-            (Channel::Opacity, DefaultValue::Slider { value, .. }) => ("shadow_opacity", ControlKind::Slider, V::Float(*value)),
-            (Channel::Rotation, DefaultValue::Slider { value, .. }) => ("rotation", ControlKind::Slider, V::Float(*value)),
-            (Channel::LayerOpacity, DefaultValue::Slider { value, .. }) => ("opacity", ControlKind::Slider, V::Float(*value)),
-            _ => return None,
-        };
-        if l.params.get(param).is_some_and(Param::is_animated) {
-            return None;
-        }
-        set(l, param, value);
+        let control = bind(l, item, target.channel)?;
         if item.hidden {
             continue;
         }
-        let (min, max) = match default {
-            DefaultValue::Slider { min, max, .. } => (*min, *max),
-            _ => (None, None),
-        };
-        controls.push(TemplateControl { id: item.id.clone(), name: item.label.clone(), kind, layer: layer_uid(l), param: param.into(), min, max });
+        controls.push(control);
         if let Some(style) = font {
             ids_for_controls.font_controls(&mut controls, item, l, style);
         }
@@ -276,6 +288,9 @@ pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, durat
         if matches.next().is_some() || order.contains(&uid) {
             return None;
         }
+        let key = (input.composition, input.id);
+        let fixed_rotation = input.rotations.is_empty();
+        let fixed_opacity = input.opacities.is_empty();
         let Some(mut native) = build(input, clock, duration) else { continue };
         let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
         native.params.insert("text".into(), layer.params.remove("text")?);
@@ -283,6 +298,24 @@ pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, durat
         if layer.params.get("position")?.is_animated() {
             // A scalar position edit would erase the imported motion.
             template.controls.retain(|c| c.layer != uid || c.param != "position");
+        }
+        // A slider on a different composition can reuse the same layer ID.
+        // Only the reader's exact target permits binding it to this layer.
+        for item in source.items.iter().filter(|i| !i.hidden) {
+            let Some(target) = comp.controls.get(&item.id) else { continue };
+            if (target.composition, target.layer) != key
+                || target.channel == Channel::Text
+                || (target.channel == Channel::Rotation && !fixed_rotation)
+                || (target.channel == Channel::LayerOpacity && !fixed_opacity)
+                || comp.controls.values().filter(|t| *t == target).count() != 1
+                || template.controls.iter().any(|c| c.id == item.id)
+            {
+                continue;
+            }
+            if let Some(control) = bind(layer, item, target.channel) {
+                template.controls.retain(|c| c.layer != uid || c.param != control.param);
+                template.controls.push(control);
+            }
         }
         order.push(uid);
     }

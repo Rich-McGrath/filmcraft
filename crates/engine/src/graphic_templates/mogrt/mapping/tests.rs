@@ -173,3 +173,68 @@ fn fractional_frame_clock_preserves_key_landing_and_clip_end() {
     assert_eq!(p.value_at(duration), V::Float(100.));
     assert!(animate(&mut p, (0, 1), duration, [(0, V::Float(0.))].into_iter()).is_none());
 }
+
+#[test]
+fn partial_text_keeps_only_real_shadow_bindings_on_the_recovered_layer() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    let decode = || craft_mogrt::composition::decode(&report).unwrap();
+    let apply = |comp| partial_text(&report.template, comp, "partial", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap().0.template;
+    let comp = decode();
+    let property = |channel| comp.controls.iter().find(|(_, t)| t.channel == channel).unwrap().0.clone();
+    let text = property(Channel::Text);
+    let color = property(Channel::Color);
+    let opacity = property(Channel::Opacity);
+    let only = property(Channel::Only);
+    let template = apply(decode());
+    let uid = template.controls.iter().find(|c| c.id == text).unwrap().layer;
+    for (id, param) in [(&color, "shadow_color"), (&opacity, "shadow_opacity"), (&only, "shadow_only")] {
+        let control = template.controls.iter().find(|c| c.id == *id).unwrap();
+        assert_eq!(control.layer, uid);
+        assert_eq!(control.param, param);
+    }
+
+    let mut foreign = decode();
+    foreign.controls.get_mut(&color).unwrap().composition ^= 1;
+    let template = apply(foreign);
+    assert!(!template.controls.iter().any(|c| c.id == color));
+    assert!(template.controls.iter().any(|c| c.id == opacity));
+
+    let mut missing = decode();
+    for layer in &mut missing.layers {
+        if let Content::Text { shadow, .. } = &mut layer.content {
+            *shadow = None;
+        }
+    }
+    let template = apply(missing);
+    assert!(template.controls.iter().any(|c| c.id == text));
+    assert!(!template.controls.iter().any(|c| c.param.starts_with("shadow_")));
+}
+
+#[test]
+fn partial_slider_cannot_overwrite_authored_motion() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    for (channel, param) in [(Channel::Rotation, "rotation"), (Channel::LayerOpacity, "opacity")] {
+        for animated in [false, true] {
+            let mut comp = craft_mogrt::composition::decode(&report).unwrap();
+            let (id, target) = comp.controls.iter_mut().find(|(_, t)| t.channel == Channel::Opacity).unwrap();
+            let id = id.clone();
+            target.channel = channel;
+            let layer = comp.layers.iter_mut().find(|l| l.id == target.layer && l.composition == target.composition).unwrap();
+            if animated {
+                let keys = if channel == Channel::Rotation { &mut layer.rotations } else { &mut layer.opacities };
+                *keys = vec![(0, 25.), (100, 75.)];
+            }
+            comp.timescale = 100;
+            let (result, _) = partial_text(&report.template, comp, "partial", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+            let template = result.template;
+            assert_eq!(template.controls.iter().any(|c| c.id == id && c.param == param), !animated);
+            if animated {
+                let curve = &template.layers[0].params[param];
+                assert_eq!(curve.value_at(Tick::ZERO), V::Float(25.));
+                assert_eq!(curve.value_at(Tick(TICKS_PER_SECOND)), V::Float(75.));
+            }
+        }
+    }
+}
