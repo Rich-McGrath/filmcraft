@@ -614,3 +614,55 @@ fn native_masks_compose_in_layer_space_and_reject_mismatched_topology() {
     let broken = render(json!([{"mode":"add","keys":[{"tick":0,"vertices":lens},{"tick":100,"vertices":mask_rect(-10,10)}]}]));
     assert!(ink_box(&broken).is_none());
 }
+
+#[test]
+fn native_mask_soft_edges_follow_key_time_and_cached_gpu_frames() {
+    use filmcraft_frame::PixelData;
+    use serde_json::json;
+    let key = |tick: i32, expansion: i32, feather: i32| json!({"tick":tick,"vertices":mask_rect(-10,10),"expansion":expansion,"feather":feather});
+    let layer = masked_shape(json!([{"mode":"add","keys":[key(0,-8,0),key(100,8,0),key(200,8,20)]}]));
+    let item = graphic_item(vec![layer]);
+    let canvas = (160, 120);
+    // Sample 5.5 pixels beyond the original edge. Only feather and
+    // expansion vary, so each must independently invalidate both caches.
+    let at = |tick: i64, col: usize| {
+        let mut img = Image::new(160, 120);
+        render_graphic(&item, Tick(tick), canvas, &Affine::IDENTITY, &mut img);
+        let (frame, dx, dy) = plan_graphic(&item, Tick(tick), canvas, &Affine::IDENTITY, 160, 120).unwrap();
+        let PixelData::RgbaF32(px) = &frame.data else { panic!() };
+        let i = ((60 - dy as usize) * frame.width as usize + col - dx as usize) * 4;
+        let p = img.get(col, 60);
+        assert_eq!(px.as_slice()[i + 3], p[3]);
+        assert!((p[0] - p[3]).abs() < 0.001);
+        p[3]
+    };
+    assert_eq!(at(0, 85), 0.);
+    assert_eq!(at(50, 85), 1.);
+    assert_eq!(at(50, 95), 0.);
+    assert_eq!(at(100, 95), 1.);
+    assert!((at(150, 95) - crate::mask::falloff(2.5, 10.)).abs() < 0.001);
+    assert!((at(200, 95) - crate::mask::falloff(2.5, 20.)).abs() < 0.001);
+    assert_eq!(at(100, 95), 1.);
+}
+
+#[test]
+fn native_mask_edge_width_scales_with_layer_axes_and_rejects_invalid_radii() {
+    use serde_json::json;
+    let render = |feather: i32, expansion: i32, inverted: bool| {
+        let layer =
+            masked_shape(json!([{"mode":"add","inverted":inverted,"keys":[{"tick":0,"vertices":mask_rect(-10,10),"feather":feather,"expansion":expansion}]}]));
+        let mut img = Image::new(320, 120);
+        render_graphic_layers(&[layer], Tick::ZERO, (160, 120), &Affine::scale(2., 1.), &mut img);
+        img
+    };
+    let positive = render(20, 8, false);
+    let inverse = render(20, 8, true);
+    // Layer-space x=15.25, so the expanded right edge at x=18
+    // is 2.75 layer pixels from this sample after the horizontal stretch.
+    let a = positive.get(190, 60)[3];
+    assert!((a - crate::mask::falloff(2.75, 20.)).abs() < 0.001);
+    assert!((a + inverse.get(190, 60)[3] - 1.).abs() < 0.001);
+    for (f, e) in [(-1, 0), (4097, 0), (10, -4097), (0, 4097)] {
+        assert!(ink_box(&render(f, e, false)).is_none());
+    }
+}

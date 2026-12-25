@@ -29,6 +29,10 @@ struct Key {
     vertices: Vec<[f32; 6]>,
     #[serde(default = "opaque")]
     opacity: f32,
+    #[serde(default)]
+    feather: f32,
+    #[serde(default)]
+    expansion: f32,
 }
 
 fn opaque() -> f32 {
@@ -39,6 +43,8 @@ pub(super) struct Sample {
     mode: Mode,
     inverted: bool,
     opacity: f32,
+    feather: f32,
+    expansion: f32,
     vertices: Vec<[f32; 6]>,
 }
 
@@ -47,6 +53,8 @@ impl Hash for Sample {
         self.mode.hash(h);
         self.inverted.hash(h);
         self.opacity.to_bits().hash(h);
+        self.feather.to_bits().hash(h);
+        self.expansion.to_bits().hash(h);
         self.vertices.len().hash(h);
         for v in self.vertices.iter().flatten() {
             v.to_bits().hash(h);
@@ -60,10 +68,13 @@ impl Track {
         if !(2..=512).contains(&n)
             || self.keys.len() > 256
             || self.keys.windows(2).any(|w| w[0].tick >= w[1].tick)
-            || self
-                .keys
-                .iter()
-                .any(|k| k.vertices.len() != n || !(0.0..=1.0).contains(&k.opacity) || !k.vertices.iter().flatten().all(|x| x.abs() <= 1_000_000.))
+            || self.keys.iter().any(|k| {
+                k.vertices.len() != n
+                    || !(0.0..=1.0).contains(&k.opacity)
+                    || !(0.0..=4096.).contains(&k.feather)
+                    || !(-4096.0..=4096.).contains(&k.expansion)
+                    || !k.vertices.iter().flatten().all(|x| x.abs() <= 1_000_000.)
+            })
         {
             return None;
         }
@@ -73,7 +84,14 @@ impl Track {
         let u = if a.tick == b.tick { 0. } else { (tick.abs_diff(a.tick) as f64 / b.tick.abs_diff(a.tick) as f64) as f32 };
         let lerp = |x: f32, y: f32| x + (y - x) * u;
         let vertices = a.vertices.iter().zip(&b.vertices).map(|(p, q)| std::array::from_fn(|j| lerp(p[j], q[j]))).collect();
-        Some(Sample { mode: self.mode, inverted: self.inverted, opacity: lerp(a.opacity, b.opacity), vertices })
+        Some(Sample {
+            mode: self.mode,
+            inverted: self.inverted,
+            opacity: lerp(a.opacity, b.opacity),
+            feather: lerp(a.feather, b.feather),
+            expansion: lerp(a.expansion, b.expansion),
+            vertices,
+        })
     }
 }
 
@@ -112,26 +130,93 @@ impl Sample {
     }
 }
 
+/// Measure edge distance in layer units. For similarity transforms, the
+/// existing scanline mask engine can work directly on the tight device raster.
+/// For stretched or skewed layers, map samples back to a uniformly scaled
+/// coordinate space instead, so horizontal and vertical radii remain correct.
+fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w: usize, h: usize, budget: &mut usize) -> Option<Vec<f32>> {
+    use crate::mask::{FlatMask, coverage_at};
+    use rayon::prelude::*;
+    let scale = filmcraft_text::raster::xform_scale(m);
+    if !scale.is_finite() || scale <= 0. || scale > 1_000_000. || w > 32768 || h > 32768 {
+        return None;
+    }
+    let (ox, oy) = (origin.0 as f32, origin.1 as f32);
+    let xlen = m[0].hypot(m[1]);
+    let ylen = m[2].hypot(m[3]);
+    let dot = m[0] * m[2] + m[1] * m[3];
+    let uniform = (xlen - ylen).abs() <= scale * 1e-5 && dot.abs() <= scale * scale * 1e-5;
+    let inv = super::invert_xform(m)?;
+    let local = |x: f32, y: f32| {
+        let (u, v) = apply(&inv, x, y);
+        [u * scale, v * scale]
+    };
+    let mut pts: Vec<_> = path.contours.iter().flatten().map(|&(x, y)| if uniform { [x - ox, y - oy] } else { local(x, y) }).collect();
+    if pts.first() == pts.last() {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return Some(vec![0.; w * h]);
+    }
+    if !pts.iter().flatten().all(|p| p.is_finite()) {
+        return None;
+    }
+    let flat = FlatMask {
+        pts,
+        feather: sample.feather * scale,
+        expansion: sample.expansion * scale,
+        opacity: 1.,
+        inverted: false,
+        mode: filmcraft_project::MaskMode::Add,
+    };
+    // Charge distance tests before entering the per-pixel loop. The scanline
+    // path tests edges only on rows within their expanded vertical span.
+    if uniform {
+        let band = flat.expansion.abs() + 0.5 * flat.feather.max(1.) + 1.;
+        for (a, b) in flat.pts.iter().zip(flat.pts.iter().cycle().skip(1)) {
+            let rows = ((a[1] - b[1]).abs() + 2. * band + 2.).ceil().min(h as f32) as usize;
+            *budget = budget.checked_sub(rows.checked_mul(w)?)?;
+        }
+        return crate::mask::coverage(&[flat], w, h);
+    }
+    *budget = budget.checked_sub(flat.pts.len().checked_mul(w)?.checked_mul(h)?)?;
+    let mut plane = vec![0.; w * h];
+    plane.par_chunks_mut(w).enumerate().for_each(|(row, line)| {
+        for (col, alpha) in line.iter_mut().enumerate() {
+            let [x, y] = local(ox + col as f32 + 0.5, oy + row as f32 + 0.5);
+            *alpha = coverage_at(std::slice::from_ref(&flat), x, y).unwrap_or(0.);
+        }
+    });
+    Some(plane)
+}
+
 /// Rasterize one path at a time into a reusable scratch plane. Never allocate
 /// from the mask's own bounds, which may extend far beyond the image.
 pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usize, h: usize) -> Option<Mask> {
     let first = samples.first()?;
     let area = w.checked_mul(h)?;
-    if area > 16 << 20 || area.checked_mul(samples.len())? > 128 << 20 {
+    if area == 0 || area > 16 << 20 || area.checked_mul(samples.len())? > 128 << 20 {
         return None;
     }
     let mut out = Mask::new(w, h);
     if matches!(first.mode, Mode::Subtract | Mode::Intersect) {
         out.a.fill(1.)
     }
-    let mut scratch = Mask::new(w, h);
+    let mut scratch = Mask { w, h, a: Vec::new() };
+    let mut distance_budget = 512usize << 20;
     let mut budget = 64usize << 20;
     for sample in samples {
         let path = sample.path(m);
         let edges: usize = path.contours.iter().map(Vec::len).sum();
         budget = budget.checked_sub(edges.checked_mul(h)?)?;
-        scratch.a.fill(0.);
-        fill_into(&path, &mut scratch, -(origin.0 as f32), -(origin.1 as f32));
+        if sample.feather == 0. && sample.expansion == 0. {
+            scratch.a.clear();
+            scratch.a.resize(area, 0.);
+            fill_into(&path, &mut scratch, -(origin.0 as f32), -(origin.1 as f32));
+        } else {
+            drop(std::mem::take(&mut scratch.a));
+            scratch.a = edge_coverage(sample, &path, m, origin, w, h, &mut distance_budget)?;
+        }
         for (a, &b) in out.a.iter_mut().zip(&scratch.a) {
             let alpha = sample.opacity * if sample.inverted { 1. - b } else { b };
             *a = match sample.mode {
