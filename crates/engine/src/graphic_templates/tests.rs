@@ -179,7 +179,7 @@ fn template_export_install_apply_round_trip() {
 
 // Local, privately held T1–T4 from blank projects, made under the contributor's
 // direction in a separate UI session. The manifest records origin and hashes.
-fn local_template(name: &str) -> Option<Vec<u8>> {
+pub(super) fn local_template(name: &str) -> Option<Vec<u8>> {
     let Some(root) = std::env::var_os("CRAFT_MOGRT") else {
         assert!(std::env::var_os("CRAFT_MOGRT_REQUIRED").is_none(), "Set CRAFT_MOGRT to the private Tier 1 folder");
         eprintln!("No local MOGRT corpus supplied");
@@ -1101,4 +1101,29 @@ fn legacy_points_require_unambiguous_host_confirmation() {
     assert!(apply(&mut source).is_some());
     assert!(matches!(source.items[0].role, Role::Editable { default: Value::Pair([32., 64.]), .. }));
     assert!(apply(&mut source).is_none());
+}
+
+#[test]
+fn native_mogrt_swatch_preserves_alpha_and_invalid_batch_rolls_back() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = demo("gt-native-swatch");
+    s.prefs_path = Some(dir.path().join("prefs.json"));
+    let file = dir.path().join("source.mogrt");
+    std::fs::write(&file, bytes).unwrap();
+    let card = s.execute("graphics.template.install", json!({"path":file})).unwrap();
+    let c = clip_of(&s.execute("graphics.template.apply", json!({"template":card["id"]})).unwrap());
+    let key = card["controls"][1]["id"].as_str().unwrap();
+    let swatch = |s: &mut Session| {
+        let list = s.execute("graphics.template.controls", json!({"clip":c.0})).unwrap();
+        list["controls"].as_array().unwrap().iter().find(|p| p["id"] == key).unwrap()["value"].clone()
+    };
+    for (input, expected) in [("#aabbcc40", "#aabbcc40"), ("#001122", "#00112240"), ("#445566ff", "#445566")] {
+        s.execute("graphics.template.set", json!({"clip":c.0,"control":key,"value":input})).unwrap();
+        assert_eq!(swatch(&mut s), expected);
+    }
+    let undo = s.history.undo.len();
+    assert!(s.execute("graphics.template.set", json!({"clip":c.0,"values":{(key):"#102030","zzzz_missing":false}})).is_err());
+    assert_eq!(s.history.undo.len(), undo);
+    assert_eq!(swatch(&mut s), "#445566");
 }

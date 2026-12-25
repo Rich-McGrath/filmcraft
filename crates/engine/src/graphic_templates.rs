@@ -307,12 +307,7 @@ fn control_value(it: &TrackItem, c: &TemplateControl, mt: Tick) -> Value {
             json!({"family": t, "style": style})
         }
         ParamValue::Text(t) => json!(t),
-        ParamValue::Color(c) => json!(format!(
-            "#{:02x}{:02x}{:02x}",
-            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8
-        )),
+        ParamValue::Color(c) => json!(filmcraft_color::to_hex(c)),
         ParamValue::Vec2(v) => json!([v.x, v.y]),
         ParamValue::Bool(b) => json!(b),
         ParamValue::Float(f) => json!(f),
@@ -338,12 +333,16 @@ fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, 
     let tl = s.playhead().clamp(it.start, it.end() - Tick(1));
     let mut n = 0;
     for (k, v) in values {
-        let c = link
-            .controls
-            .iter()
-            .find(|c| c.id == *k)
-            .or_else(|| link.controls.iter().find(|c| c.name.eq_ignore_ascii_case(k)))
-            .ok_or_else(|| bad("graphics.template.set", format!("the template has no property `{k}`")))?;
+        let c = if let Some(exact) = link.controls.iter().find(|c| c.id == *k) {
+            exact
+        } else {
+            let mut named = link.controls.iter().filter(|c| c.name.eq_ignore_ascii_case(k));
+            let c = named.next().ok_or_else(|| bad("graphics.template.set", format!("the template has no property `{k}`")))?;
+            if named.next().is_some() {
+                return Err(bad("graphics.template.set", format!("multiple properties named `{k}`, use a control ID")));
+            }
+            c
+        };
         let ei = it
             .effects
             .iter()
@@ -359,8 +358,23 @@ fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, 
                     props.insert("font_style".into(), st.clone());
                 }
             }
+            (ControlKind::Color, Value::String(hex))
+                if link.id.starts_with("mogrt:") && !c.param.starts_with("fc_live_") && hex.trim().trim_start_matches('#').len() == 6 =>
+            {
+                // A swatch edit supplies RGB only. Preserve the authored alpha
+                // unless the caller has explicitly sent RGBA.
+                let mut color = filmcraft_color::parse_hex(hex).ok_or_else(|| bad("graphics.template.set", "invalid RGB color"))?;
+                if let Some(previous) = it.effects[ei].params.get(&c.param).and_then(|p| p.value_at(it.source_time_at(tl)).as_color()) {
+                    color[3] = previous[3];
+                }
+                props.insert(c.param.clone(), json!(color));
+            }
             (ControlKind::Slider, Value::Number(x)) => {
-                let x = x.as_f64().unwrap_or(0.0).clamp(c.min.unwrap_or(f64::MIN), c.max.unwrap_or(f64::MAX));
+                let (min, max) = (c.min.unwrap_or(f64::MIN), c.max.unwrap_or(f64::MAX));
+                if !min.is_finite() || !max.is_finite() || min > max {
+                    return Err(bad("graphics.template.set", "invalid slider bounds"));
+                }
+                let x = x.as_f64().unwrap_or(0.0).clamp(min, max);
                 props.insert(c.param.clone(), json!(x));
             }
             _ => {
@@ -1378,7 +1392,7 @@ pub fn commands() -> Vec<CommandSpec> {
                 }
                 // a drag's values fold into one step; a standalone change is its own
                 let merge = gesture_merge(s, p, "graphics.template.set", clip);
-                let n = s.one_undo_step("Change Template Property", |s| set_controls(s, clip, &vals, merge.as_deref()))?;
+                let n = s.one_undo_step_or_none("Change Template Property", |s| set_controls(s, clip, &vals, merge.as_deref()))?;
                 Ok(json!({"clip": clip.0, "set": n}))
             },
         ),
