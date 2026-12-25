@@ -491,6 +491,19 @@ Animated stops and other midpoint values remain unsupported.
 The slider range is 0–100 percent. Crossing two transparency stops swaps
 their spatial order while preserving each stop's associated opacity.
 
+For newly imported shape paths, FilmCraft keeps layer masks separate from
+the path outline. It can apply a single Transform effect with fixed anchor,
+position and rotation, equal-axis scale and opacity. Keyed and supported
+expression-driven scale and opacity are sampled on the layer clock.
+Overlapping fade curves, skew and unequally scaled axes can remain partial.
+A single supported Drop Shadow and a layer-local Color Overlay may also
+appear. **Overlay color** edits the recovered tint separately from the ramp.
+The overlay applies to the recovered raster, so effect ordering can differ.
+
+The default SDR path preview mixes opacity in display space. Explicit
+linear blending or a linear working space retains linear compositing.
+Custom profiles and the composite of a whole nested group remain approximate.
+
 The reader distinguishes an omitted default ramp from unavailable custom
 colors. Where a background palette is available, **Preview missing gradient
 colors** can show substitute colors or a white fade for unsupported stops.

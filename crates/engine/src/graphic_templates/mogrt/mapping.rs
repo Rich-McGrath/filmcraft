@@ -22,7 +22,10 @@ pub(super) fn measure_text(text: &str, face: &str, size: f64, align: u32) -> Opt
     Some([x, y, r - x, b - y])
 }
 
-fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
+fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
+    let mut layer_shadow = input.take_vector_shadow();
+    let overlay = input.vector_overlay();
+    let encoded = !input.omitted_channels().contains(&"vector_linear_blend");
     let response = input.width_response();
     let glow = input.glow();
     let unknown_palette = input.omitted_channels().contains(&"glow_unknown_palette");
@@ -47,18 +50,7 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
             set(&mut l, "font", V::Text(face));
             set(&mut l, "align", V::Choice(input.alignment));
             set(&mut l, "fill_color", V::Color(fill));
-            if let Some(s) = shadow {
-                set(&mut l, "shadow", V::Bool(true));
-                set(&mut l, "shadow_only", V::Bool(s.only));
-                set(&mut l, "shadow_color", V::Color(s.color));
-                set(&mut l, "shadow_opacity", V::Float(s.opacity));
-                set(&mut l, "shadow_angle", V::Float(s.direction));
-                set(&mut l, "shadow_distance", V::Float(s.distance));
-                set(&mut l, "shadow_blur", V::Float(s.softness));
-                for (name, track) in ["shadow_opacity", "shadow_angle", "shadow_distance", "shadow_blur"].into_iter().zip(s.motion) {
-                    animate(l.params.get_mut(name)?, clock, duration, track.into_iter().map(|(t, v)| (t, V::Float(v))))?;
-                }
-            }
+            layer_shadow = shadow;
             l
         }
         Content::Rectangle { size: [w, h], fill, stroke, width } => {
@@ -72,6 +64,18 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
         }
         _ => return None,
     };
+    if let Some(s) = layer_shadow {
+        set(&mut l, "shadow", V::Bool(true));
+        set(&mut l, "shadow_only", V::Bool(s.only));
+        set(&mut l, "shadow_color", V::Color(s.color));
+        set(&mut l, "shadow_opacity", V::Float(s.opacity));
+        set(&mut l, "shadow_angle", V::Float(s.direction));
+        set(&mut l, "shadow_distance", V::Float(s.distance));
+        set(&mut l, "shadow_blur", V::Float(s.softness));
+        for (name, track) in ["shadow_opacity", "shadow_angle", "shadow_distance", "shadow_blur"].into_iter().zip(s.motion) {
+            animate(l.params.get_mut(name)?, clock, duration, track.into_iter().map(|(t, v)| (t, V::Float(v))))?;
+        }
+    }
     if let Some(g) = grid {
         set(&mut l, "fc_grid_anchor", V::Vec2(Vec2::new(g.anchor[0], g.anchor[1])));
         set(&mut l, "fc_grid_cell", V::Vec2(Vec2::new(g.cell[0], g.cell[1])));
@@ -83,6 +87,11 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
     }
     if outline {
         set(&mut l, "fc_vector_outline", V::Bool(true));
+        set(&mut l, "fc_encoded_over", V::Bool(encoded));
+        if let Some((color, mode)) = overlay {
+            set(&mut l, "fc_style_color", V::Color(color));
+            set(&mut l, "fc_style_mode", V::Text(mode.into()));
+        }
     }
     if let Some(mode) = blend {
         set(&mut l, "fc_vector_blend", V::Text(mode.into()));
@@ -671,6 +680,9 @@ fn path_controls(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
             toggle = true;
             add("Preview missing gradient colors".into(), "fc_path_preview", ControlKind::Checkbox);
             warnings.push("Some gradient colors are unavailable. FilmCraft previews these fills using background colors or a white fade. Turn off Preview missing gradient colors to hide the substitute fills.".into());
+        }
+        if layer.params.contains_key("fc_style_color") {
+            add(format!("Shape {} · Overlay color", i + 1), "fc_style_color", ControlKind::Color);
         }
         if layer.params.contains_key("fc_path_stored") {
             warnings.push(format!("Shape {} uses its stored path. Its path expression is unsupported.", i + 1));

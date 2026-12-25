@@ -578,6 +578,22 @@ fn mask_rect(left: i32, right: i32) -> [[i32; 6]; 4] {
 }
 
 #[test]
+fn vector_outline_keeps_a_separate_animated_subtract_mask() {
+    let mut layer = masked_shape(serde_json::json!([
+        {"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-30,30)}]},
+        {"mode":"subtract","keys":[{"tick":0,"vertices":mask_rect(-10,10)},{"tick":100,"vertices":mask_rect(10,30)}]}
+    ]));
+    layer.params.insert("fc_vector_outline".into(), filmcraft_project::Param::new(ParamValue::Bool(true)));
+    let sample = |t| {
+        let mut img = Image::new(160, 120);
+        render_graphic_layers(std::slice::from_ref(&layer), Tick(t), (160, 120), &Affine::IDENTITY, &mut img);
+        [40, 60, 80, 100, 120].map(|x| img.get(x, 60)[3])
+    };
+    assert_eq!(sample(0), [0., 1., 0., 1., 0.]);
+    assert_eq!(sample(100), [0., 1., 1., 0., 0.]);
+}
+
+#[test]
 fn vector_ramp_stays_in_layer_space_as_the_path_moves() {
     use serde_json::json;
     let mut l = masked_shape(json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-30,30)},{"tick":100,"vertices":mask_rect(-10,40)}]}]));
