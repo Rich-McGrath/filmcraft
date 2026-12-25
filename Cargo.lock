@@ -1470,6 +1470,9 @@ dependencies = [
 [[package]]
 name = "craft-aep"
 version = "0.1.0"
+dependencies = [
+ "craft-xml",
+]
 
 [[package]]
 name = "craft-ai-agents"

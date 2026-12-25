@@ -244,6 +244,7 @@ fn path_gradient(e: &EffectInstance, t: Tick) -> Option<VectorGradient> {
     }
     stops.first_mut()?.1 = cc(e, "gradient_start", t);
     stops.last_mut()?.1 = cc(e, "gradient_end", t);
+    let standalone = e.params.contains_key("fc_path_alpha_value_0");
     let mut alpha_stops = Vec::with_capacity(stops.len());
     let count = stops.len();
     for (i, (p, c)) in stops.iter_mut().enumerate() {
@@ -253,11 +254,31 @@ fn path_gradient(e: &EffectInstance, t: Tick) -> Option<VectorGradient> {
         {
             *c = value.value_at(t).as_color()?;
         }
+        if c.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        if standalone {
+            continue;
+        }
         let at = if let Some(value) = e.params.get(&format!("fc_path_alpha_pos_{i}")) { (value.value_at(t).as_f64()? / 100.) as f32 } else { *p };
-        if !(0.0..=1.).contains(&at) || c.iter().any(|v| !v.is_finite()) {
+        if !(0.0..=1.).contains(&at) {
             return None;
         }
         alpha_stops.push((at, c[3].clamp(0., 1.)));
+    }
+    if standalone {
+        for i in 0..64 {
+            let Some(value) = e.params.get(&format!("fc_path_alpha_value_{i}")) else { break };
+            let at = (e.params.get(&format!("fc_path_alpha_pos_{i}"))?.value_at(t).as_f64()? / 100.) as f32;
+            let alpha = (value.value_at(t).as_f64()? / 100.) as f32;
+            if !(0.0..=1.).contains(&at) || !(0.0..=1.).contains(&alpha) {
+                return None;
+            }
+            alpha_stops.push((at, alpha));
+        }
+        if alpha_stops.len() < 2 {
+            return None;
+        }
     }
     alpha_stops.sort_by(|a, b| a.0.total_cmp(&b.0));
     let opacity = ff(e, "fc_path_opacity", t) / 100.;

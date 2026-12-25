@@ -646,6 +646,13 @@ fn moving_an_alpha_stop_preserves_rgb_positions_and_clamps_outer_spans() {
     assert!((pixel[3] - 1. / 3.).abs() < 0.001 && (pixel[1] - pixel[3]).abs() < 0.001);
     assert_eq!(a.get(55, 60)[3], 1.);
     assert_eq!(a.get(105, 60)[3], 1.);
+
+    // Three RGB stops and two independent opacity stops.
+    for (key, value) in [("fc_path_alpha_pos_0", 0.), ("fc_path_alpha_pos_1", 100.), ("fc_path_alpha_value_0", 100.), ("fc_path_alpha_value_1", 0.)] {
+        l.params.insert(key.into(), filmcraft_project::Param::new(ParamValue::Float(value)));
+    }
+    let p = render(&l).get(80, 60);
+    assert!((p[3] - 0.5).abs() < 0.001 && (p[1] - p[3]).abs() < 0.001);
 }
 
 #[test]
