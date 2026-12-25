@@ -250,6 +250,78 @@ pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration
         placed,
     ))
 }
+/// Apply only the reader's unambiguous text tracks. Keep the published
+/// defaults, UIDs and editable fallback fields for all other visible titles.
+pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<(NativeGraphic, usize)> {
+    let (mut graphic, _) = titles(source, id, duration, canvas)?;
+    let template = &mut graphic.template;
+    let mut order = Vec::new();
+    for input in comp.layers.into_iter().rev() {
+        if !matches!(input.content, Content::Text { .. }) {
+            continue;
+        }
+        let mut matches = template.controls.iter().filter(|c| {
+            c.kind == ControlKind::Text
+                && comp
+                    .controls
+                    .get(&c.id)
+                    .is_some_and(|target| target.channel == Channel::Text && (target.composition, target.layer) == (input.composition, input.id))
+        });
+        let Some(uid) = matches.next().map(|c| c.layer) else { continue };
+        if matches.next().is_some() || order.contains(&uid) {
+            return None;
+        }
+        let Some(mut native) = build(input, comp.timescale, duration) else { continue };
+        let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
+        native.params.insert("text".into(), layer.params.remove("text")?);
+        layer.params = native.params;
+        if layer.params.get("position")?.is_animated() {
+            // A scalar position edit would erase the imported motion.
+            template.controls.retain(|c| c.layer != uid || c.param != "position");
+        }
+        order.push(uid);
+    }
+    if order.is_empty() {
+        return None;
+    }
+    template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
+    template.validate().ok()?;
+    let count = order.len();
+    graphic.warnings =
+        vec![format!("Text only. Recovered {count} of {} text tracks. Unsupported animation, masks, effects and media are omitted.", template.layers.len())];
+    Some((graphic, count))
+}
+
+/// Without a safe composition transform, recover type attributes alone.
+pub(super) fn styled_text(
+    source: &Template,
+    mut styles: std::collections::HashMap<String, Content>,
+    id: &str,
+    duration: Tick,
+    canvas: [u32; 2],
+) -> Option<(NativeGraphic, usize)> {
+    let (mut graphic, _) = titles(source, id, duration, canvas)?;
+    let template = &mut graphic.template;
+    let mut count = 0;
+    for c in template.controls.iter().filter(|c| c.kind == ControlKind::Text) {
+        let Some(Content::Text { face, size, fill, .. }) = styles.remove(&c.id) else { continue };
+        let layer = template.layers.iter_mut().find(|l| layer_uid(l) == c.layer)?;
+        set(layer, "font", V::Text(face));
+        set(layer, "size", V::Float(size));
+        set(layer, "fill_color", V::Color(fill));
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    template.validate().ok()?;
+    graphic.warnings = vec![format!(
+        "Text only. Recovered {count} of {} text styles. Layout is approximate. Animation, masks, effects and media are unavailable.",
+        template.layers.len()
+    )];
+    Some((graphic, count))
+}
+
 /// A live title has a single control carrier, never a poster or preview movie.
 /// Real controls remain on this clip after a rendered source is linked.
 pub(in crate::graphic_templates) fn live(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
