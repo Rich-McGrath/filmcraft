@@ -335,7 +335,9 @@ unavailable. The saved native clip carries its own translation parameters.
 
 The native reader accepts a matching full duration, a verified zero-origin
 work area or a shorter interval covering the same frames at the same rate.
-Keyframe times stay on the composition clock. A discrepancy that would
+For exact whole-frame matches between a nominal or decimal rate and its
+NTSC equivalent, FilmCraft converts key times with a rational clock.
+Otherwise keyframe times stay on the composition clock. A discrepancy that would
 change visible frames without a matching work area still blocks conversion.
 
 Missing masks, effects, timing or media can change the result significantly.

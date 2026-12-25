@@ -13,7 +13,7 @@ fn set(layer: &mut EffectInstance, key: &str, value: V) {
     layer.params.insert(key.into(), Param::new(value));
 }
 
-fn build(input: Layer, timescale: u32, duration: Tick) -> Option<EffectInstance> {
+fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
     let pos = Vec2::new(input.position[0], input.position[1]);
     let mut l = match input.content {
         Content::Text { value, face, size, fill, shadow } => {
@@ -47,17 +47,20 @@ fn build(input: Layer, timescale: u32, duration: Tick) -> Option<EffectInstance>
     set(&mut l, "opacity", V::Float(input.opacity));
     set(&mut l, "scale", V::Float(input.scale));
     for (name, keys) in [("scale", input.keys), ("opacity", input.opacities), ("rotation", input.rotations)] {
-        animate(l.params.get_mut(name)?, timescale, duration, keys.into_iter().map(|(t, v)| (t, V::Float(v))))?;
+        animate(l.params.get_mut(name)?, clock, duration, keys.into_iter().map(|(t, v)| (t, V::Float(v))))?;
     }
-    animate(l.params.get_mut("position")?, timescale, duration, input.positions.into_iter().map(|(t, [x, y])| (t, V::Vec2(Vec2::new(x, y)))))?;
+    animate(l.params.get_mut("position")?, clock, duration, input.positions.into_iter().map(|(t, [x, y])| (t, V::Vec2(Vec2::new(x, y)))))?;
     Some(l)
 }
 
 /// A trimmed composition can start or end between keys. Sample its linear
 /// curves before discarding outside keys, so the motion inside stays intact.
-fn animate(param: &mut Param, timescale: u32, duration: Tick, keys: impl Iterator<Item = (i32, V)>) -> Option<()> {
+fn animate(param: &mut Param, clock: (u64, u64), duration: Tick, keys: impl Iterator<Item = (i32, V)>) -> Option<()> {
+    if clock.0 == 0 || clock.1 == 0 {
+        return None;
+    }
     for (units, value) in keys {
-        let ticks = (i128::from(units) * i128::from(TICKS_PER_SECOND)).checked_div(i128::from(timescale))?;
+        let ticks = (i128::from(units) * i128::from(TICKS_PER_SECOND)).checked_mul(i128::from(clock.0))?.checked_div(i128::from(clock.1))?;
         let t = Tick(i64::try_from(ticks).ok()?);
         if let Some(first) = param.keyframes.first() {
             t.0.checked_sub(first.time.0)?;
@@ -80,9 +83,10 @@ fn animate(param: &mut Param, timescale: u32, duration: Tick, keys: impl Iterato
 pub(super) fn resolve(source: &Template, comp: Composition, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
     let mut layers = Vec::new();
     let mut ids = Vec::new();
+    let clock = comp.key_time_ratio();
     for layer in comp.layers.into_iter().rev() {
         ids.push((layer.composition, layer.id));
-        layers.push(build(layer, comp.timescale, duration)?);
+        layers.push(build(layer, clock, duration)?);
     }
     ensure_uids(&mut layers);
     let mut controls = Vec::new();
@@ -256,6 +260,7 @@ pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, durat
     let (mut graphic, _) = titles(source, id, duration, canvas)?;
     let template = &mut graphic.template;
     let mut order = Vec::new();
+    let clock = comp.key_time_ratio();
     for input in comp.layers.into_iter().rev() {
         if !matches!(input.content, Content::Text { .. }) {
             continue;
@@ -271,7 +276,7 @@ pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, durat
         if matches.next().is_some() || order.contains(&uid) {
             return None;
         }
-        let Some(mut native) = build(input, comp.timescale, duration) else { continue };
+        let Some(mut native) = build(input, clock, duration) else { continue };
         let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
         native.params.insert("text".into(), layer.params.remove("text")?);
         layer.params = native.params;
