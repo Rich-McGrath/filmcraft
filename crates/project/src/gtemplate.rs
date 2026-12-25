@@ -125,6 +125,17 @@ pub struct TemplateControl {
     pub max: Option<f64>,
 }
 
+impl TemplateControl {
+    /// Gradient opacity sliders address the alpha channel of the same color key as the swatch.
+    pub fn is_stop_alpha(&self) -> bool {
+        self.kind == ControlKind::Slider && self.id.starts_with("filmcraft.path.") && self.id.ends_with(".alpha")
+    }
+
+    pub fn slider_value(&self, v: &ParamValue) -> Option<f64> {
+        if self.is_stop_alpha() { Some(f64::from(v.as_color()?[3]) * 100.) } else { v.as_f64() }
+    }
+}
+
 /// The template a placed graphic came from (kept on the clip, `GraphicMeta::template`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

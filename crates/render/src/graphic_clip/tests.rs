@@ -619,6 +619,36 @@ fn vector_ramp_stays_in_layer_space_as_the_path_moves() {
 }
 
 #[test]
+fn moving_an_alpha_stop_preserves_rgb_positions_and_clamps_outer_spans() {
+    let mut l = masked_shape(serde_json::json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-30,30)}]}]));
+    for (name, value) in [
+        ("fc_path_stops", ParamValue::Text("[[0,[1,0,0,1]],[0.5,[0,0,0,0]],[1,[0,0,1,1]]]".into())),
+        ("fc_path_from", ParamValue::Vec2(Vec2::new(-19.5, 0.5))),
+        ("fc_path_to", ParamValue::Vec2(Vec2::new(20.5, 0.5))),
+        ("fc_path_opacity", ParamValue::Float(100.)),
+        ("fc_path_color_1", ParamValue::Color([0., 1., 0., 0.])),
+        ("gradient_start", ParamValue::Color([1., 0., 0., 1.])),
+        ("gradient_end", ParamValue::Color([0., 0., 1., 1.])),
+        ("fill_kind", ParamValue::Choice(1)),
+    ] {
+        l.params.insert(name.into(), filmcraft_project::Param::new(value));
+    }
+    let render = |layer: &EffectInstance| {
+        let mut img = Image::new(160, 120);
+        render_graphic_layers(std::slice::from_ref(layer), Tick(0), (160, 120), &Affine::IDENTITY, &mut img);
+        img
+    };
+    assert_eq!(render(&l).get(80, 60)[3], 0.);
+    l.params.insert("fc_path_alpha_pos_1".into(), filmcraft_project::Param::new(ParamValue::Float(25.)));
+    let a = render(&l);
+    assert_eq!(a.get(70, 60)[3], 0.);
+    let pixel = a.get(80, 60);
+    assert!((pixel[3] - 1. / 3.).abs() < 0.001 && (pixel[1] - pixel[3]).abs() < 0.001);
+    assert_eq!(a.get(55, 60)[3], 1.);
+    assert_eq!(a.get(105, 60)[3], 1.);
+}
+
+#[test]
 fn closed_shape_path_strokes_the_contour_instead_of_its_carrier() {
     let mut layer = masked_shape(serde_json::json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-20,20)}]}]));
     set(&mut layer, "stroke", ParamValue::Bool(true));
@@ -753,4 +783,30 @@ fn multiply_transfer_matches_reference_on_dark_and_translucent_values() {
             }
         }
     }
+}
+
+#[test]
+fn grid_uses_local_anchor_and_never_fills_the_carrier_on_invalid_spacing() {
+    let mut shape = new_shape_layer(0, Vec2::new(50., 50.), Vec2::new(80., 80.), vec![]);
+    set(&mut shape, "fill_color", ParamValue::Color([0., 1., 0., 0.5]));
+    for (key, value) in [
+        ("fc_grid_cell", ParamValue::Vec2(Vec2::new(20., 10.))),
+        ("fc_grid_border", ParamValue::Float(2.)),
+        ("fc_grid_anchor", ParamValue::Vec2(Vec2::new(4., 5.))),
+    ] {
+        shape.params.insert(key.into(), filmcraft_project::Param::new(value));
+    }
+    let render = |l: &EffectInstance| {
+        let mut img = Image::new(100, 100);
+        render_graphic_layers(std::slice::from_ref(l), Tick::ZERO, (100, 100), &Affine::IDENTITY, &mut img);
+        img
+    };
+    let img = render(&shape);
+    for (x, y) in [(14, 15), (14, 20), (34, 20), (24, 25)] {
+        assert_eq!(img.get(x, y)[3], 0.5);
+    }
+    assert_eq!(img.get(24, 20)[3], 0.);
+    assert_eq!(img.get(4, 15)[3], 0.);
+    set(&mut shape, "fc_grid_cell", ParamValue::Vec2(Vec2::new(0., 10.)));
+    assert_eq!(render(&shape).get(14, 15)[3], 0.);
 }

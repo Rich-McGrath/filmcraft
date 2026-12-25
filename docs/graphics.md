@@ -478,8 +478,14 @@ Partial imports can draw linear and radial gradients on closed shape paths.
 The gradient stays in layer coordinates while the contour moves. FilmCraft
 exposes start color, end color and fill opacity for each recovered gradient.
 A six-digit RGB edit preserves the endpoint alpha. Use eight-digit RGBA to
-change transparency. The opacity slider affects the fill independently of
-the stroke.
+change transparency. The fill opacity slider leaves the stroke alone.
+
+In Essential Graphics, expand a shape to see its gradient controls.
+For a shape gradient, **Start point** and **End point** are layer coordinates.
+Each **Stop opacity** slider edits the alpha of the corresponding color.
+**Alpha position** moves the fade along the axis without moving the colors.
+The slider range is 0–100 percent. Crossing two transparency stops swaps
+their spatial order while preserving each stop's associated opacity.
 
 The reader distinguishes an omitted default ramp from unavailable custom
 colors. Where a background palette is available, **Preview missing gradient
@@ -488,6 +494,15 @@ Switch it off to omit these fills without hiding the underlying artwork.
 Import warnings identify preview fills, estimated opacity and saved contours
 used in place of unsupported path expressions. These controls belong to
 FilmCraft and leave the original template unchanged.
+
+**Preview shapes without effects** toggles partial contours when a shape's
+original effects could not be drawn. Several contours can come from the
+same source layer. Check the result for missing repetitions and differences
+in strokes, stacking and animation.
+
+Static Grid fills require a verified editing mode, spacing and visible source
+area. FilmCraft can edit the anchor, cell size, border and color for supported
+grids. Unsupported effects or uncertain clipping can prevent their import.
 
 For animated groups with a recovered width curve and estimated mattes,
 FilmCraft checks for two separated rows of repeated text. If each group has a

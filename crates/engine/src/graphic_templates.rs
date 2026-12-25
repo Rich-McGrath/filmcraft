@@ -307,6 +307,7 @@ fn control_value(it: &TrackItem, c: &TemplateControl, mt: Tick) -> Value {
             json!({"family": t, "style": style})
         }
         ParamValue::Text(t) => json!(t),
+        value if c.is_stop_alpha() => json!(c.slider_value(&value)),
         ParamValue::Color(mut rgba) => {
             // Live control transport and existing FilmCraft templates use RGB.
             if c.param.starts_with("fc_live_") || it.graphic.as_ref().and_then(|g| g.template.as_ref()).is_none_or(|link| !link.id.starts_with("mogrt:")) {
@@ -339,7 +340,7 @@ fn control_targets<'a>(effects: &[EffectInstance], primary: usize, param: &'a st
         ParamValue::Text(id) if !id.is_empty() && graphic::is_layer(layer) => Some(id.clone()),
         _ => None,
     };
-    if matches!(param, "fc_source_glow" | "fc_path_preview") {
+    if matches!(param, "fc_source_glow" | "fc_path_preview" | "fc_base_preview") {
         return effects.iter().enumerate().filter(|(_, l)| graphic::is_layer(l) && l.params.contains_key(param)).map(|(i, _)| (i, param)).collect();
     }
     if let Some(id) = COLOR_LINKS.iter().find(|(_, p)| *p == param).and_then(|(k, _)| link(&effects[primary], k)) {
@@ -396,6 +397,13 @@ fn relative_size(primary: &EffectInstance, copy: &EffectInstance, requested: f64
     Some(if requested == from { to } else { (to * (requested / from)).clamp(1., 2000.) })
 }
 
+// Re-read the swatch after earlier edits in the same batch. An opacity
+// edit must not roll back a simultaneous RGB change, or vice versa.
+fn current_color(s: &Session, clip: ClipId, ei: usize, param: &str, tl: Tick) -> Option<[f32; 4]> {
+    let (_, item) = s.active_sequence()?.find_item(clip)?;
+    item.effects.get(ei)?.params.get(param)?.value_at(item.source_time_at(tl)).as_color()
+}
+
 /// Set template controls `values` ({control id or name: value}) on `clip`, each as its own
 /// property change (callers fold the undo steps).
 fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, Value>, merge: Option<&str>) -> Result<usize> {
@@ -438,7 +446,7 @@ fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, 
                 // A swatch edit supplies RGB only. Preserve the authored alpha
                 // unless the caller has explicitly sent RGBA.
                 let mut color = filmcraft_color::parse_hex(hex).ok_or_else(|| bad("graphics.template.set", "invalid RGB color"))?;
-                if let Some(previous) = it.effects[ei].params.get(&c.param).and_then(|p| p.value_at(it.source_time_at(tl)).as_color()) {
+                if let Some(previous) = current_color(s, clip, ei, &c.param, tl) {
                     color[3] = previous[3];
                 }
                 props.insert(c.param.clone(), json!(color));
@@ -449,7 +457,13 @@ fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, 
                     return Err(bad("graphics.template.set", "invalid slider bounds"));
                 }
                 let x = x.as_f64().unwrap_or(0.0).clamp(min, max);
-                props.insert(c.param.clone(), json!(x));
+                if c.is_stop_alpha() {
+                    let mut color = current_color(s, clip, ei, &c.param, tl).ok_or_else(|| bad("graphics.template.set", "missing gradient color"))?;
+                    color[3] = (x / 100.) as f32;
+                    props.insert(c.param.clone(), json!(color));
+                } else {
+                    props.insert(c.param.clone(), json!(x));
+                }
             }
             _ => {
                 props.insert(c.param.clone(), v.clone());
