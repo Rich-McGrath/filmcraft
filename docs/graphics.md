@@ -301,7 +301,18 @@ to static rotation or opacity.
 A single decimal literal on unkeyed leaf opacity or Z rotation can supply
 a constant. A disabled literal leaves the stored value intact. No expression
 code runs. Partial text recovery also recognizes bounded arithmetic and
-linear functions of time on supported channels. The import card's
+linear functions of time on supported channels. Unkeyed opacity and rotation
+can use arithmetic on the stored value, a clamped affine function of time
+or a five-argument linear time ramp. Text and parent positions can use
+two-component linear ramps. Ramp times must map exactly to composition
+ticks. A parent fade can scale a static child, or a constant parent can
+scale the child's opacity curve. Simultaneous curves remain unsupported.
+A hidden text controller may pass through its stored string. For an
+unresolved uppercase expression, FilmCraft can expose its own Uppercase
+checkbox. It changes the display style and preserves the typed string.
+Only a recognized unconditional conversion enables it by default. These
+rules produce native keys without executing scripts. Unsupported expressions
+can still leave a template in text-only mode. The import card's
 `textProjection` field reports which verified text targets have a unique
 visible path, multiple supported instances or a skipped projection. For a
 hidden controller, recovery can follow a single direct source-text reference

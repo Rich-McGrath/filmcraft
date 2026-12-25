@@ -317,6 +317,7 @@ fn control_value(it: &TrackItem, c: &TemplateControl, mt: Tick) -> Value {
         ParamValue::Vec2(v) => json!([v.x, v.y]),
         ParamValue::Bool(b) => json!(b),
         ParamValue::Float(f) => json!(f),
+        ParamValue::Choice(value) if c.param == "caps" && c.kind == ControlKind::Checkbox => json!(value == 1),
         ParamValue::Choice(c) => json!(c),
         _ => Value::Null,
     }
@@ -333,7 +334,7 @@ fn mt_at_playhead(s: &Session, it: &TrackItem) -> Tick {
 
 fn text_instances(effects: &[EffectInstance], primary: usize, param: &str) -> Vec<usize> {
     let mut result = vec![primary];
-    if !matches!(param, "text" | "font" | "font_style" | "size" | "fill_color") {
+    if !matches!(param, "text" | "font" | "font_style" | "size" | "fill_color" | "caps") {
         return result;
     }
     let group = |i: usize| {
@@ -374,6 +375,9 @@ fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, 
             .ok_or_else(|| bad("graphics.template.set", "the property's layer is gone"))?;
         let mut props = serde_json::Map::new();
         match (c.kind, v) {
+            (ControlKind::Checkbox, Value::Bool(enabled)) if c.param == "caps" => {
+                props.insert("caps".into(), json!(u32::from(*enabled)));
+            }
             (ControlKind::Font, Value::Object(o)) => {
                 if let Some(f) = o.get("family") {
                     props.insert("font".into(), f.clone());

@@ -550,3 +550,31 @@ pub(in crate::graphic_templates) fn live(source: &Template, id: &str, duration: 
         },
     })
 }
+
+/// Keep original text editable and change only FilmCraft's display style.
+/// A generated switch never borrows a published checkbox's ID or default.
+pub(super) fn case_controls(source: &Template, graphic: &mut NativeGraphic, projected: &std::collections::HashMap<String, &str>) -> bool {
+    let mut t = graphic.template.clone();
+    let mut ids = ControlIds::new(source);
+    ids.0.extend(t.controls.iter().map(|c| c.id.clone()));
+    let before = t.controls.len();
+    for item in source.items.iter().filter(|i| !i.hidden) {
+        let enabled = match projected.get(&item.id).copied() {
+            Some("controller_uppercase") => true,
+            Some("controller_uppercase_expression") => false,
+            _ => continue,
+        };
+        let Some(uid) = t.controls.iter().find(|c| c.id == item.id && c.kind == ControlKind::Text).map(|c| c.layer) else { continue };
+        if t.controls.iter().any(|c| c.layer == uid && c.param == "caps") {
+            continue;
+        }
+        let Some(layer) = t.layers.iter_mut().find(|l| layer_uid(l) == uid && l.effect == graphic::TEXT_LAYER) else { continue };
+        set(layer, "caps", V::Choice(u32::from(enabled)));
+        ids.extra(&mut t.controls, item, layer, "caps", "Uppercase", ControlKind::Checkbox);
+    }
+    if t.controls.len() == before || t.validate().is_err() {
+        return false;
+    }
+    graphic.template = t;
+    true
+}

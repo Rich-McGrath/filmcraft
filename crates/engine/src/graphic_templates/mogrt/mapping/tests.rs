@@ -277,3 +277,23 @@ fn repeated_text_edits_share_content_and_preserve_instance_transforms() {
     assert_eq!(instances(layers, 1, "font"), vec![1, 0]);
     assert_eq!(instances(layers, 0, "position"), vec![0]);
 }
+
+#[test]
+fn generated_case_control_preserves_text_and_avoids_published_ids() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    let item = source.items.iter().find(|i| !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Text(_), .. })).unwrap().clone();
+    let id = item.id.clone();
+    let mut reserved = item;
+    reserved.id = format!("{id}_caps");
+    reserved.hidden = true;
+    source.items.push(reserved);
+    let (mut graphic, _) = titles(&source, "test", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    let before = graphic.template.layers[0].params["text"].clone();
+    assert!(case_controls(&source, &mut graphic, &[(id.clone(), "controller_uppercase")].into()));
+    let toggle = graphic.template.controls.iter().find(|c| c.param == "caps").unwrap();
+    assert_eq!(toggle.kind, ControlKind::Checkbox);
+    assert_ne!(toggle.id, format!("{id}_caps"));
+    assert_eq!(graphic.template.layers[0].params["caps"].value, V::Choice(1));
+    assert_eq!(graphic.template.layers[0].params["text"].value, before.value);
+}
