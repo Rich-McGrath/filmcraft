@@ -43,6 +43,7 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
         }
         _ => return None,
     };
+    attach_masks(&mut l, input.masks, clock, duration)?;
     set(&mut l, "rotation", V::Float(input.rotation));
     set(&mut l, "opacity", V::Float(input.opacity));
     set(&mut l, "scale", V::Float(input.scale));
@@ -51,6 +52,53 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
     }
     animate(l.params.get_mut("position")?, clock, duration, input.positions.into_iter().map(|(t, [x, y])| (t, V::Vec2(Vec2::new(x, y)))))?;
     Some(l)
+}
+
+/// Convert the same rational clock as layer animation. Preserve the first
+/// key beyond a trim edge so the mask can interpolate up to the cut.
+fn attach_masks(layer: &mut EffectInstance, masks: Vec<craft_mogrt::composition::masks::Mask>, clock: (u64, u64), duration: Tick) -> Option<()> {
+    if masks.is_empty() {
+        return Some(());
+    }
+    if masks.len() > 16 || clock.0 == 0 || clock.1 == 0 || duration <= Tick::ZERO {
+        return None;
+    }
+    let mut records = Vec::new();
+    let mut animated = false;
+    for m in masks {
+        let mut keys = vec![];
+        let mut prev = None;
+        for (units, vertices) in m.keys {
+            let tick =
+                i64::try_from((i128::from(units) * i128::from(TICKS_PER_SECOND)).checked_mul(i128::from(clock.0))?.checked_div(i128::from(clock.1))?).ok()?;
+            if tick < 0 || prev.is_some_and(|p| p >= tick) {
+                return None;
+            }
+            prev = Some(tick);
+            keys.push(serde_json::json!({"tick":tick,"vertices":vertices,"opacity":m.opacity}));
+            if tick >= duration.0 {
+                break;
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        animated |= keys.len() > 1;
+        records.push(serde_json::json!({"mode":m.mode,"inverted":m.inverted,"keys":keys}));
+    }
+    let encoded = serde_json::to_string(&records).ok()?;
+    if encoded.len() > 1 << 20 {
+        return None;
+    }
+    set(layer, "fc_native_mask", V::Text(encoded));
+    if animated {
+        // Include mask-only motion in FilmCraft's animation/cache eligibility.
+        let mut time = Param::new(V::Float(0.));
+        time.put_keyframe(Tick::ZERO, V::Float(0.));
+        time.put_keyframe(duration, V::Float(duration.seconds()));
+        layer.params.insert("fc_native_mask_time".into(), time);
+    }
+    Some(())
 }
 
 /// A trimmed composition can start or end between keys. Sample its linear
@@ -268,8 +316,19 @@ pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration
 }
 /// Apply only the reader's unambiguous text tracks. Keep the published
 /// defaults, UIDs and editable fallback fields for all other visible titles.
-pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<(NativeGraphic, usize)> {
-    let (mut graphic, _) = titles(source, id, duration, canvas)?;
+pub(super) fn partial_text(
+    source: &Template,
+    comp: Composition,
+    styles: std::collections::HashMap<String, Content>,
+    id: &str,
+    duration: Tick,
+    canvas: [u32; 2],
+) -> Option<(NativeGraphic, usize)> {
+    let (mut graphic, _) = styled_text(source, styles, id, duration, canvas).or_else(|| titles(source, id, duration, canvas))?;
+    let mut instances = std::collections::HashMap::new();
+    for l in &comp.layers {
+        *instances.entry((l.composition, l.id)).or_insert(0usize) += 1;
+    }
     let template = &mut graphic.template;
     let mut order = Vec::new();
     let clock = comp.key_time_ratio();
@@ -285,14 +344,36 @@ pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, durat
                     .is_some_and(|target| target.channel == Channel::Text && (target.composition, target.layer) == (input.composition, input.id))
         });
         let Some(uid) = matches.next().map(|c| c.layer) else { continue };
-        if matches.next().is_some() || order.contains(&uid) {
+        if matches.next().is_some() {
             return None;
         }
         let key = (input.composition, input.id);
         let fixed_rotation = input.rotations.is_empty();
         let fixed_opacity = input.opacities.is_empty();
-        let Some(mut native) = build(input, clock, duration) else { continue };
+        let repeated = instances[&key] > 1;
+        let Some(mut native) = build(input, clock, duration) else {
+            if repeated {
+                return None;
+            }
+            continue;
+        };
         let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
+        if repeated {
+            if instances[&key] > 16 {
+                return None;
+            }
+            // One source can appear under several different parent transforms.
+            // Keep those transforms independent, with a common text/style edit.
+            set(&mut native, "fc_text_instance", V::Text(format!("{}:{}", key.0, key.1)));
+            template.controls.retain(|c| c.layer != uid || c.param != "position");
+            if order.contains(&uid) {
+                native.params.insert("text".into(), layer.params.get("text")?.clone());
+                template.layers.push(native);
+                ensure_uids(&mut template.layers);
+                order.push(layer_uid(template.layers.last()?));
+                continue;
+            }
+        }
         native.params.insert("text".into(), layer.params.remove("text")?);
         layer.params = native.params;
         if layer.params.get("position")?.is_animated() {
@@ -303,7 +384,8 @@ pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, durat
         // Only the reader's exact target permits binding it to this layer.
         for item in source.items.iter().filter(|i| !i.hidden) {
             let Some(target) = comp.controls.get(&item.id) else { continue };
-            if (target.composition, target.layer) != key
+            if repeated
+                || (target.composition, target.layer) != key
                 || target.channel == Channel::Text
                 || (target.channel == Channel::Rotation && !fixed_rotation)
                 || (target.channel == Channel::LayerOpacity && !fixed_opacity)
@@ -325,8 +407,10 @@ pub(super) fn partial_text(source: &Template, comp: Composition, id: &str, durat
     template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
     template.validate().ok()?;
     let count = order.len();
-    graphic.warnings =
-        vec![format!("Text only. Recovered {count} of {} text tracks. Unsupported animation, masks, effects and media are omitted.", template.layers.len())];
+    graphic.warnings = vec![format!(
+        "Text only. Recovered motion or placement for {count} of {} text layers. Unsupported animation, masks, effects and media are omitted.",
+        template.layers.len()
+    )];
     Some((graphic, count))
 }
 

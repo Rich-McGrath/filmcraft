@@ -81,7 +81,7 @@ fn partial_text_retains_shadow_motion_and_separate_unmatched_fields() {
     let layer = comp.layers.iter_mut().find(|l| l.id == target.layer && l.composition == target.composition).unwrap();
     comp.timescale = 100;
     layer.positions = vec![(0, [120., 240.]), (100, [320., 440.])];
-    let (result, count) = partial_text(&report.template, comp, "legacy", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    let (result, count) = partial_text(&report.template, comp, Default::default(), "legacy", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
     assert_eq!(count, 1);
     let template = result.template;
     let binding = |key: &str| template.controls.iter().find(|c| c.id == key).unwrap().layer;
@@ -179,7 +179,7 @@ fn partial_text_keeps_only_real_shadow_bindings_on_the_recovered_layer() {
     let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
     let report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
     let decode = || craft_mogrt::composition::decode(&report).unwrap();
-    let apply = |comp| partial_text(&report.template, comp, "partial", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap().0.template;
+    let apply = |comp| partial_text(&report.template, comp, Default::default(), "partial", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap().0.template;
     let comp = decode();
     let property = |channel| comp.controls.iter().find(|(_, t)| t.channel == channel).unwrap().0.clone();
     let text = property(Channel::Text);
@@ -227,7 +227,7 @@ fn partial_slider_cannot_overwrite_authored_motion() {
                 *keys = vec![(0, 25.), (100, 75.)];
             }
             comp.timescale = 100;
-            let (result, _) = partial_text(&report.template, comp, "partial", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+            let (result, _) = partial_text(&report.template, comp, Default::default(), "partial", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
             let template = result.template;
             assert_eq!(template.controls.iter().any(|c| c.id == id && c.param == param), !animated);
             if animated {
@@ -237,4 +237,43 @@ fn partial_slider_cannot_overwrite_authored_motion() {
             }
         }
     }
+}
+
+#[test]
+fn animated_mask_tracks_use_clip_clock_and_keep_trim_boundary() {
+    use craft_mogrt::composition::masks::Mask;
+    let mut layer = graphic::new_text_layer("sample", Vec2::new(0., 0.), 16.);
+    let shape = vec![[0.; 6], [8., 0., 0., 0., 0., 0.], [0., 8., 0., 0., 0., 0.]];
+    let mask = Mask { mode: "add", inverted: true, opacity: 0.75, keys: vec![(0, shape.clone()), (200, shape.clone()), (300, shape)] };
+    let duration = Tick(TICKS_PER_SECOND);
+    assert!(!layer.is_animated());
+    attach_masks(&mut layer, vec![mask], (1, 100), duration).unwrap();
+    assert!(layer.is_animated());
+    let V::Text(json) = &layer.params["fc_native_mask"].value else { panic!() };
+    let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(parsed[0]["keys"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed[0]["keys"][1]["tick"], 2 * duration.0);
+    assert_eq!(parsed[0]["keys"][1]["opacity"], 0.75);
+    assert_eq!(parsed[0]["inverted"], true);
+}
+
+#[test]
+fn repeated_text_edits_share_content_and_preserve_instance_transforms() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    let mut comp = craft_mogrt::composition::decode(&report).unwrap();
+    let other = craft_mogrt::composition::decode(&report).unwrap();
+    let mut layer = other.layers.into_iter().find(|l| matches!(l.content, Content::Text { .. })).unwrap();
+    layer.position = [321., 876.];
+    layer.positions.clear();
+    comp.layers.push(layer);
+    let (graphic, count) = partial_text(&report.template, comp, Default::default(), "repeat", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    assert_eq!(count, 2);
+    let layers = &graphic.template.layers;
+    assert_ne!(layer_uid(&layers[0]), layer_uid(&layers[1]));
+    assert_ne!(layers[0].params["position"].value, layers[1].params["position"].value);
+    let instances = crate::graphic_templates::text_instances;
+    assert_eq!(instances(layers, 0, "text"), vec![0, 1]);
+    assert_eq!(instances(layers, 1, "font"), vec![1, 0]);
+    assert_eq!(instances(layers, 0, "position"), vec![0]);
 }
