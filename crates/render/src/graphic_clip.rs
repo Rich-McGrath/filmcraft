@@ -263,6 +263,20 @@ impl Transfer {
     }
 }
 
+fn stop_interval<T>(stops: &[(f32, T)], t: f32) -> (&T, &T, f32) {
+    let i = stops.partition_point(|(p, _)| *p <= t).clamp(1, stops.len() - 1);
+    let (lo, a) = &stops[i - 1];
+    let (hi, b) = &stops[i];
+    let u = if hi > lo {
+        ((t - lo) / (hi - lo)).clamp(0., 1.)
+    } else if t >= *hi {
+        1.
+    } else {
+        0.
+    };
+    (a, b, u)
+}
+
 fn path_ramp(g: &filmcraft_project::graphic::VectorGradient) -> impl Fn(f32, f32) -> [f32; 4] + Sync + '_ {
     let table = Transfer::shared();
     // Shape gradients interpolate encoded samples (AEP fixture 481).
@@ -272,18 +286,10 @@ fn path_ramp(g: &filmcraft_project::graphic::VectorGradient) -> impl Fn(f32, f32
     move |x: f32, y: f32| {
         let (x, y) = (x - g.origin[0], y - g.origin[1]);
         let t = if g.radial { ((x * x + y * y) * inv).sqrt() } else { (x * dx + y * dy) * inv };
-        let i = g.stops.partition_point(|(p, _)| *p <= t).clamp(1, g.stops.len() - 1);
-        let (lo, a) = g.stops[i - 1];
-        let (hi, b) = g.stops[i];
-        let u = if hi > lo {
-            ((t - lo) / (hi - lo)).clamp(0., 1.)
-        } else if t >= hi {
-            1.
-        } else {
-            0.
-        };
+        let (a, b, u) = stop_interval(&g.stops, t);
         let at = |j: usize| a[j] * (1. - u) + b[j] * u;
-        let alpha = at(3).clamp(0., 1.) * g.opacity;
+        let (left, right, f) = stop_interval(&g.alpha_stops, t);
+        let alpha = (left * (1. - f) + right * f) * g.opacity;
         let color = |j| Transfer::sample(&table.decode, at(j).clamp(0., 1.)) * alpha;
         [color(0), color(1), color(2), alpha]
     }
@@ -302,7 +308,7 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
     let half = corners.iter().map(|(x, y)| ((x - cx) * ax + (y - cy) * ay).abs()).fold(1e-3_f32, f32::max);
     let w = msk.w;
     let ramp = linear_ramp(grad.start, grad.end);
-    let path = grad.vector.as_ref().filter(|g| g.stops.len() >= 2).map(path_ramp);
+    let path = grad.vector.as_ref().filter(|g| g.stops.len() >= 2 && g.alpha_stops.len() >= 2).map(path_ramp);
     let center = 1.0 - grad.offset / 50.0;
     px.par_chunks_mut(4 * w).enumerate().for_each(|(row, dest)| {
         let py = origin.1 as f32 + row as f32 + 0.5;
@@ -536,6 +542,53 @@ fn shape_geometry<'a>(sh: &ShapeProps, m: &Xform, masks: &'a [native_mask::Sampl
     ([x, y, r, b], Some(path.transformed(m)), rest)
 }
 
+// Integrate a periodic strip over one device pixel in layer coordinates.
+// The intersection of two lines is painted once even with translucent ink.
+fn grid_cover(cover: &mut Mask, grid: &filmcraft_project::graphic::GridPaint, inv: &Xform, lb: [f32; 4], origin: (i32, i32)) {
+    let w = cover.w;
+    let line = |axis: usize| {
+        let period = grid.cell[axis];
+        let width = grid.border.min(period);
+        let offset = grid.anchor[axis] + lb[axis];
+        let footprint = inv[axis].hypot(inv[axis + 2]).max(1e-6);
+        let integral = move |x: f32| {
+            let n = (x / period).floor();
+            n * width + (x - n * period).clamp(0., width)
+        };
+        move |v: f32| {
+            if width == 0. {
+                return 0.;
+            }
+            let x = (v - offset) + (width - footprint) * 0.5;
+            ((integral(x + footprint) - integral(x)) / footprint).clamp(0., 1.)
+        }
+    };
+    let (horizontal, vertical) = (line(1), line(0));
+    cover.a.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, c) in row.iter_mut().enumerate() {
+            if *c > 0. {
+                let (u, v) = apply(inv, origin.0 as f32 + x as f32 + 0.5, origin.1 as f32 + y as f32 + 0.5);
+                *c *= 1. - (1. - horizontal(v)) * (1. - vertical(u));
+            }
+        }
+    });
+}
+
+fn raster_window(bb: [f32; 4], margin: f32, cw: usize, ch: usize) -> Option<(i32, i32, usize, usize)> {
+    let x0 = bb[0].floor().max(-margin) as i32;
+    let y0 = bb[1].floor().max(-margin) as i32;
+    let x1 = bb[2].ceil().min(cw as f32 + margin) as i32;
+    let y1 = bb[3].ceil().min(ch as f32 + margin) as i32;
+    if x1 <= x0 || y1 <= y0 || x1 <= 0 || y1 <= 0 || x0 >= cw as i32 || y0 >= ch as i32 {
+        return None;
+    }
+    let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    if w * h > 64 << 20 {
+        return None;
+    }
+    Some((x0, y0, w, h))
+}
+
 fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>) -> Option<LayerRaster> {
     if !spec.enabled || spec.transform.opacity <= 0.0 {
         return None;
@@ -573,17 +626,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     bb = [bb[0] - spread, bb[1] - spread, bb[2] + spread, bb[3] + spread];
     // clip to the canvas, keeping enough margin for blur to read content just outside it
     let margin = spread + ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
-    let x0 = bb[0].floor().max(-margin) as i32;
-    let y0 = bb[1].floor().max(-margin) as i32;
-    let x1 = bb[2].ceil().min(cw as f32 + margin) as i32;
-    let y1 = bb[3].ceil().min(ch as f32 + margin) as i32;
-    if x1 <= x0 || y1 <= y0 || x1 <= 0 || y1 <= 0 || x0 >= cw as i32 || y0 >= ch as i32 {
-        return None;
-    }
-    let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
-    if w * h > 64 << 20 {
-        return None;
-    }
+    let (x0, y0, w, h) = raster_window(bb, margin, cw, ch)?;
     let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, m, (x0, y0), w, h)?) };
     let mut under = None;
     let mut cover = Mask::new(w, h);
@@ -592,6 +635,9 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     }
     if let Some(p) = &shape {
         fill_into(p, &mut cover, -x0 as f32, -y0 as f32);
+    }
+    if let Some(grid) = &ap.grid {
+        grid_cover(&mut cover, grid, &invert_xform(m)?, lb, (x0, y0));
     }
     let stroke_cover = StrokeCoverage { cover: &cover, text: text.as_deref(), transform: m, origin: (x0, y0), scale: s, filled: ap.fill.is_some() };
     let strokes: Vec<_> = ap.strokes.iter().map(|stroke| stroke_cover.prepare(stroke)).collect();

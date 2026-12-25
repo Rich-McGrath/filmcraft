@@ -29,8 +29,10 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
     let glow_end = input.glow_end();
     let ramp = input.solid_ramp();
     let radial = input.solid_radial();
+    let grid = input.grid();
     let blend = input.vector_blend();
     let outline = input.omitted_channels().contains(&"vector_plate");
+    let base_geometry = input.omitted_channels().contains(&"vector_base_geometry");
     let window = input.visible_time_range();
     let width = input.horizontal_scale();
     let width_keys = input.horizontal_keys().to_vec();
@@ -70,6 +72,15 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
         }
         _ => return None,
     };
+    if let Some(g) = grid {
+        set(&mut l, "fc_grid_anchor", V::Vec2(Vec2::new(g.anchor[0], g.anchor[1])));
+        set(&mut l, "fc_grid_cell", V::Vec2(Vec2::new(g.cell[0], g.cell[1])));
+        set(&mut l, "fc_grid_border", V::Float(g.border));
+        set(&mut l, "fill_color", V::Color(g.rgba));
+    }
+    if base_geometry {
+        set(&mut l, "fc_base_preview", V::Bool(true));
+    }
     if outline {
         set(&mut l, "fc_vector_outline", V::Bool(true));
     }
@@ -454,6 +465,8 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     let layers = &comp.layers;
     serde_json::json!({
     "pathBlendModes":layers.iter().filter(|l|l.vector_gradient().is_some()).filter_map(|l|l.vector_blend()).collect::<Vec<_>>(),
+    "gridLayers":layers.iter().filter(|l|l.grid().is_some()).count(),
+    "shapePreviews":layers.iter().filter(|l|l.omitted_channels().contains(&"vector_base_geometry")).count(),
     "vectorGradients":layers.iter().filter(|l|l.vector_gradient().is_some()).count(),
     "radialLayers":layers.iter().filter(|l|l.solid_radial().is_some()).count(),
     "glowLayers":layers.iter().filter(|l|l.glow().is_some()).count(),
@@ -552,6 +565,12 @@ fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<
     if !(2..=64).contains(&stops.len()) {
         return None;
     }
+    for (i, (pos, color)) in stops.iter().enumerate() {
+        set(&mut plate, &format!("fc_path_alpha_pos_{i}"), V::Float(pos * 100.));
+        if i > 0 && i + 1 < stops.len() {
+            set(&mut plate, &format!("fc_path_color_{i}"), V::Color(*color));
+        }
+    }
     set(&mut plate, "fc_path_stops", V::Text(serde_json::to_string(&stops).ok()?));
     set(&mut plate, "fc_path_from", V::Vec2(Vec2::new(a[0], a[1])));
     set(&mut plate, "fc_path_to", V::Vec2(Vec2::new(b[0], b[1])));
@@ -569,19 +588,58 @@ fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<
     Some(plate)
 }
 
+fn grid_controls(template: &mut GraphicsTemplate) {
+    for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_grid_cell")).enumerate() {
+        let uid = layer_uid(layer);
+        for (param, label, kind) in [
+            ("fc_grid_anchor", "Anchor", ControlKind::Position),
+            ("fc_grid_cell", "Cell size", ControlKind::Position),
+            ("fc_grid_border", "Line width", ControlKind::Slider),
+            ("fill_color", "Color", ControlKind::Color),
+        ] {
+            template.controls.push(TemplateControl {
+                id: format!("filmcraft.grid.{uid}.{param}"),
+                name: format!("Grid {} · {label}", i + 1),
+                param: param.into(),
+                kind,
+                layer: uid,
+                min: (kind == ControlKind::Slider).then_some(0.),
+                max: (kind == ControlKind::Slider).then_some(1000.),
+            });
+        }
+    }
+}
+
+fn shape_preview(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
+    let Some(first) = template.layers.iter().find(|l| l.params.contains_key("fc_base_preview")) else { return };
+    template.controls.push(TemplateControl {
+        id: "filmcraft.baseArtwork".into(),
+        name: "Preview shapes without effects".into(),
+        kind: ControlKind::Checkbox,
+        layer: layer_uid(first),
+        param: "fc_base_preview".into(),
+        min: None,
+        max: None,
+    });
+    warnings
+        .push("Some paths are shown without their original effects or transforms. Disable Preview shapes without effects to hide these approximations.".into());
+}
+
 fn path_controls(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
     let mut toggle = false;
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_path_stops")).enumerate() {
         let uid = layer_uid(layer);
         let mut add = |name: String, param: &str, kind| {
+            let slider = kind == ControlKind::Slider;
+            let suffix = if slider && (param.starts_with("gradient_") || param.starts_with("fc_path_color_")) { ".alpha" } else { "" };
             template.controls.push(TemplateControl {
-                id: format!("filmcraft.path.{uid}.{param}"),
+                id: format!("filmcraft.path.{uid}.{param}{suffix}"),
                 name,
                 kind,
                 layer: uid,
                 param: param.into(),
-                min: (param == "fc_path_opacity").then_some(0.),
-                max: (param == "fc_path_opacity").then_some(100.),
+                min: slider.then_some(0.),
+                max: slider.then_some(100.),
             })
         };
         if !toggle && layer.params.contains_key("fc_path_preview") {
@@ -598,6 +656,26 @@ fn path_controls(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
         add(format!("Shape {} · Fill opacity (%)", i + 1), "fc_path_opacity", ControlKind::Slider);
         for (label, key) in [("Start", "gradient_start"), ("End", "gradient_end")] {
             add(format!("Shape {} · {label} color", i + 1), key, ControlKind::Color);
+        }
+        for (label, key) in [("Start", "fc_path_from"), ("End", "fc_path_to")] {
+            if layer.params.contains_key(key) {
+                add(format!("Shape {} · {label} point", i + 1), key, ControlKind::Position);
+            }
+        }
+        let n = (0..64).take_while(|k| layer.params.contains_key(&format!("fc_path_alpha_pos_{k}"))).count();
+        for k in 0..n {
+            let label = format!("Shape {} · Stop {}", i + 1, k + 1);
+            let color = if k == 0 {
+                "gradient_start".to_string()
+            } else if k + 1 == n {
+                "gradient_end".to_string()
+            } else {
+                let key = format!("fc_path_color_{k}");
+                add(format!("{label} color"), &key, ControlKind::Color);
+                key
+            };
+            add(format!("{label} opacity (%)"), &color, ControlKind::Slider);
+            add(format!("{label} alpha position (%)"), &format!("fc_path_alpha_pos_{k}"), ControlKind::Slider);
         }
     }
 }
@@ -763,6 +841,8 @@ pub(super) fn partial_text(
     bind_fills(source, template);
     let source_glow = bind_glow_preview(template);
     let mut path_warnings = Vec::new();
+    grid_controls(template);
+    shape_preview(template, &mut path_warnings);
     path_controls(template, &mut path_warnings);
     template.validate().ok()?;
     let count = order.len() - plates;

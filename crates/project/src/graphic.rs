@@ -215,6 +215,8 @@ pub struct VectorGradient {
     pub axis: [f32; 2],
     pub radial: bool,
     pub stops: Vec<(f32, [f32; 4])>,
+    /// Independent transparency positions, sorted with their associated opacity.
+    pub alpha_stops: Vec<(f32, f32)>,
     pub opacity: f32,
 }
 
@@ -242,11 +244,46 @@ fn path_gradient(e: &EffectInstance, t: Tick) -> Option<VectorGradient> {
     }
     stops.first_mut()?.1 = cc(e, "gradient_start", t);
     stops.last_mut()?.1 = cc(e, "gradient_end", t);
+    let mut alpha_stops = Vec::with_capacity(stops.len());
+    let count = stops.len();
+    for (i, (p, c)) in stops.iter_mut().enumerate() {
+        if i > 0
+            && i + 1 < count
+            && let Some(value) = e.params.get(&format!("fc_path_color_{i}"))
+        {
+            *c = value.value_at(t).as_color()?;
+        }
+        let at = if let Some(value) = e.params.get(&format!("fc_path_alpha_pos_{i}")) { (value.value_at(t).as_f64()? / 100.) as f32 } else { *p };
+        if !(0.0..=1.).contains(&at) || c.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        alpha_stops.push((at, c[3].clamp(0., 1.)));
+    }
+    alpha_stops.sort_by(|a, b| a.0.total_cmp(&b.0));
     let opacity = ff(e, "fc_path_opacity", t) / 100.;
     if !(0.0..=1.).contains(&opacity) {
         return None;
     }
-    Some(VectorGradient { origin, axis, radial: bb(e, "fc_path_radial", t), stops, opacity })
+    Some(VectorGradient { origin, axis, radial: bb(e, "fc_path_radial", t), stops, alpha_stops, opacity })
+}
+
+/// Repeating rectangular grid measured from the plate's top-left corner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridPaint {
+    pub anchor: [f32; 2],
+    pub cell: [f32; 2],
+    pub border: f32,
+}
+
+fn grid_paint(e: &EffectInstance, t: Tick) -> Option<GridPaint> {
+    let pair = |key: &str| {
+        let point = e.params.get(key)?.value_at(t).as_vec2()?;
+        (point.x.abs() <= 100_000. && point.y.abs() <= 100_000.).then_some([point.x as f32, point.y as f32])
+    };
+    let anchor = pair("fc_grid_anchor")?;
+    let cell = pair("fc_grid_cell")?;
+    let border = ff(e, "fc_grid_border", t);
+    (cell.iter().all(|&v| v >= 0.001) && (0.0..=100_000.).contains(&border)).then_some(GridPaint { anchor, cell, border })
 }
 
 /// Fill / strokes / background / shadow of a layer (colours are sRGB-encoded straight RGBA).
@@ -256,6 +293,7 @@ pub struct Appearance {
     /// Set when Fill Type is Linear Gradient. Replaces the solid fill. A text run with its own
     /// fill colour stays solid; the other characters keep the ramp.
     pub gradient: Option<LinearGradient>,
+    pub grid: Option<GridPaint>,
     /// Enabled strokes, outermost last.
     pub strokes: Vec<Stroke>,
     /// (colour with opacity in alpha, padding px, corner radius px).
@@ -498,6 +536,7 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
     };
     let s = ff(e, "scale", t) as f64 / 100.0;
     let sw = if bb(e, "uniform_scale", t) { s } else { ff(e, "scale_width", t) as f64 / 100.0 };
+    let grid = grid_paint(e, t);
     let vector = path_gradient(e, t);
     let show_gradient = bb(e, "fill", t)
         && ch(e, "fill_kind", t) == 1
@@ -505,11 +544,14 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
         && (!e.params.contains_key("fc_path_preview") || bb(e, "fc_path_preview", t));
     Some(LayerSpec {
         name: ss(e, "name", t),
-        enabled: e.enabled,
+        enabled: e.enabled
+            && (!e.params.contains_key("fc_grid_cell") || grid.is_some())
+            && (!e.params.contains_key("fc_base_preview") || bb(e, "fc_base_preview", t)),
         uid: e.layer.as_ref().map_or(0, |x| x.uid),
         pin: e.layer.as_ref().and_then(|x| x.pin.clone()).filter(|p| p.any()),
         content,
         appearance: Appearance {
+            grid,
             fill: bb(e, "fill", t).then(|| cc(e, "fill_color", t)),
             gradient: show_gradient.then(|| LinearGradient {
                 vector,

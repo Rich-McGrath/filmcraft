@@ -457,3 +457,29 @@ fn preview_switch_is_shared_but_gradient_edits_are_local() {
         assert_eq!(targets(&t.layers, 1, name), vec![(1, name)]);
     }
 }
+
+#[test]
+fn editable_alpha_uses_the_swatch_channel_with_a_separate_position() {
+    let mut layer = graphic::new_shape_layer(0, Vec2::new(30., 30.), Vec2::new(50., 50.), vec![]);
+    set(&mut layer, "fc_path_stops", V::Text("[[0,[1,0,0,1]],[1,[0,1,0,0]]]".into()));
+    set(&mut layer, "fc_path_opacity", V::Float(100.));
+    for (i, v) in [0., 100.].into_iter().enumerate() {
+        set(&mut layer, &format!("fc_path_alpha_pos_{i}"), V::Float(v));
+    }
+    let mut t = GraphicsTemplate {
+        id: "test".into(),
+        name: "Gradient".into(),
+        duration: Tick(TICKS_PER_SECOND),
+        canvas: [1920, 1080],
+        layers: vec![layer],
+        ..Default::default()
+    };
+    ensure_uids(&mut t.layers);
+    path_controls(&mut t, &mut vec![]);
+    t.validate().unwrap();
+    let sliders = t.controls.iter().filter(|c| c.is_stop_alpha()).map(|c| c.param.as_str()).collect::<Vec<_>>();
+    assert_eq!(sliders, ["gradient_start", "gradient_end"]);
+    let alpha = t.controls.iter().find(|c| c.is_stop_alpha()).unwrap();
+    assert_eq!(alpha.slider_value(&V::Color([0., 0., 0., 0.75])), Some(75.));
+    assert!(t.controls.iter().any(|c| c.param == "fc_path_alpha_pos_1" && c.max == Some(100.)));
+}
