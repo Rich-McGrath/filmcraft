@@ -322,6 +322,53 @@ pub(super) fn styled_text(
     Some((graphic, count))
 }
 
+/// Expose a single host-confirmed point as an approximate group offset on
+/// recovered titles. Preserve authored keys and the original coordinate space
+/// so initial placement has zero displacement at every sequence resolution.
+pub(super) fn bind_text_position(source: &Template, confirmed_id: &str, graphic: &mut NativeGraphic) -> Option<()> {
+    let template = &mut graphic.template;
+    if source.kind != craft_mogrt::Kind::AfterEffects
+        || confirmed_id.trim().is_empty()
+        || template.canvas.contains(&0)
+        || template.layers.iter().any(|l| l.effect != graphic::TEXT_LAYER || l.params.contains_key("fc_text_group_position"))
+        || template.controls.iter().any(|c| c.id == confirmed_id)
+    {
+        return None;
+    }
+    let mut points = source.items.iter().filter(|i| !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Pair(_), .. }));
+    let item = points.next()?;
+    if item.id != confirmed_id
+        || points.next().is_some()
+        || item.label.trim().is_empty()
+        || source.items.iter().filter(|i| i.id == item.id || i.label == item.label).count() != 1
+    {
+        return None;
+    }
+    let Role::Editable { default: DefaultValue::Pair([x, y]), .. } = &item.role else { return None };
+    if !(x.abs() <= 100_000. && y.abs() <= 100_000.) {
+        return None;
+    }
+    let first = template.layers.first_mut()?;
+    let uid = layer_uid(first);
+    if uid == 0 || first.params.contains_key("fc_text_group_origin") || first.params.contains_key("fc_text_group_canvas") {
+        return None;
+    }
+    let [w, h] = template.canvas.map(f64::from);
+    let point = Vec2::new(*x, *y);
+    set(first, "fc_text_group_position", V::Vec2(point));
+    set(first, "fc_text_group_origin", V::Vec2(point));
+    set(first, "fc_text_group_canvas", V::Vec2(Vec2::new(w, h)));
+    template.controls.push(TemplateControl {
+        id: item.id.clone(),
+        name: item.label.clone(),
+        kind: ControlKind::Position,
+        layer: uid,
+        param: "fc_text_group_position".into(),
+        ..Default::default()
+    });
+    Some(())
+}
+
 /// A live title has a single control carrier, never a poster or preview movie.
 /// Real controls remain on this clip after a rendered source is linked.
 pub(in crate::graphic_templates) fn live(source: &Template, id: &str, duration: Tick, canvas: [u32; 2]) -> Option<NativeGraphic> {
