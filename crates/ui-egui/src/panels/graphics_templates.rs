@@ -95,6 +95,8 @@ fn library_rows(input: &LibraryRows, _: &Env) -> Vec<PresetRow<String>> {
                     tl!("Premiere Pro renders this template.").to_string()
                 } else if entry.uses_after_effects() {
                     tl!("After Effects renders this template in the background.").to_string()
+                } else if entry.text_only() {
+                    tl!("Editable text only. Original animation, effects and media are unavailable.").to_string()
                 } else {
                     tl!("Editable native graphic. Text styling and fonts may differ.").to_string()
                 };
@@ -312,6 +314,8 @@ fn browse(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
                 Text::new(tl!("Premiere Pro renders this template.").to_string()).show(ui);
             } else if entry.uses_after_effects() {
                 Text::new(tl!("After Effects renders this template in the background.").to_string()).show(ui);
+            } else if entry.text_only() {
+                Text::new(tl!("Editable text only. Original animation, effects and media are unavailable.").to_string()).show(ui);
             } else if entry.is_package() {
                 Text::new(tl!("Editable native graphic. Text styling and fonts may differ.").to_string()).show(ui);
             } else {

@@ -104,9 +104,22 @@ impl Package {
     pub(super) fn json(&self, entry: &LibraryEntry) -> Value {
         let t = &entry.template;
         let duration = (t.duration > Tick::ZERO).then_some(t.duration);
+        // Report the actual placement path. The authoring application and
+        // the presence of a thumbnail say nothing about native fidelity.
+        let render_mode = if entry.browse_only() {
+            "browseOnly"
+        } else if entry.uses_premiere() {
+            "premiere"
+        } else if entry.uses_after_effects() {
+            "afterEffects"
+        } else if entry.text_only() {
+            "textOnly"
+        } else {
+            "native"
+        };
         json!({
             "id": t.id, "name": t.name, "category": t.category, "source": "user", "path": entry.path,
-            "format": "mogrt", "canvas": (!t.canvas.contains(&0)).then_some(t.canvas),
+            "format": "mogrt", "renderMode": render_mode, "canvas": (!t.canvas.contains(&0)).then_some(t.canvas),
             "duration": duration.map(|d| d.0), "seconds": duration.map(|d| d.seconds()),
             "thumbnail": self.poster.is_some(), "partial": entry.browse_only() || !self.warnings.is_empty() || !self.issues.is_empty() || self.omitted != 0,
             "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,

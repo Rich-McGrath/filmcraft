@@ -250,6 +250,7 @@ fn mogrt_aep_reports_groups_and_font_references_without_faking_placement() {
         std::fs::write(&path, bytes).unwrap();
         let card = s.execute("graphics.template.install", json!({"path":path})).unwrap();
         assert_eq!(card["canApply"], false);
+        assert_eq!(card["renderMode"], "browseOnly");
         assert_eq!(card["fonts"], json!(["SourceCodePro-Bold"]));
         assert_eq!(card["embeddedFonts"], json!([]));
         assert_eq!(card["fontsRegistered"], 0);
@@ -282,6 +283,7 @@ fn mogrt_native_instances_keep_one_original_after_removal_and_reopen() {
     let card = s.execute("graphics.template.install", json!({"path":path})).unwrap();
     std::fs::remove_file(path).unwrap();
     assert_eq!(card["canApply"], true);
+    assert_eq!(card["renderMode"], "native");
     assert_eq!(card["controls"].as_array().unwrap().len(), 1);
     let key = card["id"].as_str().unwrap();
     let id = card["controls"][0]["id"].as_str().unwrap();
