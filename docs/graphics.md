@@ -298,6 +298,18 @@ Each author control must resolve to a specific composition, layer and property.
 Text controls may expose font, size, faux bold and faux italic. A slider may bind
 to static rotation or opacity.
 
+A single decimal literal on unkeyed leaf opacity or Z rotation can supply
+a constant. A disabled literal leaves the stored value intact. No expression
+code runs. Other formulas, masks and mattes still need a compatible external
+renderer. A live project with a previously linked render can play that movie
+without the renderer while the file stays available. Changing its controls
+requires rendering again.
+
+Full-resolution 4K playback preparation can include stacked native MOGRT
+layers. Unchanged layers share a composed frame in the GPU plan. The cache
+retains up to 192 MiB of these frames and up to 384 MiB of layer rasters.
+These limits exclude active render jobs and GPU preview textures.
+
 If a legacy composition cannot convert, a **Text only** badge
 means FilmCraft can recover visible text fields as independent, centred titles.
 These static titles have native font, size, position and fill controls. The original
