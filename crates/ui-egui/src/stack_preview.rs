@@ -66,7 +66,7 @@ fn has_stack(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick) -> bool 
         .iter()
         .filter(|t| t.enabled)
         .flat_map(|t| &t.items)
-        .filter(|it| it.enabled && it.start <= at && it.end() > at && package_title(it.graphic.as_ref()))
+        .filter(|it| it.enabled && it.start <= at && it.end() > at && package_title(it.graphic.as_deref()))
         .nth(1)
         .is_some()
 }
