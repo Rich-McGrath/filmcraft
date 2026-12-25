@@ -89,7 +89,10 @@ fn item_json(item: &Item) -> Value {
 
 impl Package {
     pub(super) fn adjust_title(&mut self, t: &mut GraphicsTemplate) {
-        if self.issues.iter().any(|v| v == "RecoveredTextOnly") && !self.issues.iter().any(|v| v == "StaticTextPlacement") && fit::fit(t, self).is_some() {
+        if self.issues.iter().any(|v| v == "RecoveredTextOnly")
+            && !self.issues.iter().any(|v| matches!(v.as_str(), "StaticTextPlacement" | "RecoveredTextTracks" | "RecoveredTypography"))
+            && fit::fit(t, self).is_some()
+        {
             self.issues.push("EstimatedTextLayout".into());
             self.warnings.push("Single-line text size, position and fill estimated from the library reference.".into());
         }
@@ -206,10 +209,11 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let canvas = source.frame.as_ref().map(|f| [f.width, f.height]).unwrap_or_default();
     let mapped = match source.kind {
         Kind::Premiere if premiere_candidate(&report) => duration.and_then(|d| native(source, &id, d, canvas)),
-        Kind::AfterEffects => duration.and_then(|d| match craft_mogrt::composition::decode(&report) {
+        Kind::AfterEffects => duration.and_then(|d| match craft_mogrt::composition::decode_detailed(&report) {
             Ok(comp) => mapping::resolve(source, comp, &id, d, canvas),
             Err(reason) => {
-                issues.push(format!("Unsupported{reason:?}"));
+                issues.push(format!("Unsupported{:?}", reason.stage));
+                issues.push(format!("NativeBlocker:{}", reason.reason.code()));
                 None
             }
         }),
@@ -240,7 +244,19 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let live = if premiere || ae_root.is_some() { duration.and_then(|d| mapping::live(source, &id, d, canvas)) } else { None };
     let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
     let recovered = if matches!(source.kind, Kind::AfterEffects | Kind::Premiere) && legacy && mapped.is_none() && live.is_none() {
-        duration.and_then(|d| mapping::titles(source, &id, d, canvas))
+        duration.and_then(|d| {
+            if source.kind == Kind::AfterEffects {
+                if let Some(v) = craft_mogrt::composition::text_tracks(&report).and_then(|comp| mapping::partial_text(source, comp, &id, d, canvas)) {
+                    issues.push("RecoveredTextTracks".into());
+                    return Some((v.0, 0));
+                }
+                if let Some(v) = mapping::styled_text(source, craft_mogrt::composition::text_styles(&report), &id, d, canvas) {
+                    issues.push("RecoveredTypography".into());
+                    return Some((v.0, 0));
+                }
+            }
+            mapping::titles(source, &id, d, canvas)
+        })
     } else {
         None
     };
