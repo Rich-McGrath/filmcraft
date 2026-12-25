@@ -66,3 +66,56 @@ fn recovery_preserves_optional_empty_text_and_reserves_published_ids() {
     source.items[0].hidden = true;
     assert!(recover(&source).is_none());
 }
+
+#[test]
+fn partial_text_retains_shadow_motion_and_separate_unmatched_fields() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let mut report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    let mut comp = craft_mogrt::composition::decode(&report).unwrap();
+    let mut extra =
+        report.template.items.iter().find(|item| !item.hidden && matches!(item.role, Role::Editable { default: DefaultValue::Text(_), .. })).unwrap().clone();
+    let id = extra.id.clone();
+    extra.id = "other".into();
+    report.template.items.push(extra);
+    let target = comp.controls[&id];
+    let layer = comp.layers.iter_mut().find(|l| l.id == target.layer && l.composition == target.composition).unwrap();
+    comp.timescale = 100;
+    layer.positions = vec![(0, [120., 240.]), (100, [320., 440.])];
+    let (result, count) = partial_text(&report.template, comp, "legacy", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    assert_eq!(count, 1);
+    let template = result.template;
+    let binding = |key: &str| template.controls.iter().find(|c| c.id == key).unwrap().layer;
+    let uid = binding(&id);
+    assert_ne!(uid, binding("other"));
+    let native = template.layers.iter().find(|l| layer_uid(l) == uid).unwrap();
+    assert_eq!(native.params["shadow"].value, V::Bool(true));
+    assert_eq!(native.params["position"].value_at(Tick(TICKS_PER_SECOND / 2)), V::Vec2(Vec2::new(220., 340.)));
+    assert!(!template.controls.iter().any(|c| c.layer == uid && c.param == "position"));
+    assert!(template.controls.iter().any(|c| c.layer == binding("other") && c.param == "position"));
+}
+
+#[test]
+fn styles_only_restore_type_without_importing_unplaced_text_or_motion() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    let comp = craft_mogrt::composition::decode(&report).unwrap();
+    let item = report.template.items.iter().find(|item| !item.hidden && matches!(item.role, Role::Editable { default: DefaultValue::Text(_), .. })).unwrap();
+    let target = comp.controls[&item.id];
+    let mut style = comp.layers.into_iter().find(|l| l.id == target.layer && l.composition == target.composition).unwrap().content;
+    let Content::Text { face, fill, size, value, .. } = &mut style else { panic!() };
+    *face = "Example".into();
+    *fill = [0.1, 0.2, 0.3, 1.];
+    *size = 86.;
+    *value = "Unpublished text".into();
+    let apply = |styles| styled_text(&report.template, styles, "legacy", Tick(TICKS_PER_SECOND), [1920, 1080]);
+    assert!(apply(Default::default()).is_none());
+    let (result, count) = apply(std::collections::HashMap::from([(item.id.clone(), style)])).unwrap();
+    assert_eq!(count, 1);
+    let layer = &result.template.layers[0];
+    assert_eq!(layer.params["font"].value, V::Text("Example".into()));
+    assert_eq!(layer.params["fill_color"].value, V::Color([0.1, 0.2, 0.3, 1.]));
+    assert_eq!(layer.params["size"].value, V::Float(86.));
+    assert_ne!(layer.params["text"].value, V::Text("Unpublished text".into()));
+    assert!(!layer.params["position"].is_animated());
+    assert_eq!(layer.params["shadow"].value, V::Bool(false));
+}
