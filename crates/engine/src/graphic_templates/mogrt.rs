@@ -286,6 +286,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         None
     };
     let mut text_targets = json!({});
+    let mut text_projection = json!({});
     let (template, warnings) = if let Some(v) = live {
         issues.push(if premiere { "PremiereRender" } else { "AfterEffectsRender" }.into());
         (v.template, v.warnings)
@@ -303,6 +304,12 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
             text_targets = identity::attach(&mut recovered.template, &craft_mogrt::composition::verified_text_targets(&report));
             if text_targets.as_object().is_some_and(|m| !m.is_empty()) {
                 issues.push("VerifiedTextTargets".into());
+                let projection = craft_mogrt::composition::text_projection_summary(&report);
+                if mapping::case_controls(source, &mut recovered, &projection) {
+                    issues.push("NativeCaseControls".into());
+                    recovered.warnings.push("Uppercase switches control FilmCraft text directly. Original expression switches remain unverified.".into());
+                }
+                text_projection = json!(projection);
             }
         }
         issues.push("RecoveredTextOnly".into());
@@ -339,8 +346,6 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     if issues.iter().any(|s| matches!(s.as_str(), "UnsupportedFont" | "AmbiguousFont")) {
         warnings.push("Some font files were rejected. Text may use a substitute.".into());
     }
-    let text_projection =
-        if issues.iter().any(|i| i == "VerifiedTextTargets") { json!(craft_mogrt::composition::text_projection_summary(&report)) } else { json!({}) };
     let package = Package {
         text_projection,
         panel_bindings,
