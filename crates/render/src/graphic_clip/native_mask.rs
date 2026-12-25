@@ -66,7 +66,7 @@ impl Track {
     fn sample(&self, tick: i64) -> Option<Sample> {
         let n = self.keys.first()?.vertices.len();
         if !(2..=512).contains(&n)
-            || self.keys.len() > 256
+            || self.keys.len() > 512
             || self.keys.windows(2).any(|w| w[0].tick >= w[1].tick)
             || self.keys.iter().any(|k| {
                 k.vertices.len() != n

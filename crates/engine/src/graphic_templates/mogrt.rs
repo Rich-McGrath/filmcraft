@@ -93,6 +93,10 @@ fn item_json(item: &Item) -> Value {
 
 impl Package {
     pub(super) fn adjust_title(&mut self, t: &mut GraphicsTemplate) {
+        if self.issues.iter().any(|v| v == "OmittedParentExpression") && fit::separate_instances(t).is_some() {
+            self.issues.push("EstimatedTextLayout".into());
+            self.warnings.push("Recovered title groups overlap without their expressions. FilmCraft estimated separate rows for readability.".into());
+        }
         if self.issues.iter().any(|v| v == "RecoveredTypography") && fit::separate_titles(t).is_some() {
             self.issues.push("EstimatedTextLayout".into());
             self.warnings.push("Overlapping text was fitted into separate rows. Original positions are unavailable.".into());
@@ -154,6 +158,17 @@ pub(super) fn premiere_candidate(report: &craft_mogrt::ReadReport) -> bool {
                 I::LegacyVersion | I::UnknownMember | I::ExternalFont | I::UnsupportedFont | I::AmbiguousFont | I::MissingPreview | I::LocaleFallback
             )
         })
+}
+
+fn projection_warnings(projection: &std::collections::HashMap<String, &'static str>, recovered: &mut NativeGraphic, issues: &mut Vec<String>) {
+    if projection.values().any(|v| v.starts_with("partial_instances")) {
+        issues.push("PartialTextInstances".into());
+        recovered.warnings.push("Some repeated text layers could not be placed. Edits apply to the recovered instances.".into());
+    }
+    if projection.values().any(|v| v.ends_with("without_parent_expression")) {
+        issues.push("OmittedParentExpression".into());
+        recovered.warnings.push("Some parent expressions are unavailable. Only supported source values and keyframes are used.".into());
+    }
 }
 
 // T2 supplies one visible text field and one text layer. Match only a
@@ -304,8 +319,9 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
             text_targets = identity::attach(&mut recovered.template, &craft_mogrt::composition::verified_text_targets(&report));
             if text_targets.as_object().is_some_and(|m| !m.is_empty()) {
                 issues.push("VerifiedTextTargets".into());
-                let projection = craft_mogrt::composition::text_projection_summary(&report);
-                if mapping::case_controls(source, &mut recovered, &projection) {
+                let (projection, cases) = craft_mogrt::composition::text_projection_details(&report);
+                projection_warnings(&projection, &mut recovered, &mut issues);
+                if mapping::case_controls(source, &mut recovered, &cases) {
                     issues.push("NativeCaseControls".into());
                     recovered.warnings.push("Uppercase switches control FilmCraft text directly. Original expression switches remain unverified.".into());
                 }

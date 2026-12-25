@@ -91,6 +91,12 @@ fn partial_text_retains_shadow_motion_and_separate_unmatched_fields() {
     assert_eq!(native.params["shadow"].value, V::Bool(true));
     assert_eq!(native.params["position"].value_at(Tick(TICKS_PER_SECOND / 2)), V::Vec2(Vec2::new(220., 340.)));
     assert!(!template.controls.iter().any(|c| c.layer == uid && c.param == "position"));
+    assert!(template.controls.iter().any(|c| c.layer == uid && c.param == "fc_native_offset"));
+    let mut shifted = native.clone();
+    set(&mut shifted, "fc_native_offset", V::Vec2(Vec2::new(30., -20.)));
+    let at = graphic::eval_layer(&shifted, Tick(TICKS_PER_SECOND / 2), (1920, 1080)).unwrap();
+    assert_eq!(at.transform.position, Vec2::new(250., 320.));
+    assert!(shifted.params["position"].is_animated());
     assert!(template.controls.iter().any(|c| c.layer == binding("other") && c.param == "position"));
 }
 
@@ -244,7 +250,8 @@ fn animated_mask_tracks_use_clip_clock_and_keep_trim_boundary() {
     use craft_mogrt::composition::masks::Mask;
     let mut layer = graphic::new_text_layer("sample", Vec2::new(0., 0.), 16.);
     let shape = vec![[0.; 6], [8., 0., 0., 0., 0., 0.], [0., 8., 0., 0., 0., 0.]];
-    let mask = Mask { mode: "add", inverted: true, opacity: 0.75, keys: vec![(0, shape.clone()), (200, shape.clone()), (300, shape)] };
+    let mask =
+        Mask { mode: "add", inverted: true, opacity: 0.75, feather: 4., expansion: -3., keys: vec![(0, shape.clone()), (200, shape.clone()), (300, shape)] };
     let duration = Tick(TICKS_PER_SECOND);
     assert!(!layer.is_animated());
     attach_masks(&mut layer, vec![mask], (1, 100), duration).unwrap();
@@ -255,6 +262,8 @@ fn animated_mask_tracks_use_clip_clock_and_keep_trim_boundary() {
     assert_eq!(parsed[0]["keys"][1]["tick"], 2 * duration.0);
     assert_eq!(parsed[0]["keys"][1]["opacity"], 0.75);
     assert_eq!(parsed[0]["inverted"], true);
+    assert_eq!(parsed[0]["keys"][1]["feather"], 4.);
+    assert_eq!(parsed[0]["keys"][1]["expansion"], -3.);
 }
 
 #[test]
@@ -276,6 +285,7 @@ fn repeated_text_edits_share_content_and_preserve_instance_transforms() {
     assert_eq!(instances(layers, 0, "text"), vec![0, 1]);
     assert_eq!(instances(layers, 1, "font"), vec![1, 0]);
     assert_eq!(instances(layers, 0, "position"), vec![0]);
+    assert_eq!(instances(layers, 0, "fc_native_offset"), vec![0, 1]);
 }
 
 #[test]
@@ -296,4 +306,16 @@ fn generated_case_control_preserves_text_and_avoids_published_ids() {
     assert_ne!(toggle.id, format!("{id}_caps"));
     assert_eq!(graphic.template.layers[0].params["caps"].value, V::Choice(1));
     assert_eq!(graphic.template.layers[0].params["text"].value, before.value);
+}
+
+#[test]
+fn native_visibility_is_half_open_and_survives_opacity_edits() {
+    let mut layer = graphic::new_text_layer("Gate", Vec2::new(50., 20.), 18.);
+    let d = Tick(TICKS_PER_SECOND);
+    visibility(&mut layer, 1, 3, (1, 4), d).unwrap();
+    set(&mut layer, "opacity", V::Float(42.));
+    let sample = |n| graphic::eval_layer(&layer, Tick(n), (1920, 1080)).unwrap().transform.opacity;
+    for (tick, want) in [(0, 0.), (d.0 / 4 - 1, 0.), (d.0 / 4, 0.42), (3 * d.0 / 4 - 1, 0.42), (3 * d.0 / 4, 0.)] {
+        assert!((sample(tick) - want).abs() < 1e-6);
+    }
 }

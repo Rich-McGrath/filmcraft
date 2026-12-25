@@ -445,6 +445,12 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
     });
     let pos = vv(e, "position", t);
     let position = if pos.x.is_nan() || pos.y.is_nan() { Vec2::new(frame.0 as f64 / 2.0, frame.1 as f64 / 2.0) } else { pos };
+    let position = if e.params.contains_key("fc_native_offset") {
+        let offset = vv(e, "fc_native_offset", t);
+        if offset.x.abs() <= 100_000. && offset.y.abs() <= 100_000. { Vec2::new(position.x + offset.x, position.y + offset.y) } else { position }
+    } else {
+        position
+    };
     let s = ff(e, "scale", t) as f64 / 100.0;
     let sw = if bb(e, "uniform_scale", t) { s } else { ff(e, "scale_width", t) as f64 / 100.0 };
     Some(LayerSpec {
@@ -470,7 +476,11 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
             anchor: vv(e, "anchor", t),
             scale: Vec2::new(sw, s),
             rotation: ff(e, "rotation", t) as f64,
-            opacity: (ff(e, "opacity", t) / 100.0).clamp(0.0, 1.0),
+            opacity: if e.params.contains_key("fc_native_visibility") && ff(e, "fc_native_visibility", t) < 0.5 {
+                0.
+            } else {
+                (ff(e, "opacity", t) / 100.0).clamp(0.0, 1.0)
+            },
         },
     })
 }

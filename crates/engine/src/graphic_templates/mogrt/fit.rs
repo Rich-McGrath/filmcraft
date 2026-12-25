@@ -175,6 +175,94 @@ pub(super) fn separate_titles(t: &mut GraphicsTemplate) -> Option<()> {
     Some(())
 }
 
+/// An omitted expression can collapse two different published titles onto
+/// the same baseline. Offset whole groups, keeping authored differences
+/// within the group and leaving animated placement alone.
+pub(super) fn separate_instances(t: &mut GraphicsTemplate) -> Option<()> {
+    use filmcraft_project::gtemplate::{ControlKind, layer_uid};
+    use filmcraft_render::graphic_clip::{graphic_specs, layer_bounds};
+    let [w, h] = t.canvas;
+    if w == 0 || h == 0 || !(2..=64).contains(&t.layers.len()) {
+        return None;
+    }
+    let group = |e: &filmcraft_project::EffectInstance| match &e.params.get("fc_text_instance")?.value {
+        V::Text(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    };
+    let mut order = Vec::new();
+    for c in t.controls.iter().filter(|c| c.kind == ControlKind::Text) {
+        let id = group(t.layers.iter().find(|l| layer_uid(l) == c.layer)?)?;
+        if order.contains(&id) {
+            return None;
+        }
+        order.push(id);
+    }
+    if !(2..=24).contains(&order.len()) {
+        return None;
+    }
+    let specs = graphic_specs(&t.layers, Tick::ZERO, (w, h));
+    if specs.len() != t.layers.len() {
+        return None;
+    }
+    let mut boxes = vec![[f64::MAX, f64::MAX, f64::MIN, f64::MIN]; order.len()];
+    let mut groups = Vec::new();
+    for (e, s) in t.layers.iter().zip(&specs) {
+        if e.effect != graphic::TEXT_LAYER || e.params.contains_key("fc_native_mask") {
+            return None;
+        }
+        let pos = e.params.get("position")?;
+        let V::Vec2(start) = pos.value_at(Tick::ZERO) else { return None };
+        if pos.keyframes.iter().any(|k| !matches!(k.value,V::Vec2(p) if (p.x-start.x).abs()<0.01&&(p.y-start.y).abs()<0.01)) {
+            return None;
+        }
+        let id = group(e)?;
+        let i = order.iter().position(|s| *s == id)?;
+        groups.push(i);
+        let [x, y, r, b] = layer_bounds(s);
+        let bb = &mut boxes[i];
+        *bb = [bb[0].min(x), bb[1].min(y), bb[2].max(r), bb[3].max(b)];
+    }
+    if boxes.iter().any(|v| v.iter().any(|x| !x.is_finite()) || v[0] >= v[2] || v[1] >= v[3]) {
+        return None;
+    }
+    let collision = boxes.iter().enumerate().any(|(i, a)| {
+        boxes[..i].iter().any(|b| {
+            let overlap = |k: usize| a[k + 2].min(b[k + 2]) - a[k].max(b[k]) > 0.6 * (a[k + 2] - a[k]).min(b[k + 2] - b[k]);
+            overlap(0) && overlap(1)
+        })
+    });
+    if !collision {
+        return None;
+    }
+    let gap = f64::from(h) * 0.025;
+    let height = boxes.iter().map(|v| v[3] - v[1]).sum::<f64>() + gap * (order.len() - 1) as f64;
+    if height > f64::from(h) * 0.94 {
+        return None;
+    }
+    let mut top = (f64::from(h) - height) * 0.5;
+    let shifts = boxes
+        .iter()
+        .map(|v| {
+            let dy = top - v[1];
+            top += v[3] - v[1] + gap;
+            dy
+        })
+        .collect::<Vec<_>>();
+    let mut next = t.clone();
+    for (l, i) in next.layers.iter_mut().zip(groups) {
+        l.params.get_mut("position")?.map_values(|v| match v {
+            V::Vec2(mut p) => {
+                p.y += shifts[i];
+                V::Vec2(p)
+            }
+            other => other,
+        });
+    }
+    next.validate().ok()?;
+    *t = next;
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +287,35 @@ mod tests {
         assert!(layer_bounds(&specs[0])[3] < layer_bounds(&specs[1])[1]);
         assert_eq!(template.layers[0].params["size"].value, V::Float(300.));
         assert!(separate_titles(&mut template).is_none());
+    }
+
+    #[test]
+    fn separated_groups_keep_their_internal_spacing_and_do_not_move_animated_text() {
+        use filmcraft_render::graphic_clip::{graphic_specs, layer_bounds};
+        let Some(bytes) = crate::graphic_templates::tests::local_template("01-lower-third.mogrt") else { return };
+        let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+        let mut other =
+            source.items.iter().find(|i| matches!(i.role, craft_mogrt::Role::Editable { default: craft_mogrt::Value::Text(_), .. })).unwrap().clone();
+        other.id = "second".into();
+        source.items.push(other);
+        let (g, _) = super::super::mapping::titles(&source, "demo", Tick(super::super::TICKS_PER_SECOND), [800, 400]).unwrap();
+        let mut t = g.template;
+        for (i, layer) in t.layers.iter_mut().enumerate() {
+            layer.params.insert("fc_text_instance".into(), Param::new(V::Text(i.to_string())));
+            layer.params.insert("size".into(), Param::new(V::Float(34.)));
+            layer.params.insert("position".into(), Param::new(V::Vec2(filmcraft_geom::Vec2::new(400., 200.))));
+        }
+        let mut animated = t.clone();
+        let pos = animated.layers[0].params.get_mut("position").unwrap();
+        pos.put_keyframe(Tick::ZERO, V::Vec2(filmcraft_geom::Vec2::new(400., 200.)));
+        pos.put_keyframe(Tick(5), V::Vec2(filmcraft_geom::Vec2::new(450., 240.)));
+        assert!(separate_instances(&mut animated).is_none());
+        t.layers.push(t.layers[0].clone());
+        filmcraft_project::gtemplate::ensure_uids(&mut t.layers);
+        separate_instances(&mut t).unwrap();
+        let specs = graphic_specs(&t.layers, Tick::ZERO, (800, 400));
+        assert!(layer_bounds(&specs[0])[3] < layer_bounds(&specs[1])[1]);
+        assert_eq!(specs[0].transform.position, specs[2].transform.position);
     }
 
     #[test]

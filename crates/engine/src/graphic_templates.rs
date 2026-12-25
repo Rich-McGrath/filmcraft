@@ -334,7 +334,7 @@ fn mt_at_playhead(s: &Session, it: &TrackItem) -> Tick {
 
 fn text_instances(effects: &[EffectInstance], primary: usize, param: &str) -> Vec<usize> {
     let mut result = vec![primary];
-    if !matches!(param, "text" | "font" | "font_style" | "size" | "fill_color" | "caps") {
+    if !matches!(param, "text" | "font" | "font_style" | "size" | "fill_color" | "caps" | "fc_native_offset") {
         return result;
     }
     let group = |i: usize| {
