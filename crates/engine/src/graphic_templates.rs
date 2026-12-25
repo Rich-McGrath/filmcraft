@@ -339,6 +339,9 @@ fn control_targets<'a>(effects: &[EffectInstance], primary: usize, param: &'a st
         ParamValue::Text(id) if !id.is_empty() && graphic::is_layer(layer) => Some(id.clone()),
         _ => None,
     };
+    if param == "fc_source_glow" {
+        return effects.iter().enumerate().filter(|(_, l)| graphic::is_layer(l) && l.params.contains_key(param)).map(|(i, _)| (i, param)).collect();
+    }
     if let Some(id) = COLOR_LINKS.iter().find(|(_, p)| *p == param).and_then(|(k, _)| link(&effects[primary], k)) {
         let mut out = Vec::new();
         for (i, l) in effects.iter().enumerate() {

@@ -64,8 +64,27 @@ mod tests {
     use crate::Image;
     use filmcraft_frame::PixelData;
     #[test]
+    fn artistic_raster_matches_compositor_at_clipped_edges() {
+        for blend in [
+            crate::blend::Blend::Screen,
+            crate::blend::Blend::Overlay,
+            crate::blend::Blend::LinearDodge,
+            crate::blend::Blend::Difference,
+            crate::blend::Blend::Multiply,
+        ] {
+            let mut actual = Image::filled(2, 1, [0.15, 0.25, 0.05, 0.5]);
+            let mut expected = actual.clone();
+            let color = [0.25, 0.0, 0.3, 0.5];
+            let layer = LayerRaster { x: -1, y: 0, blend, img: Image::filled(3, 1, color) };
+            super::super::composite_raster(&mut actual, &layer, 0, 0);
+            crate::blend::composite(&mut expected, &Image::filled(2, 1, color), 1., blend);
+            assert_eq!(actual.px, expected.px);
+        }
+    }
+
+    #[test]
     fn shared_frame_tracks_order_clipping_and_replacement() {
-        let make = |color: [f32; 4]| Arc::new(LayerRaster { x: 1, y: 1, img: Image { w: 2, h: 1, px: color.repeat(2) } });
+        let make = |color: [f32; 4]| Arc::new(LayerRaster { blend: crate::blend::Blend::Normal, x: 1, y: 1, img: Image { w: 2, h: 1, px: color.repeat(2) } });
         let red = make([1., 0., 0., 1.]);
         let blue = make([0., 0., 0.5, 0.5]);
         let layers = [red.clone(), blue.clone()];

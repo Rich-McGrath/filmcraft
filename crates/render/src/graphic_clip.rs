@@ -20,7 +20,8 @@ use filmcraft_text::{Align, Caps, Layout, Mask, ParagraphStyle, StrokeKind, Styl
 use filmcraft_time::Tick;
 use rayon::prelude::*;
 
-use crate::graphics::{premul_linear, premul_linear_lerp};
+use crate::blend::Blend;
+use crate::graphics::{linear_ramp, premul_linear};
 use crate::image::Image;
 
 mod embedded;
@@ -172,6 +173,7 @@ pub struct LayerRaster {
     pub x: i32,
     pub y: i32,
     pub img: Image,
+    pub blend: Blend,
 }
 
 fn stroke_kind(k: u32) -> StrokeKind {
@@ -238,7 +240,7 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
     let corners = [(lb[0], lb[1]), (lb[2], lb[1]), (lb[0], lb[3]), (lb[2], lb[3])];
     let half = corners.iter().map(|(x, y)| ((x - cx) * ax + (y - cy) * ay).abs()).fold(1e-3_f32, f32::max);
     let w = msk.w;
-    let (start, end) = (grad.start, grad.end);
+    let ramp = linear_ramp(grad.start, grad.end);
     let center = 1.0 - grad.offset / 50.0;
     px.par_chunks_mut(4 * w).enumerate().for_each(|(row, dest)| {
         let py = origin.1 as f32 + row as f32 + 0.5;
@@ -256,7 +258,7 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
                 None => ((((lx - cx) * ax + (ly - cy) * ay) / half) + center) * 0.5,
             }
             .clamp(0., 1.);
-            let c = premul_linear_lerp(start, end, t);
+            let c = ramp(t);
             let k = 1.0 - c[3] * cov;
             for i in 0..4 {
                 p[i] = c[i] * cov + p[i] * k;
@@ -461,26 +463,36 @@ fn stroke_extent(spec: &LayerSpec) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+// Native closed shape contours are stored as the first track. Use the
+// path itself for coverage and strokes, leaving subsequent mattes intact.
+fn shape_geometry<'a>(sh: &ShapeProps, m: &Xform, masks: &'a [native_mask::Sample]) -> ([f32; 4], Option<filmcraft_text::Path>, &'a [native_mask::Sample]) {
+    let (path, rest) = match masks.split_first() {
+        Some((first, rest)) if first.outline => (first.path(&[1., 0., 0., 1., 0., 0.]), rest),
+        _ => (shape_path(sh), masks),
+    };
+    let (x, y, r, b) = path.bounds().unwrap_or_default();
+    ([x, y, r, b], Some(path.transformed(m)), rest)
+}
+
 fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>) -> Option<LayerRaster> {
     if !spec.enabled || spec.transform.opacity <= 0.0 {
         return None;
     }
     let s = xform_scale(m).max(1e-6);
     let ap = &spec.appearance;
-    let text = match &spec.content {
+    let (text, lb, shape, masks) = match &spec.content {
         LayerContent::Text(t) => {
             let l = text_layout(t);
             if l.glyphs.is_empty() && l.underlines.is_empty() && ap.background.is_none() {
                 return None;
             }
-            Some(l)
+            let bounds = l.bounds;
+            (Some(l), bounds, None, masks)
         }
-        LayerContent::Shape(_) => None,
-    };
-    let lb = text.as_ref().map_or_else(|| layer_local_bounds(spec), |l| l.bounds);
-    let shape = match &spec.content {
-        LayerContent::Shape(sh) => Some(shape_path(sh).transformed(m)),
-        _ => None,
+        LayerContent::Shape(sh) => {
+            let (bounds, shape, rest) = shape_geometry(sh, m, masks);
+            (None, bounds, shape, rest)
+        }
     };
     let stroke_out = stroke_extent(spec);
     let overhang = text.as_ref().map_or(0.0, |l| l.glyphs.iter().map(|g| g.size).fold(0.0f32, f32::max) * 0.35);
@@ -557,7 +569,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
             if opacity < 1.0 {
                 px.iter_mut().for_each(|v| *v *= opacity);
             }
-            return Some(LayerRaster { x: x0, y: y0, img: Image { w, h, px } });
+            return Some(LayerRaster { blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
         }
     }
     if let Some((bm, c)) = &bg {
@@ -607,7 +619,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     if op < 1.0 {
         px.iter_mut().for_each(|v| *v *= op);
     }
-    Some(LayerRaster { x: x0, y: y0, img: Image { w, h, px } })
+    Some(LayerRaster { blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } })
 }
 
 type Cache = Mutex<HashMap<u64, (u64, Option<Arc<LayerRaster>>)>>;
@@ -619,11 +631,12 @@ fn raster_cache() -> &'static Cache {
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[], None)
+    cached(spec, m, cw, ch, &[], None, Blend::Normal)
 }
 
-fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>) -> Option<Arc<LayerRaster>> {
+fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>, blend: Blend) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
+    blend.index().hash(&mut hs);
     masks.hash(&mut hs);
     if let Some(g) = glow {
         format!("{g:?}").hash(&mut hs);
@@ -640,7 +653,10 @@ fn cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mas
         e.0 = now;
         return e.1.clone();
     }
-    let r = raster_masked(spec, m, cw, ch, masks, glow).map(Arc::new);
+    let r = raster_masked(spec, m, cw, ch, masks, glow).map(|mut r| {
+        r.blend = blend;
+        Arc::new(r)
+    });
     let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
     // Bound retained pixels too. A single UHD RGBA-f32 image can use 127 MiB.
     const BUDGET: usize = 384 << 20;
@@ -682,6 +698,10 @@ pub fn composite_raster(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32) {
                 continue;
             }
             let d = &mut row[x as usize * 4..x as usize * 4 + 4];
+            if r.blend != Blend::Normal && d[3] > 0. {
+                crate::blend::blend_pixel(d, s, r.blend);
+                continue;
+            }
             let k = 1.0 - s[3];
             for c in 0..4 {
                 d[c] = s[c] + d[c] * k;
@@ -855,7 +875,18 @@ fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: 
 
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
     let masks = native_mask::at(effect, t, spec)?;
-    cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks, Glow::read(effect, t))
+    let blend = match effect.params.get("fc_vector_blend").map(|p| &p.value) {
+        Some(filmcraft_project::ParamValue::Text(id)) => match id.as_str() {
+            "add" => Blend::LinearDodge,
+            "screen" => Blend::Screen,
+            "multiply" => Blend::Multiply,
+            "overlay" => Blend::Overlay,
+            "difference" => Blend::Difference,
+            _ => Blend::Normal,
+        },
+        _ => Blend::Normal,
+    };
+    cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks, Glow::read(effect, t), blend)
 }
 
 fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {

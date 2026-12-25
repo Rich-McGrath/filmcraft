@@ -25,9 +25,12 @@ pub(super) fn measure_text(text: &str, face: &str, size: f64, align: u32) -> Opt
 fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
     let response = input.width_response();
     let glow = input.glow();
+    let unknown_palette = input.omitted_channels().contains(&"glow_unknown_palette");
     let glow_end = input.glow_end();
     let ramp = input.solid_ramp();
     let radial = input.solid_radial();
+    let blend = input.vector_blend();
+    let outline = input.omitted_channels().contains(&"vector_plate");
     let window = input.visible_time_range();
     let width = input.horizontal_scale();
     let width_keys = input.horizontal_keys().to_vec();
@@ -67,7 +70,16 @@ fn build(input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstan
         }
         _ => return None,
     };
+    if outline {
+        set(&mut l, "fc_vector_outline", V::Bool(true));
+    }
+    if let Some(mode) = blend {
+        set(&mut l, "fc_vector_blend", V::Text(mode.into()));
+    }
     if let Some((rgb, radius, gain, threshold)) = glow {
+        if unknown_palette {
+            set(&mut l, "fc_source_glow", V::Bool(true));
+        }
         set(&mut l, "fc_glow_a", V::Color(rgb));
         if let Some(end) = glow_end {
             set(&mut l, "fc_glow_b", V::Color(end));
@@ -484,6 +496,39 @@ fn link_glow(layer: &mut EffectInstance, ids: [Option<String>; 2]) {
         }
     }
 }
+fn appearance_warnings(template: &GraphicsTemplate, warnings: &mut Vec<String>, source_glow: bool, vector: bool) {
+    if source_glow {
+        warnings.push(
+            "A glow palette is unavailable. FilmCraft uses the editable text color for that glow. Disable Use text color for unresolved glow to omit it."
+                .into(),
+        );
+    }
+    if vector {
+        warnings.push("Recovered vector artwork uses approximate opacity, gradients, strokes and path timing.".into());
+    }
+    if template.layers.iter().any(|l| l.params.contains_key("fc_gradient_radius")) {
+        warnings.push("Radial background is approximate. Scatter, matte strokes and transparency may differ.".into());
+    }
+    if template.layers.iter().any(|l| l.params.contains_key("fc_glow_radius")) {
+        warnings.push("Glow uses masked pixels and may use the stored radius when a formula is unavailable. Color, falloff and blending may differ.".into());
+    }
+}
+fn bind_glow_preview(template: &mut GraphicsTemplate) -> bool {
+    let Some(l) = template.layers.iter().find(|l| l.params.contains_key("fc_source_glow")) else {
+        return false;
+    };
+    template.controls.push(TemplateControl {
+        id: "filmcraft.sourceGlow".into(),
+        name: "Use text color for unresolved glow".into(),
+        kind: ControlKind::Checkbox,
+        layer: layer_uid(l),
+        param: "fc_source_glow".into(),
+        min: None,
+        max: None,
+    });
+    true
+}
+
 fn bind_fills(source: &Template, template: &mut GraphicsTemplate) {
     let mut bound = std::collections::HashSet::new();
     for layer in &template.layers {
@@ -521,6 +566,7 @@ pub(super) fn partial_text(
 ) -> Option<(NativeGraphic, usize)> {
     let (mut graphic, _) = styled_text(source, styles, id, duration, canvas).or_else(|| titles(source, id, duration, canvas))?;
     let approximate = comp.layers.iter().any(|l| !l.masks.is_empty() && l.matte_omissions().contains(&"approximate_matte_bounds"));
+    let vector = comp.layers.iter().any(|l| l.omitted_channels().contains(&"vector_plate"));
     let sampled = comp.layers.iter().any(|l| l.projected_channels().iter().any(|x| x.starts_with("projected_")));
     let missing_matte = comp.layers.iter().any(|l| l.omitted_matte());
     let missing_animation = comp.layers.iter().any(|l| l.omitted_animation());
@@ -625,6 +671,7 @@ pub(super) fn partial_text(
     }
     template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
     bind_fills(source, template);
+    let source_glow = bind_glow_preview(template);
     template.validate().ok()?;
     let count = order.len() - plates;
     graphic.warnings = vec![format!(
@@ -636,12 +683,7 @@ pub(super) fn partial_text(
             "Partial graphic. Recovered {count} text layers and {plates} rectangles. Unsupported animation, masks, effects and media are omitted."
         )];
     }
-    if template.layers.iter().any(|l| l.params.contains_key("fc_gradient_radius")) {
-        graphic.warnings.push("Radial background is approximate. Scatter, matte strokes and transparency may differ.".into());
-    }
-    if template.layers.iter().any(|l| l.params.contains_key("fc_glow_radius")) {
-        graphic.warnings.push("Glow is estimated from masked pixels. Color, falloff and blending may differ.".into());
-    }
+    appearance_warnings(template, &mut graphic.warnings, source_glow, vector);
     if approximate {
         graphic.warnings.push("Some matte boundaries are estimated. Text-dependent rectangles may expand to fit edits.".into());
     }

@@ -100,7 +100,13 @@ impl Package {
                 "A repeated animated text layer with a missing matte stayed clipped. FilmCraft kept the fully visible copy and its original motion.".into(),
             );
         }
-        if self.issues.iter().any(|v| v == "OmittedParentExpression") && fit::separate_instances(t).is_some() {
+        if self.issues.iter().any(|v| v == "OmittedParentExpression")
+            && self.issues.iter().any(|v| v == "RecoveredGraphicSubset")
+            && fit::projected_rows(t).is_some()
+        {
+            self.issues.push("EstimatedTextLayout".into());
+            self.warnings.push("FilmCraft estimated the placement of separated text groups. Disable Center title rows to see the recovered positions.".into());
+        } else if self.issues.iter().any(|v| v == "OmittedParentExpression") && fit::separate_instances(t).is_some() {
             if t.layers.iter().any(|l| l.params.contains_key("fc_fitted_width")) {
                 self.issues.push("EstimatedSiblingWidth".into());
                 self.warnings.push(

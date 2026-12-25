@@ -120,9 +120,31 @@ fn width_factor_interpolates_and_limits_extrapolation() {
     assert_eq!(width_factor(&curve, 0.), None);
 }
 
+fn row_correction(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> Option<f64> {
+    let mut controls = effects.iter().filter(|l| l.params.contains_key("fc_center_rows"));
+    let source = controls.next()?;
+    if controls.next().is_some() || !matches!(source.params.get("fc_center_rows")?.value_at(t), ParamValue::Bool(true)) {
+        return None;
+    }
+    let ParamValue::Vec2(dimensions) = source.params.get("fc_rows_canvas")?.value else { return None };
+    if !(1.0..=16384.).contains(&dimensions.x) || !(1.0..=16384.).contains(&dimensions.y) {
+        return None;
+    }
+    Some((f64::from(canvas.0) / dimensions.x).min(f64::from(canvas.1) / dimensions.y))
+}
+
 pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
+    let rows = row_correction(effects, t, canvas);
     for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs.iter_mut()) {
         let _ = respond(layer, spec);
+        if let Some(fit) = rows
+            && let Some(ParamValue::Vec2(v)) = layer.params.get("fc_row_shift").map(|p| &p.value)
+            && v.x.abs() <= 16384.
+            && v.y.abs() <= 16384.
+        {
+            spec.transform.position.x += v.x * fit;
+            spec.transform.position.y += v.y * fit;
+        }
     }
     if effects.iter().any(|l| l.params.contains_key("fc_fitted_width")) {
         let _ = refit(effects, specs);

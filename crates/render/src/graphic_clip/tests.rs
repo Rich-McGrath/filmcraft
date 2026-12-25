@@ -578,6 +578,21 @@ fn mask_rect(left: i32, right: i32) -> [[i32; 6]; 4] {
 }
 
 #[test]
+fn closed_shape_path_strokes_the_contour_instead_of_its_carrier() {
+    let mut layer = masked_shape(serde_json::json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-20,20)}]}]));
+    set(&mut layer, "stroke", ParamValue::Bool(true));
+    set(&mut layer, "stroke_width", ParamValue::Float(6.));
+    set(&mut layer, "stroke_type", ParamValue::Choice(1));
+    set(&mut layer, "stroke_color", ParamValue::Color([0., 1., 0., 1.]));
+    layer.params.insert("fc_vector_outline".into(), filmcraft_project::Param::new(ParamValue::Bool(true)));
+    let mut img = Image::new(160, 120);
+    render_graphic_layers(&[layer], Tick::ZERO, (160, 120), &Affine::IDENTITY, &mut img);
+    assert!(img.get(60, 60)[1] > 0.9);
+    assert!(img.get(80, 60)[0] > 0.9);
+    assert_eq!(img.get(30, 60)[3], 0.);
+}
+
+#[test]
 fn native_mask_animates_on_cpu_and_gpu_plans_without_stale_frames() {
     use filmcraft_frame::PixelData;
     use serde_json::json;

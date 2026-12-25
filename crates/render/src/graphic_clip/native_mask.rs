@@ -40,6 +40,7 @@ fn opaque() -> f32 {
 }
 
 pub(super) struct Sample {
+    pub(super) outline: bool,
     mode: Mode,
     inverted: bool,
     opacity: f32,
@@ -50,6 +51,7 @@ pub(super) struct Sample {
 
 impl Hash for Sample {
     fn hash<H: Hasher>(&self, h: &mut H) {
+        self.outline.hash(h);
         self.mode.hash(h);
         self.inverted.hash(h);
         self.opacity.to_bits().hash(h);
@@ -85,6 +87,7 @@ impl Track {
         let lerp = |x: f32, y: f32| x + (y - x) * u;
         let vertices = a.vertices.iter().zip(&b.vertices).map(|(p, q)| std::array::from_fn(|j| lerp(p[j], q[j]))).collect();
         Some(Sample {
+            outline: false,
             mode: self.mode,
             inverted: self.inverted,
             opacity: lerp(a.opacity, b.opacity),
@@ -148,11 +151,18 @@ pub(super) fn at(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec) -> Op
     if tracks.len() == 1 && matches!(layer.params.get("fc_fit_text_matte").map(|p| &p.value), Some(ParamValue::Bool(true))) {
         fit_text(&tracks[0], &mut samples[0], super::layer_local_bounds(spec));
     }
+    if matches!(layer.params.get("fc_vector_outline").map(|p| &p.value), Some(ParamValue::Bool(true))) {
+        let first = samples.first_mut()?;
+        if !matches!(first.mode, Mode::Add) || first.inverted || first.feather != 0. || first.expansion != 0. || first.opacity != 1. {
+            return None;
+        }
+        first.outline = true;
+    }
     Some(samples)
 }
 
 impl Sample {
-    fn path(&self, m: &Xform) -> Path {
+    pub(super) fn path(&self, m: &Xform) -> Path {
         let mut path = Path::new();
         let mut prev = self.vertices[self.vertices.len() - 1];
         let (x, y) = apply(m, prev[0], prev[1]);
@@ -241,6 +251,24 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
     if area == 0 || area > 16 << 20 || area.checked_mul(samples.len())? > 128 << 20 {
         return None;
     }
+    // A lone unit-coverage add/intersection has no prior mask to combine.
+    // Keep the same edge budget and draw directly into the returned plane.
+    if samples.len() == 1
+        && matches!(first.mode, Mode::Add | Mode::Intersect)
+        && !first.inverted
+        && first.opacity == 1.
+        && first.feather == 0.
+        && first.expansion == 0.
+    {
+        let path = first.path(m);
+        let edges: usize = path.contours.iter().map(Vec::len).sum();
+        if edges.checked_mul(h)? > 64usize << 20 {
+            return None;
+        }
+        let mut out = Mask::new(w, h);
+        fill_into(&path, &mut out, -(origin.0 as f32), -(origin.1 as f32));
+        return Some(out);
+    }
     let mut out = Mask::new(w, h);
     if matches!(first.mode, Mode::Subtract | Mode::Intersect) {
         out.a.fill(1.)
@@ -275,9 +303,12 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
 /// Apply alpha once to premultiplied artwork. A drop shadow, computed from
 /// the clipped silhouette, can extend beyond the original mask.
 pub(super) fn finish(px: &mut [f32], mask: &Mask, shadow: Option<(Mask, [f32; 4])>) {
-    for (p, &a) in px.as_chunks_mut::<4>().0.iter_mut().zip(&mask.a) {
-        p.iter_mut().for_each(|v| *v *= a);
-    }
+    use rayon::prelude::*;
+    px.par_chunks_mut(4 * 16384).zip(mask.a.par_chunks(16384)).for_each(|(pixels, alpha)| {
+        for (p, &a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
+            p.iter_mut().for_each(|v| *v *= a);
+        }
+    });
     if let Some((sh, c)) = shadow {
         for (p, &a) in px.as_chunks_mut::<4>().0.iter_mut().zip(&sh.a) {
             let k = (1. - p[3]) * a;

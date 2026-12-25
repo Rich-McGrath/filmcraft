@@ -278,17 +278,23 @@ pub fn composite_at(dst: &mut Image, src: &Image, x0: usize, y0: usize, opacity:
                 }
                 continue;
             }
-            let sa = sp[3];
-            let cs = [linear_to_srgb(sp[0] / sa), linear_to_srgb(sp[1] / sa), linear_to_srgb(sp[2] / sa)];
-            let cb = [linear_to_srgb(d[i] / da), linear_to_srgb(d[i + 1] / da), linear_to_srgb(d[i + 2] / da)];
-            let bl = blend_rgb(mode, cb, cs);
-            for c in 0..3 {
-                let mixed = srgb_to_linear(bl[c].clamp(0.0, 1.0));
-                d[i + c] = sp[c] * (1.0 - da) + d[i + c] * (1.0 - sa) + sa * da * mixed;
-            }
-            d[i + 3] = sa + da - sa * da;
+            blend_pixel(&mut d[i..i + 4], &sp, mode);
         }
     });
+}
+
+/// Overlap of nontransparent premultiplied pixels for artistic blend modes.
+pub(crate) fn blend_pixel(d: &mut [f32], sp: &[f32], mode: Blend) {
+    let da = d[3];
+    let sa = sp[3];
+    let cs = [linear_to_srgb(sp[0] / sa), linear_to_srgb(sp[1] / sa), linear_to_srgb(sp[2] / sa)];
+    let cb = [linear_to_srgb(d[0] / da), linear_to_srgb(d[1] / da), linear_to_srgb(d[2] / da)];
+    let bl = blend_rgb(mode, cb, cs);
+    for c in 0..3 {
+        let mixed = srgb_to_linear(bl[c].clamp(0.0, 1.0));
+        d[c] = sp[c] * (1.0 - da) + d[c] * (1.0 - sa) + sa * da * mixed;
+    }
+    d[3] = sa + da - sa * da;
 }
 
 #[cfg(test)]
