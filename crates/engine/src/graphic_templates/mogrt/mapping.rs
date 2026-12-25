@@ -106,14 +106,16 @@ fn attach_masks(layer: &mut EffectInstance, masks: Vec<craft_mogrt::composition:
     for m in masks {
         let mut keys = vec![];
         let mut prev = None;
-        for (units, vertices) in m.keys {
+        for (units, vertices) in &m.keys {
+            let units = *units;
+            let (opacity, feather, expansion) = m.sample_edges(units);
             let tick =
                 i64::try_from((i128::from(units) * i128::from(TICKS_PER_SECOND)).checked_mul(i128::from(clock.0))?.checked_div(i128::from(clock.1))?).ok()?;
             if tick < 0 || prev.is_some_and(|p| p >= tick) {
                 return None;
             }
             prev = Some(tick);
-            keys.push(serde_json::json!({"tick":tick,"vertices":vertices,"opacity":m.opacity,"feather":m.feather,"expansion":m.expansion}));
+            keys.push(serde_json::json!({"tick":tick,"vertices":vertices,"opacity":opacity,"feather":feather,"expansion":expansion}));
             if tick >= duration.0 {
                 break;
             }
@@ -171,7 +173,9 @@ fn animate(param: &mut Param, clock: (u64, u64), duration: Tick, keys: impl Iter
 /// source has no shadow. Those defaults are not an effect binding.
 fn bind(layer: &mut EffectInstance, item: &craft_mogrt::Item, channel: Channel) -> Option<TemplateControl> {
     let Role::Editable { default, .. } = &item.role else { return None };
-    if matches!(channel, Channel::Color | Channel::Opacity | Channel::Only) && layer.params.get("shadow")?.value != V::Bool(true) {
+    if matches!(channel, Channel::Color | Channel::Opacity | Channel::Only | Channel::ShadowDistance | Channel::ShadowSoftness)
+        && layer.params.get("shadow")?.value != V::Bool(true)
+    {
         return None;
     }
     let (param, kind, value) = match (channel, default) {
@@ -179,6 +183,8 @@ fn bind(layer: &mut EffectInstance, item: &craft_mogrt::Item, channel: Channel) 
         (Channel::Color, DefaultValue::Rgba(c)) => ("shadow_color", ControlKind::Color, V::Color(c.map(|v| v as f32))),
         (Channel::Only, DefaultValue::Checkbox(b)) => ("shadow_only", ControlKind::Checkbox, V::Bool(*b)),
         (Channel::Opacity, DefaultValue::Slider { value, min: Some(0.), max: Some(100.) }) => ("shadow_opacity", ControlKind::Slider, V::Float(*value)),
+        (Channel::ShadowDistance, DefaultValue::Slider { value, .. }) => ("shadow_distance", ControlKind::Slider, V::Float(*value)),
+        (Channel::ShadowSoftness, DefaultValue::Slider { value, .. }) => ("shadow_blur", ControlKind::Slider, V::Float(*value)),
         (Channel::Rotation, DefaultValue::Slider { value, .. }) => ("rotation", ControlKind::Slider, V::Float(*value)),
         (Channel::LayerOpacity, DefaultValue::Slider { value, .. }) => ("opacity", ControlKind::Slider, V::Float(*value)),
         _ => return None,
@@ -352,6 +358,36 @@ pub(in crate::graphic_templates) fn titles(source: &Template, id: &str, duration
         placed,
     ))
 }
+fn bind_partial(
+    source: &Template,
+    links: &std::collections::HashMap<String, craft_mogrt::composition::Target>,
+    layer: &mut EffectInstance,
+    controls: &mut Vec<TemplateControl>,
+    key: (u32, u32),
+    fixed_rotation: bool,
+    fixed_opacity: bool,
+) {
+    let uid = layer_uid(layer);
+    // A slider on a different composition can reuse the same layer ID.
+    // Only the reader's exact target permits binding it to this layer.
+    for item in source.items.iter().filter(|i| !i.hidden) {
+        let Some(target) = links.get(&item.id) else { continue };
+        if (target.composition, target.layer) != key
+            || target.channel == Channel::Text
+            || (target.channel == Channel::Rotation && !fixed_rotation)
+            || (target.channel == Channel::LayerOpacity && !fixed_opacity)
+            || links.values().filter(|t| *t == target).count() != 1
+            || controls.iter().any(|c| c.id == item.id)
+        {
+            continue;
+        }
+        if let Some(control) = bind(layer, item, target.channel) {
+            controls.retain(|c| c.layer != uid || c.param != control.param);
+            controls.push(control);
+        }
+    }
+}
+
 /// Apply only the reader's unambiguous text tracks. Keep the published
 /// defaults, UIDs and editable fallback fields for all other visible titles.
 pub(super) fn partial_text(
@@ -363,6 +399,7 @@ pub(super) fn partial_text(
     canvas: [u32; 2],
 ) -> Option<(NativeGraphic, usize)> {
     let (mut graphic, _) = styled_text(source, styles, id, duration, canvas).or_else(|| titles(source, id, duration, canvas))?;
+    let omissions = comp.layers.iter().flat_map(|l| l.omitted_channels()).collect::<std::collections::BTreeSet<_>>();
     let missing_matte = comp.layers.iter().any(|l| l.omitted_matte());
     let missing_animation = comp.layers.iter().any(|l| l.omitted_animation());
     let mut instances = std::collections::HashMap::new();
@@ -372,7 +409,17 @@ pub(super) fn partial_text(
     let template = &mut graphic.template;
     let mut order = Vec::new();
     let clock = comp.key_time_ratio();
+    let mut plates = 0;
     for input in comp.layers.into_iter().rev() {
+        if matches!(input.content, Content::Rectangle { .. }) {
+            if let Some(plate) = build(input, clock, duration) {
+                template.layers.push(plate);
+                ensure_uids(&mut template.layers);
+                order.push(layer_uid(template.layers.last()?));
+                plates += 1;
+            }
+            continue;
+        }
         if !matches!(input.content, Content::Text { .. }) {
             continue;
         }
@@ -388,6 +435,7 @@ pub(super) fn partial_text(
             return None;
         }
         let key = (input.composition, input.id);
+        let matte_lost = input.omitted_matte();
         let fixed_rotation = input.rotations.is_empty();
         let fixed_opacity = input.opacities.is_empty();
         let repeated = instances[&key] > 1;
@@ -413,6 +461,12 @@ pub(super) fn partial_text(
             // One source can appear under several different parent transforms.
             // Keep those transforms independent, with a common text/style edit.
             set(&mut native, "fc_text_instance", V::Text(format!("{}:{}", key.0, key.1)));
+            if matte_lost {
+                set(&mut native, "fc_matte_lost", V::Bool(true));
+            }
+            if let Some(size) = native.params.get("size").cloned() {
+                native.params.insert("fc_instance_size".into(), size);
+            }
             if order.contains(&uid) {
                 native.params.insert("text".into(), layer.params.get("text")?.clone());
                 template.layers.push(native);
@@ -423,37 +477,29 @@ pub(super) fn partial_text(
         }
         native.params.insert("text".into(), layer.params.remove("text")?);
         layer.params = native.params;
-        // A slider on a different composition can reuse the same layer ID.
-        // Only the reader's exact target permits binding it to this layer.
-        for item in source.items.iter().filter(|i| !i.hidden) {
-            let Some(target) = comp.controls.get(&item.id) else { continue };
-            if repeated
-                || (target.composition, target.layer) != key
-                || target.channel == Channel::Text
-                || (target.channel == Channel::Rotation && !fixed_rotation)
-                || (target.channel == Channel::LayerOpacity && !fixed_opacity)
-                || comp.controls.values().filter(|t| *t == target).count() != 1
-                || template.controls.iter().any(|c| c.id == item.id)
-            {
-                continue;
-            }
-            if let Some(control) = bind(layer, item, target.channel) {
-                template.controls.retain(|c| c.layer != uid || c.param != control.param);
-                template.controls.push(control);
-            }
+        if !repeated {
+            bind_partial(source, &comp.controls, layer, &mut template.controls, key, fixed_rotation, fixed_opacity);
         }
         order.push(uid);
     }
-    if order.is_empty() {
+    if order.len() == plates {
         return None;
     }
     template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
     template.validate().ok()?;
-    let count = order.len();
+    let count = order.len() - plates;
     graphic.warnings = vec![format!(
         "Text only. Recovered motion or placement for {count} of {} text layers. Unsupported animation, masks, effects and media are omitted.",
         template.layers.len()
     )];
+    if plates > 0 {
+        graphic.warnings = vec![format!(
+            "Partial graphic. Recovered {count} text layers and {plates} rectangles. Unsupported animation, masks, effects and media are omitted."
+        )];
+    }
+    if !omissions.is_empty() {
+        graphic.warnings.push(format!("Omitted native channels or expressions: {}.", omissions.into_iter().collect::<Vec<_>>().join(", ")));
+    }
     if missing_matte {
         graphic.warnings.push("A track matte could not be rendered. Some content may be visible outside the original boundary.".into());
     }
@@ -501,7 +547,10 @@ pub(super) fn bind_text_position(source: &Template, confirmed_id: &str, graphic:
     if source.kind != craft_mogrt::Kind::AfterEffects
         || confirmed_id.trim().is_empty()
         || template.canvas.contains(&0)
-        || template.layers.iter().any(|l| l.effect != graphic::TEXT_LAYER || l.params.contains_key("fc_text_group_position"))
+        || template
+            .layers
+            .iter()
+            .any(|l| !matches!(l.effect.as_str(), graphic::TEXT_LAYER | graphic::SHAPE_LAYER) || l.params.contains_key("fc_text_group_position"))
         || template.controls.iter().any(|c| c.id == confirmed_id)
     {
         return None;
@@ -519,7 +568,7 @@ pub(super) fn bind_text_position(source: &Template, confirmed_id: &str, graphic:
     if !(x.abs() <= 100_000. && y.abs() <= 100_000.) {
         return None;
     }
-    let first = template.layers.first_mut()?;
+    let first = template.layers.iter_mut().find(|l| l.effect == graphic::TEXT_LAYER)?;
     let uid = layer_uid(first);
     if uid == 0 || first.params.contains_key("fc_text_group_origin") || first.params.contains_key("fc_text_group_canvas") {
         return None;
@@ -617,9 +666,11 @@ pub(super) fn case_controls(source: &Template, graphic: &mut NativeGraphic, proj
         if t.controls.iter().any(|c| c.layer == uid && c.param == "caps") {
             continue;
         }
-        let Some(layer) = t.layers.iter_mut().find(|l| layer_uid(l) == uid && l.effect == graphic::TEXT_LAYER) else { continue };
-        set(layer, "caps", V::Choice(u32::from(enabled)));
-        ids.extra(&mut t.controls, item, layer, "caps", "Uppercase", ControlKind::Checkbox);
+        let Some(index) = t.layers.iter().position(|l| layer_uid(l) == uid && l.effect == graphic::TEXT_LAYER) else { continue };
+        for copy in crate::graphic_templates::text_instances(&t.layers, index, "caps") {
+            set(&mut t.layers[copy], "caps", V::Choice(u32::from(enabled)));
+        }
+        ids.extra(&mut t.controls, item, &t.layers[index], "caps", "Uppercase", ControlKind::Checkbox);
     }
     if t.controls.len() == before || t.validate().is_err() {
         return false;

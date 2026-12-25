@@ -267,10 +267,11 @@ Check `renderMode` before placing a package.
 | `native` | FilmCraft draws editable layers. Styling may differ. |
 | `premiere` | The configured Premiere Pro renderer supplies a linked movie. |
 | `afterEffects` | The configured After Effects renderer supplies a linked movie. |
+| `partialGraphic` | Recovered text and supported rectangle layers retain their source stacking order. Other artwork can be missing. |
 | `textOnly` | FilmCraft recovers editable text. Some text tracks can preserve motion or shadows. The overall design is incomplete. |
 | `browseOnly` | The package stays in the library. It cannot be placed. |
 
-A build without a configured Adobe renderer uses only the native, text-only
+A build without a configured Adobe renderer uses only the native, partial graphic, text-only
 and browse-only paths. A poster, a successful control edit or a full playback
 frame count alone cannot establish agreement with the original design.
 
@@ -296,7 +297,11 @@ static. The child's position follows the parent's anchor. Concurrent parent
 and child scaling can produce nonlinear motion and is excluded.
 Each author control must resolve to a specific composition, layer and property.
 Text controls may expose font, size, faux bold and faux italic. A slider may bind
-to static rotation or opacity.
+to static rotation or opacity. Distance and softness controls require an
+enabled Drop Shadow and an explicit slider range within 0 to 1000.
+Partial recovery also accepts supported rectangular artwork in the same
+stack as projected text or in an enclosing composition. It excludes
+matte sources and rectangles with unsupported animation or effects.
 
 A single decimal literal on unkeyed leaf opacity or Z rotation can supply
 a constant. A disabled literal leaves the stored value intact. No expression
@@ -321,16 +326,25 @@ by composition and layer. The reader rejects ambiguous references. For a
 shared source, recovery supports up to 16 paths. The import reports
 `PartialTextInstances` when only some repeated paths can be placed.
 Text, font, size and fill edits through template controls apply across these
-instances. Their transforms stay independent. An editable position offset
+instances. A shared size edit preserves the ratio between authored
+point sizes. Their transforms stay independent. When an expression
+and a matte are missing, a clipped animated duplicate can be omitted
+if the other copy fits at every sampled point in the middle half of
+the clip. FilmCraft reports this fallback as `PartialTextInstances`. An editable position offset
 moves repeated or animated text while preserving its authored keys. A recovered text target can still
 lack the original surrounding effects or media.
 
 When a parent transform or keyed time-remap expression cannot be evaluated, partial recovery
 can retain the authored values and keys. The import reports
-`OmittedParentExpression` for this case. Trim boundaries are independent
+`OmittedParentExpression` for this case. Warnings identify known
+omitted channels without exposing expression source. Supported clock
+formulas can drive scale or position. A pair of separate horizontal and
+vertical position tracks can be merged at the union of their key times. Trim boundaries are independent
 of opacity edits and exclude the first frame at the out point. The reader
 supports signed layer offsets, bounded two-dimensional parent chains,
-and bounded time remapping including reversals and freezes. Source
+and bounded time remapping including reversals and freezes. Simple
+numeric remap expressions can replace the clock or adjust the source
+time by a constant multiplier or offset. Source
 visibility must map to a single continuous interval. Native animation
 supports separate X and Y scale tracks. Combinations that would shear
 the child are rejected. Simultaneous motion is sampled at frame times
@@ -341,10 +355,12 @@ create steps in scalar and position channels.
 
 Native text and shape layers support closed cubic masks with add, subtract
 and intersect operations, inversion and opacity. Animated paths require
-matching vertex counts and linear interpolation. Mask coordinates currently
+matching vertex counts with linear or hold segments. Mask coordinates currently
 assume the source canvas matches the layer bounds. This assumption still
 needs validation against a mask-bearing original export. Uniform feather
-and signed expansion use layer pixels. Partial import can project simple
+and signed expansion use layer pixels. Mask opacity, uniform feather and
+expansion can change over time. A rectangular matte can be trimmed,
+rotated, faded or scaled independently along its two axes. Partial import can project simple
 rectangular alpha or inverted alpha track mattes from a solid or a filled
 rectangle. Directional feather, luma mattes, unsupported matte sources
 and arbitrary expressions still need a compatible external renderer.

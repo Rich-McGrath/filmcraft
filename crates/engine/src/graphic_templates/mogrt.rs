@@ -93,6 +93,12 @@ fn item_json(item: &Item) -> Value {
 
 impl Package {
     pub(super) fn adjust_title(&mut self, t: &mut GraphicsTemplate) {
+        if self.issues.iter().any(|v| v == "OmittedParentExpression") && fit::clipped_copies(t).is_some() {
+            self.issues.push("PartialTextInstances".into());
+            self.warnings.push(
+                "A repeated animated text layer with a missing matte stayed clipped. FilmCraft kept the fully visible copy and its original motion.".into(),
+            );
+        }
         if self.issues.iter().any(|v| v == "OmittedParentExpression") && fit::separate_instances(t).is_some() {
             self.issues.push("EstimatedTextLayout".into());
             self.warnings.push("Recovered title groups overlap without their expressions. FilmCraft estimated separate rows for readability.".into());
@@ -127,6 +133,8 @@ impl Package {
             "premiere"
         } else if entry.uses_after_effects() {
             "afterEffects"
+        } else if self.issues.iter().any(|i| i == "RecoveredGraphicSubset") {
+            "partialGraphic"
         } else if entry.text_only() {
             "textOnly"
         } else {
@@ -158,6 +166,10 @@ pub(super) fn premiere_candidate(report: &craft_mogrt::ReadReport) -> bool {
                 I::LegacyVersion | I::UnknownMember | I::ExternalFont | I::UnsupportedFont | I::AmbiguousFont | I::MissingPreview | I::LocaleFallback
             )
         })
+}
+
+fn recovery_kind(template: &GraphicsTemplate) -> &'static str {
+    if template.layers.iter().any(|l| l.effect == filmcraft_project::graphic::SHAPE_LAYER) { "RecoveredGraphicSubset" } else { "RecoveredTextOnly" }
 }
 
 fn projection_warnings(projection: &std::collections::HashMap<String, &'static str>, recovered: &mut NativeGraphic, issues: &mut Vec<String>) {
@@ -284,7 +296,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let recovered = if matches!(source.kind, Kind::AfterEffects | Kind::Premiere) && legacy && mapped.is_none() && live.is_none() {
         duration.and_then(|d| {
             if source.kind == Kind::AfterEffects {
-                if let Some(v) = craft_mogrt::composition::text_tracks(&report)
+                if let Some(v) = craft_mogrt::composition::graphic_tracks(&report)
                     .and_then(|comp| mapping::partial_text(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas))
                 {
                     issues.push("RecoveredTextTracks".into());
@@ -328,7 +340,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
                 text_projection = json!(projection);
             }
         }
-        issues.push("RecoveredTextOnly".into());
+        issues.push(recovery_kind(&recovered.template).into());
         (recovered.template, recovered.warnings)
     } else if let Some(mapped) = mapped {
         issues.push("NativeStylesApproximate".into());

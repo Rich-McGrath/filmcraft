@@ -250,8 +250,15 @@ fn animated_mask_tracks_use_clip_clock_and_keep_trim_boundary() {
     use craft_mogrt::composition::masks::Mask;
     let mut layer = graphic::new_text_layer("sample", Vec2::new(0., 0.), 16.);
     let shape = vec![[0.; 6], [8., 0., 0., 0., 0., 0.], [0., 8., 0., 0., 0., 0.]];
-    let mask =
-        Mask { mode: "add", inverted: true, opacity: 0.75, feather: 4., expansion: -3., keys: vec![(0, shape.clone()), (200, shape.clone()), (300, shape)] };
+    let mask = Mask {
+        edges: vec![(0, [0.5, 0., 2.]), (200, [0.75, 4., -3.])],
+        mode: "add",
+        inverted: true,
+        opacity: 0.75,
+        feather: 4.,
+        expansion: -3.,
+        keys: vec![(0, shape.clone()), (200, shape.clone()), (300, shape)],
+    };
     let duration = Tick(TICKS_PER_SECOND);
     assert!(!layer.is_animated());
     attach_masks(&mut layer, vec![mask], (1, 100), duration).unwrap();
@@ -260,6 +267,8 @@ fn animated_mask_tracks_use_clip_clock_and_keep_trim_boundary() {
     let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
     assert_eq!(parsed[0]["keys"].as_array().unwrap().len(), 2);
     assert_eq!(parsed[0]["keys"][1]["tick"], 2 * duration.0);
+    assert_eq!(parsed[0]["keys"][0]["opacity"], 0.5);
+    assert_eq!(parsed[0]["keys"][0]["expansion"], 2.);
     assert_eq!(parsed[0]["keys"][1]["opacity"], 0.75);
     assert_eq!(parsed[0]["inverted"], true);
     assert_eq!(parsed[0]["keys"][1]["feather"], 4.);
@@ -299,12 +308,16 @@ fn generated_case_control_preserves_text_and_avoids_published_ids() {
     reserved.hidden = true;
     source.items.push(reserved);
     let (mut graphic, _) = titles(&source, "test", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    set(&mut graphic.template.layers[0], "fc_text_instance", V::Text("repeat".into()));
+    graphic.template.layers.push(graphic.template.layers[0].clone());
+    ensure_uids(&mut graphic.template.layers);
     let before = graphic.template.layers[0].params["text"].clone();
     assert!(case_controls(&source, &mut graphic, &[(id.clone(), "controller_uppercase")].into()));
     let toggle = graphic.template.controls.iter().find(|c| c.param == "caps").unwrap();
     assert_eq!(toggle.kind, ControlKind::Checkbox);
     assert_ne!(toggle.id, format!("{id}_caps"));
     assert_eq!(graphic.template.layers[0].params["caps"].value, V::Choice(1));
+    assert_eq!(graphic.template.layers[1].params["caps"].value, V::Choice(1));
     assert_eq!(graphic.template.layers[0].params["text"].value, before.value);
 }
 
@@ -318,4 +331,54 @@ fn native_visibility_is_half_open_and_survives_opacity_edits() {
     for (tick, want) in [(0, 0.), (d.0 / 4 - 1, 0.), (d.0 / 4, 0.42), (3 * d.0 / 4 - 1, 0.42), (3 * d.0 / 4, 0.)] {
         assert!((sample(tick) - want).abs() < 1e-6);
     }
+}
+
+#[test]
+fn partial_graphics_preserve_animated_backplates_without_rebinding_text() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let Some(rect) = local_template("04-no-controls.mogrt") else { return };
+    let report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    let shape = craft_mogrt::read(rect.into(), &Default::default()).unwrap();
+    let mut comp = craft_mogrt::composition::decode(&report).unwrap();
+    comp.layers.retain(|l| matches!(l.content, Content::Text { .. }));
+    let mut plate = craft_mogrt::composition::decode(&shape).unwrap().layers.remove(0);
+    plate.composition = u32::MAX;
+    plate.positions = vec![(0, [0., 0.]), (100, [10., 100.])];
+    comp.layers.push(plate);
+    let (g, count) = partial_text(&report.template, comp, Default::default(), "plate", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    assert_eq!(count, 1);
+    let layers = &g.template.layers;
+    assert_eq!(layers[0].effect, graphic::SHAPE_LAYER);
+    assert!(layers[0].params["position"].is_animated());
+    assert_eq!(layers[1].effect, graphic::TEXT_LAYER);
+    assert!(g.template.controls.iter().all(|c| c.layer == layer_uid(&layers[1])));
+}
+
+#[test]
+fn published_shadow_sliders_require_an_actual_shadow() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    for (channel, param) in [(Channel::ShadowDistance, "shadow_distance"), (Channel::ShadowSoftness, "shadow_blur")] {
+        let mut comp = craft_mogrt::composition::decode(&report).unwrap();
+        let (id, t) = comp.controls.iter_mut().find(|(_, t)| t.channel == Channel::Opacity).unwrap();
+        t.channel = channel;
+        let item = report.template.items.iter().find(|i| i.id == *id).unwrap();
+        let mut empty = graphic::new_text_layer("", Default::default(), 24.);
+        assert!(bind(&mut empty, item, channel).is_none());
+        let result = partial_text(&report.template, comp, Default::default(), "fx", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+        assert!(result.0.template.controls.iter().any(|c| c.id == item.id && c.param == param));
+    }
+}
+
+#[test]
+fn instance_sizes_keep_relative_style_and_restore_exactly() {
+    use crate::graphic_templates::relative_size;
+    let mut a = graphic::new_text_layer("a", Default::default(), 40.);
+    let mut b = graphic::new_text_layer("a", Default::default(), 60.);
+    assert_eq!(relative_size(&a, &b, 40.), None);
+    set(&mut a, "fc_instance_size", V::Float(40.));
+    set(&mut b, "fc_instance_size", V::Float(60.));
+    assert_eq!(relative_size(&a, &b, 20.), Some(30.));
+    set(&mut b, "size", V::Float(30.));
+    assert_eq!(relative_size(&a, &b, 40.), Some(60.));
 }

@@ -263,9 +263,106 @@ pub(super) fn separate_instances(t: &mut GraphicsTemplate) -> Option<()> {
     Some(())
 }
 
+// A lost matte can expose the edge of an otherwise hidden duplicate.
+// Only omit a persistently clipped copy when its sibling remains entirely
+// in frame at every sampled point in the central half of the timeline.
+pub(super) fn clipped_copies(t: &mut GraphicsTemplate) -> Option<()> {
+    use filmcraft_project::gtemplate::layer_uid;
+    use filmcraft_render::graphic_clip::{graphic_specs, layer_bounds};
+    let [w, h] = t.canvas;
+    if !(2..=32).contains(&t.layers.len()) || w == 0 || h == 0 || t.duration.0 <= 0 {
+        return None;
+    }
+    let mut groups = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (i, l) in t.layers.iter().enumerate() {
+        if let Some(V::Text(s)) = l.params.get("fc_text_instance").map(|p| &p.value)
+            && !s.is_empty()
+            && l.effect == graphic::TEXT_LAYER
+        {
+            groups.entry(s.clone()).or_default().push(i);
+        }
+    }
+    let mut replace = std::collections::BTreeMap::new();
+    for pair in groups.values() {
+        let [a, b] = pair.as_slice() else { continue };
+        let coverage = |i: usize| -> Option<usize> {
+            let layer = &t.layers[i];
+            if !layer.params.get("position")?.is_animated() || layer.params.contains_key("fc_native_mask") {
+                return None;
+            }
+            let mut count = 0;
+            for k in 2..=6 {
+                let specs = graphic_specs(std::slice::from_ref(layer), Tick((t.duration.0 / 8) * k), (w, h));
+                let spec = specs.first()?;
+                let [x, y, r, b] = layer_bounds(spec);
+                if spec.transform.opacity <= 0. || ![x, y, r, b].iter().all(|v| v.is_finite()) || x >= r || y >= b {
+                    return None;
+                }
+                count += usize::from(x >= 0. && y >= 0. && r <= f64::from(w) && b <= f64::from(h));
+            }
+            Some(count)
+        };
+        let (lost, keep) = match (coverage(*a), coverage(*b)) {
+            (Some(0), Some(5)) => (*a, *b),
+            (Some(5), Some(0)) => (*b, *a),
+            _ => continue,
+        };
+        if t.layers[lost].params.contains_key("fc_matte_lost") {
+            replace.insert(layer_uid(&t.layers[lost]), layer_uid(&t.layers[keep]));
+        }
+    }
+    if replace.is_empty() {
+        return None;
+    }
+    let mut next = t.clone();
+    next.layers.retain(|l| !replace.contains_key(&layer_uid(l)));
+    // The verified composition/layer UID belongs to the published field.
+    // Keep that identity even when its first projected copy is omitted.
+    for (lost, keep) in replace {
+        if t.controls.iter().any(|c| c.layer == lost) {
+            if t.controls.iter().any(|c| c.layer == keep) {
+                return None;
+            }
+            let survivor = next.layers.iter_mut().find(|l| layer_uid(l) == keep)?;
+            survivor.layer.as_mut()?.uid = lost;
+        }
+    }
+    next.validate().ok()?;
+    *t = next;
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_matte_copies_require_a_visible_animated_sibling() {
+        use filmcraft_geom::Vec2;
+        use filmcraft_project::gtemplate::{ensure_uids, layer_uid};
+        let Some(bytes) = crate::graphic_templates::tests::local_template("01-lower-third.mogrt") else { return };
+        let source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+        let (g, _) = super::super::mapping::titles(&source, "sample", Tick(800), [1920, 1080]).unwrap();
+        let mut t = g.template;
+        t.layers.push(t.layers[0].clone());
+        ensure_uids(&mut t.layers);
+        for (i, l) in t.layers.iter_mut().enumerate() {
+            l.params.insert("fc_text_instance".into(), Param::new(V::Text("a".into())));
+            l.params.insert("size".into(), Param::new(V::Float(24.)));
+            let x = if i == 0 { 2300. } else { 960. };
+            let p = l.params.get_mut("position").unwrap();
+            p.put_keyframe(Tick(0), V::Vec2(Vec2::new(x, 500.)));
+            p.put_keyframe(Tick(800), V::Vec2(Vec2::new(x, 600.)));
+        }
+        let uid = layer_uid(&t.layers[0]);
+        assert!(clipped_copies(&mut t).is_none());
+        t.layers[0].params.insert("fc_matte_lost".into(), Param::new(V::Bool(true)));
+        clipped_copies(&mut t).unwrap();
+        assert_eq!(t.layers.len(), 1);
+        assert_eq!(layer_uid(&t.layers[0]), uid);
+        assert!(t.controls.iter().all(|c| c.layer == uid));
+        assert!(t.layers[0].params["position"].is_animated());
+    }
+
     #[test]
     fn estimated_rows_separate_overlapping_type_without_changing_source_size() {
         use filmcraft_render::graphic_clip::{graphic_specs, layer_bounds};
