@@ -528,3 +528,25 @@ fn style_runs_that_own_no_glyph_cost_no_colour_group() {
     assert!(t.elapsed() < std::time::Duration::from_secs(15), "{:?}", t.elapsed());
     assert!(ink_box(&img).is_some(), "the letter is still drawn");
 }
+
+#[test]
+fn group_point_moves_both_titles_in_canvas_units_without_moving_the_plate() {
+    use filmcraft_project::Param;
+    let mut title = new_text_layer("A", Vec2::new(20., 40.), 18.);
+    let subtitle = new_text_layer("B", Vec2::new(60., 80.), 18.);
+    let plate = new_shape_layer(0, Vec2::new(70., 60.), Vec2::new(50., 20.), vec![]);
+    for (key, point) in
+        [("fc_text_group_position", Vec2::new(130., 130.)), ("fc_text_group_origin", Vec2::new(90., 150.)), ("fc_text_group_canvas", Vec2::new(800., 600.))]
+    {
+        title.params.insert(key.into(), Param::new(ParamValue::Vec2(point)));
+    }
+    let item = graphic_item(vec![title, subtitle, plate]);
+    let at = Tick::ZERO;
+    let canvas = (400, 300);
+    let preview = graphic_specs(&item.effects, at, canvas);
+    let placed = item_layer_specs(&item, at, canvas);
+    for (i, pos) in [Vec2::new(40., 30.), Vec2::new(80., 70.), Vec2::new(70., 60.)].into_iter().enumerate() {
+        assert_eq!(preview[i].transform.position, pos);
+        assert_eq!(placed[i].1.transform.position, pos);
+    }
+}

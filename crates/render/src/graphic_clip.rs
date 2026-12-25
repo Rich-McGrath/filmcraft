@@ -24,6 +24,7 @@ use crate::graphics::{premul_linear, premul_linear_lerp};
 use crate::image::Image;
 
 mod embedded;
+mod group;
 pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
 
 /// f64 affine → the text crate's f32 transform.
@@ -679,6 +680,7 @@ pub fn apply_pins(specs: &mut [LayerSpec], canvas: (u32, u32)) {
 pub fn graphic_specs(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> Vec<LayerSpec> {
     let mut v: Vec<LayerSpec> = effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).filter_map(|e| eval_layer(e, t, canvas)).collect();
     apply_pins(&mut v, canvas);
+    group::translate(effects, t, canvas, &mut v);
     v
 }
 
@@ -728,6 +730,7 @@ pub fn item_layer_specs(item: &TrackItem, mt: Tick, canvas: (u32, u32)) -> Vec<(
         }
     }
     apply_pins(&mut specs, canvas);
+    group::translate(&item.effects, t, canvas, &mut specs);
     if let Some(meta) = item.graphic.as_deref() {
         apply_roll(meta, &mut specs, u, d, canvas);
     }

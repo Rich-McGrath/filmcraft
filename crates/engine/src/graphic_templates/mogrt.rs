@@ -226,9 +226,19 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     // Native eligibility above must use only the original reader report. Share
     // host-confirmed properties across the library, inspector and live clip.
     let ae_root = option_env!("FILMCRAFT_AUTO_HOME").filter(|_| source.kind == Kind::AfterEffects && mapped.is_none());
-    if let Some(root) = ae_root
+    // A private native build can opt into previously verified point metadata.
+    // A point cache never enables the renderer or supplies a movie.
+    let point_root = ae_root.or(option_env!("FILMCRAFT_POINT_CACHE")).filter(|_| source.kind == Kind::AfterEffects && mapped.is_none());
+    let candidates: Vec<_> = source.items.iter().filter(|i| !i.hidden && matches!(i.role, Role::Unknown)).map(|i| i.id.clone()).collect();
+    let mut point = None;
+    if let Some(root) = point_root
         && stage::augment(&mut report.template, root, &id).is_some()
     {
+        if let [candidate] = candidates.as_slice()
+            && ae_root.is_none()
+        {
+            point = Some(candidate.as_str());
+        }
         issues.push("AfterEffectsConfirmedPosition".into());
         if report.omitted == 0
             && report.issues.iter().filter(|i| i.code == craft_mogrt::IssueCode::UnknownControl).all(|i| {
@@ -263,7 +273,13 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let (template, warnings) = if let Some(v) = live {
         issues.push(if premiere { "PremiereRender" } else { "AfterEffectsRender" }.into());
         (v.template, v.warnings)
-    } else if let Some((recovered, placements)) = recovered {
+    } else if let Some((mut recovered, placements)) = recovered {
+        if let Some(confirmed) = point
+            && mapping::bind_text_position(source, confirmed, &mut recovered).is_some()
+        {
+            issues.push("ApproximateGroupPosition".into());
+            recovered.warnings.push("The saved position control moves the recovered text as a group. Its original layer binding is unverified.".into());
+        }
         if placements > 0 {
             issues.push("StaticTextPlacement".into());
         }

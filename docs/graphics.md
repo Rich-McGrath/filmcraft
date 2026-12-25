@@ -319,7 +319,24 @@ and can include `NativeBlocker:<reason>` for the first conversion problem.
   root text layers. Animated position has no static position override.
 * `RecoveredTypography` recovers face, size and fill when layer placement
   cannot be established. The font must be available locally.
+* `ApproximateGroupPosition` means an earlier local confirmation of a single
+  point supplied the original control ID and default. Moving it shifts all
+  recovered titles by the same amount in template coordinates. A 64-pixel
+  move on a UHD template becomes a 32-pixel move on a 1080p sequence.
+  Each title keeps its own editable position and animation. This approximation
+  cannot establish the original layer or effect binding.
 * Other fields use independent titles with native formatting controls.
+
+A private native build can set `FILMCRAFT_POINT_CACHE` at compile time to the
+local FilmCraft renderer data folder. It reads only a bounded point map at
+`Installed/<package digest>/points.json` for a matching package. It does not
+start an Adobe application. With no matching cache, unresolved points stay
+unavailable. The saved native clip carries its own translation parameters.
+
+The native reader accepts a matching full duration, a verified zero-origin
+work area or a shorter interval covering the same frames at the same rate.
+Keyframe times stay on the composition clock. A discrepancy that would
+change visible frames without a matching work area still blocks conversion.
 
 Missing masks, effects, timing or media can change the result significantly.
 
