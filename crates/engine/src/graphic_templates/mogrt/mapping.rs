@@ -453,6 +453,8 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
 
     let layers = &comp.layers;
     serde_json::json!({
+    "pathBlendModes":layers.iter().filter(|l|l.vector_gradient().is_some()).filter_map(|l|l.vector_blend()).collect::<Vec<_>>(),
+    "vectorGradients":layers.iter().filter(|l|l.vector_gradient().is_some()).count(),
     "radialLayers":layers.iter().filter(|l|l.solid_radial().is_some()).count(),
     "glowLayers":layers.iter().filter(|l|l.glow().is_some()).count(),
     "fillSources":layers.iter().filter(|l|l.fill_source().is_some()).count(),
@@ -513,6 +515,93 @@ fn appearance_warnings(template: &GraphicsTemplate, warnings: &mut Vec<String>, 
         warnings.push("Glow uses masked pixels and may use the stored radius when a formula is unavailable. Color, falloff and blending may differ.".into());
     }
 }
+// Preview colors are selected from imported background ramps. They never
+// enter the reader's source data or become published control bindings.
+fn palette(layers: &[Layer]) -> Option<[[f32; 4]; 2]> {
+    let mut colors = Vec::new();
+    for l in layers {
+        if let Some((a, b)) = l.solid_radial().map(|(a, b, ..)| (a, b)).or_else(|| l.solid_ramp().map(|(a, b, ..)| (a, b))) {
+            colors.extend([a, b]);
+        }
+    }
+    let brightness = |c: &[f32; 4]| (c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722) * c[3];
+    colors.sort_by(|a, b| brightness(a).total_cmp(&brightness(b)));
+    Some([*colors.last()?, *colors.first()?])
+}
+
+fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<[[f32; 4]; 2]>) -> Option<EffectInstance> {
+    let blend = input.vector_blend();
+    let stored_path = input.omitted_channels().contains(&"gradient_stored_path");
+    let known = input.vector_gradient_opacity_known();
+    let gradient = input.vector_gradient().map(|(radial, a, b, stops)| (radial, a, b, stops.to_vec(), input.vector_gradient_opacity()));
+    let mut plate = build(input, clock, duration)?;
+    let Some((radial, a, b, mut stops, opacity)) = gradient else { return Some(plate) };
+    if stops.is_empty() {
+        let Some([start, end]) = palette else { return Some(plate) };
+        // A dark ramp in overlay mode suppresses the underlying artwork.
+        // Use a white highlight fading to transparency in that preview.
+        let (start, end) = match blend {
+            Some("overlay" | "multiply") => ([1.; 4], [end[0], end[1], end[2], 0.]),
+            _ => (start, end),
+        };
+        // Match the editable hex transport so a round-trip restores every preview pixel.
+        let quantize = |c: [f32; 4]| c.map(|v| (v * 255.).round() / 255.);
+        stops = vec![(0., quantize(start)), (1., quantize(end))];
+        set(&mut plate, "fc_path_preview", V::Bool(true));
+    }
+    if !(2..=64).contains(&stops.len()) {
+        return None;
+    }
+    set(&mut plate, "fc_path_stops", V::Text(serde_json::to_string(&stops).ok()?));
+    set(&mut plate, "fc_path_from", V::Vec2(Vec2::new(a[0], a[1])));
+    set(&mut plate, "fc_path_to", V::Vec2(Vec2::new(b[0], b[1])));
+    if stored_path {
+        set(&mut plate, "fc_path_stored", V::Bool(true));
+    }
+    if !known {
+        set(&mut plate, "fc_path_coverage_estimate", V::Bool(true));
+    }
+    set(&mut plate, "fc_path_opacity", V::Float(if known { opacity * 100. } else { 50. }));
+    set(&mut plate, "fc_path_radial", V::Bool(radial));
+    set(&mut plate, "fill_kind", V::Choice(1));
+    set(&mut plate, "gradient_start", V::Color(stops.first()?.1));
+    set(&mut plate, "gradient_end", V::Color(stops.last()?.1));
+    Some(plate)
+}
+
+fn path_controls(template: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
+    let mut toggle = false;
+    for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_path_stops")).enumerate() {
+        let uid = layer_uid(layer);
+        let mut add = |name: String, param: &str, kind| {
+            template.controls.push(TemplateControl {
+                id: format!("filmcraft.path.{uid}.{param}"),
+                name,
+                kind,
+                layer: uid,
+                param: param.into(),
+                min: (param == "fc_path_opacity").then_some(0.),
+                max: (param == "fc_path_opacity").then_some(100.),
+            })
+        };
+        if !toggle && layer.params.contains_key("fc_path_preview") {
+            toggle = true;
+            add("Preview missing gradient colors".into(), "fc_path_preview", ControlKind::Checkbox);
+            warnings.push("Some gradient colors are unavailable. FilmCraft previews these fills using background colors or a white fade. Turn off Preview missing gradient colors to hide the substitute fills.".into());
+        }
+        if layer.params.contains_key("fc_path_stored") {
+            warnings.push(format!("Shape {} uses its stored path. Its path expression is unsupported.", i + 1));
+        }
+        if layer.params.contains_key("fc_path_coverage_estimate") {
+            warnings.push(format!("Shape {} uses 50% preview opacity because the original fill opacity is unavailable.", i + 1));
+        }
+        add(format!("Shape {} · Fill opacity (%)", i + 1), "fc_path_opacity", ControlKind::Slider);
+        for (label, key) in [("Start", "gradient_start"), ("End", "gradient_end")] {
+            add(format!("Shape {} · {label} color", i + 1), key, ControlKind::Color);
+        }
+    }
+}
+
 fn bind_glow_preview(template: &mut GraphicsTemplate) -> bool {
     let Some(l) = template.layers.iter().find(|l| l.params.contains_key("fc_source_glow")) else {
         return false;
@@ -578,6 +667,7 @@ pub(super) fn partial_text(
     let mut order = Vec::new();
     let clock = comp.key_time_ratio();
     let mut plates = 0;
+    let colors = palette(&comp.layers);
     for input in comp.layers.into_iter().rev() {
         let lookup = |(comp_id, owner, slot, param)| {
             comp.controls
@@ -588,7 +678,7 @@ pub(super) fn partial_text(
         let fill_id = input.fill_source().and_then(lookup);
         let glow_ids = input.glow_sources().map(|s| s.and_then(lookup));
         if matches!(input.content, Content::Rectangle { .. }) {
-            if let Some(mut plate) = build(input, clock, duration) {
+            if let Some(mut plate) = build_plate(input, clock, duration, colors) {
                 apply_projection_flags(&mut plate, fill_id, false, false, false);
                 template.layers.push(plate);
                 ensure_uids(&mut template.layers);
@@ -672,6 +762,8 @@ pub(super) fn partial_text(
     template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
     bind_fills(source, template);
     let source_glow = bind_glow_preview(template);
+    let mut path_warnings = Vec::new();
+    path_controls(template, &mut path_warnings);
     template.validate().ok()?;
     let count = order.len() - plates;
     graphic.warnings = vec![format!(
@@ -683,6 +775,7 @@ pub(super) fn partial_text(
             "Partial graphic. Recovered {count} text layers and {plates} rectangles. Unsupported animation, masks, effects and media are omitted."
         )];
     }
+    graphic.warnings.extend(path_warnings);
     appearance_warnings(template, &mut graphic.warnings, source_glow, vector);
     if approximate {
         graphic.warnings.push("Some matte boundaries are estimated. Text-dependent rectangles may expand to fit edits.".into());

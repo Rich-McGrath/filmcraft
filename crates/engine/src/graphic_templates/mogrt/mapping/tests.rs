@@ -428,3 +428,32 @@ fn shared_color_links_do_not_override_unrelated_text_instances() {
     assert_eq!(targets(&t.layers, 0, "text"), vec![0, 1]);
     t.validate().unwrap();
 }
+
+#[test]
+fn preview_switch_is_shared_but_gradient_edits_are_local() {
+    let mut layers = vec![graphic::new_shape_layer(0, Vec2::new(30., 30.), Vec2::new(50., 50.), vec![]); 3];
+    ensure_uids(&mut layers);
+    for layer in &mut layers[..2] {
+        set(layer, "fc_path_stops", V::Text("[[0,[1,0,0,1]],[1,[0,0,1,1]]]".into()));
+        set(layer, "fc_path_preview", V::Bool(true));
+        set(layer, "fc_path_opacity", V::Float(80.));
+    }
+    let mut t = GraphicsTemplate {
+        id: "test".into(),
+        name: "Vector test".into(),
+        duration: Tick(TICKS_PER_SECOND),
+        canvas: [1920, 1080],
+        layers,
+        ..Default::default()
+    };
+    let mut warnings = vec![];
+    path_controls(&mut t, &mut warnings);
+    t.validate().unwrap();
+    assert_eq!(t.controls.len(), 7);
+    assert_eq!(warnings.len(), 1);
+    let targets = crate::graphic_templates::control_targets;
+    assert_eq!(targets(&t.layers, 0, "fc_path_preview"), vec![(0, "fc_path_preview"), (1, "fc_path_preview")]);
+    for name in ["gradient_start", "gradient_end", "fc_path_opacity"] {
+        assert_eq!(targets(&t.layers, 1, name), vec![(1, name)]);
+    }
+}
