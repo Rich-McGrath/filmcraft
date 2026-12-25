@@ -300,7 +300,23 @@ to static rotation or opacity.
 
 A single decimal literal on unkeyed leaf opacity or Z rotation can supply
 a constant. A disabled literal leaves the stored value intact. No expression
-code runs. Other formulas, masks and mattes still need a compatible external
+code runs. Partial text recovery also recognizes bounded arithmetic and
+linear functions of time on supported channels. The import card's
+`textProjection` field reports which verified text targets have a unique
+visible path, multiple supported instances or a skipped projection. For a
+hidden controller, recovery can follow a single direct source-text reference
+by composition and layer. The reader rejects ambiguous references. For a
+shared source, up to 16 paths can be recovered if all can be transformed.
+Text, font, size and fill edits through template controls apply across these
+instances. Their transforms stay independent. A recovered text target can still
+lack the original surrounding effects or media.
+
+Native text and shape layers support closed cubic masks with add, subtract
+and intersect operations, inversion and opacity. Animated paths require
+matching vertex counts and linear interpolation. Mask coordinates currently
+assume the source canvas matches the layer bounds. This assumption still
+needs validation against a mask-bearing original export. Feather, expansion,
+track mattes and arbitrary expressions still need a compatible external
 renderer. A live project with a previously linked render can play that movie
 without the renderer while the file stays available. Changing its controls
 requires rendering again.

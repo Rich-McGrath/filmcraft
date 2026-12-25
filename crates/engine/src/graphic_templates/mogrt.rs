@@ -37,6 +37,7 @@ pub(super) struct Package {
     omitted: u32,
     panel_bindings: Option<(usize, usize)>,
     text_targets: Value,
+    text_projection: Value,
 }
 
 fn item_json(item: &Item) -> Value {
@@ -133,7 +134,7 @@ impl Package {
             "duration": duration.map(|d| d.0), "seconds": duration.map(|d| d.seconds()),
             "thumbnail": self.poster.is_some(), "partial": entry.browse_only() || !self.warnings.is_empty() || !self.issues.is_empty() || self.omitted != 0,
             "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,
-            "textTargets": self.text_targets,
+            "textTargets": self.text_targets, "textProjection":self.text_projection,
             "panelBindings": self.panel_bindings.map(|(text,other)|json!({"text":text,"other":other})),
             "layers":t.layers.len(), "fonts":self.fonts, "effects":self.effects, "warnings": self.warnings,
             "placementControls":t.controls.iter().map(super::control_json).collect::<Vec<_>>(),
@@ -268,7 +269,9 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let recovered = if matches!(source.kind, Kind::AfterEffects | Kind::Premiere) && legacy && mapped.is_none() && live.is_none() {
         duration.and_then(|d| {
             if source.kind == Kind::AfterEffects {
-                if let Some(v) = craft_mogrt::composition::text_tracks(&report).and_then(|comp| mapping::partial_text(source, comp, &id, d, canvas)) {
+                if let Some(v) = craft_mogrt::composition::text_tracks(&report)
+                    .and_then(|comp| mapping::partial_text(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas))
+                {
                     issues.push("RecoveredTextTracks".into());
                     return Some((v.0, 0));
                 }
@@ -336,7 +339,10 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     if issues.iter().any(|s| matches!(s.as_str(), "UnsupportedFont" | "AmbiguousFont")) {
         warnings.push("Some font files were rejected. Text may use a substitute.".into());
     }
+    let text_projection =
+        if issues.iter().any(|i| i == "VerifiedTextTargets") { json!(craft_mogrt::composition::text_projection_summary(&report)) } else { json!({}) };
     let package = Package {
+        text_projection,
         panel_bindings,
         text_targets,
         embedded_fonts,

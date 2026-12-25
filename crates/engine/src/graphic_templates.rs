@@ -331,6 +331,24 @@ fn mt_at_playhead(s: &Session, it: &TrackItem) -> Tick {
     it.source_time_at(s.playhead().clamp(it.start, it.end() - Tick(1)))
 }
 
+fn text_instances(effects: &[EffectInstance], primary: usize, param: &str) -> Vec<usize> {
+    let mut result = vec![primary];
+    if !matches!(param, "text" | "font" | "font_style" | "size" | "fill_color") {
+        return result;
+    }
+    let group = |i: usize| {
+        let layer = &effects[i];
+        match &layer.params.get("fc_text_instance")?.value {
+            ParamValue::Text(id) if layer.effect == graphic::TEXT_LAYER && !id.is_empty() => Some(id.as_str()),
+            _ => None,
+        }
+    };
+    if let Some(key) = group(primary) {
+        result.extend((0..effects.len()).filter(|&i| i != primary && group(i) == Some(key)));
+    }
+    result
+}
+
 /// Set template controls `values` ({control id or name: value}) on `clip`, each as its own
 /// property change (callers fold the undo steps).
 fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, Value>, merge: Option<&str>) -> Result<usize> {
@@ -387,7 +405,9 @@ fn set_controls(s: &mut Session, clip: ClipId, values: &serde_json::Map<String, 
                 props.insert(c.param.clone(), v.clone());
             }
         }
-        set_props(s, clip, ei, &props, tl, "Change Template Property", merge)?;
+        for index in text_instances(&it.effects, ei, &c.param) {
+            set_props(s, clip, index, &props, tl, "Change Template Property", merge)?;
+        }
         n += 1;
     }
     Ok(n)
