@@ -752,11 +752,22 @@ fn raster_masked(
     if let Some((_, pad, _)) = ap.background {
         bb = union(bb, bbox_of(m, lb, pad + 1.0 / s));
     }
+    // Large masked solids often contribute a small piece of a panel.
+    // Crop before allocating coverage or shading the full underlying
+    // shape. Keep an antialias guard band and original gradient space.
+    let uncut = bb;
+    if shape.is_some() && glow.is_none() && ap.strokes.is_empty() {
+        bb = clipped_shape_window(bb, masks, m);
+    }
     let mut shadow_dev = (0.0f32, 0.0f32);
     if let Some(sh) = &ap.shadow {
         // the offset is in layer space, so it turns and scales with the layer
         shadow_dev = (m[0] * sh.offset.0 + m[2] * sh.offset.1, m[1] * sh.offset.0 + m[3] * sh.offset.1);
-        let grow = (sh.size + sh.blur) * s + 2.0;
+        // Shadow input is clipped before spreading. Reserve the full support
+        // of all three rounded box radii even for a narrow source.
+        let sigma = sh.blur * s / 3.;
+        let support = if bb == uncut || sigma < 0.3 { 0. } else { 3. * (sigma * sigma + 1.).sqrt().round() };
+        let grow = sh.size * s + (sh.blur * s).max(support) + 2.0;
         bb = union(bb, [bb[0] + shadow_dev.0 - grow, bb[1] + shadow_dev.1 - grow, bb[2] + shadow_dev.0 + grow, bb[3] + shadow_dev.1 + grow]);
     }
     let spread = glow.map_or(0., |g| g.spread(s));
@@ -827,7 +838,7 @@ fn raster_masked(
             u = mask::stroke(&u, sh.size * s, StrokeKind::Outer);
         }
         let u = mask::offset(&u, shadow_dev.0.round() as i32, shadow_dev.1.round() as i32);
-        let u = mask::blur(&u, sh.blur * s / 3.0);
+        let u = mask::blur_owned(u, sh.blur * s / 3.);
         if clip.is_some() && !sh.only {
             under = Some((u, premul_linear(sh.color)));
         } else {
@@ -1814,3 +1825,12 @@ fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Im
 
 #[cfg(test)]
 mod tests;
+
+fn clipped_shape_window(bb: [f32; 4], masks: &[native_mask::Sample], m: &Xform) -> [f32; 4] {
+    if (bb[2] - bb[0]) * (bb[3] - bb[1]) > 65536.
+        && let Some([l, t, r, b]) = native_mask::clip_bounds(masks, m, bb)
+    {
+        return [bb[0].max(l - 2.), bb[1].max(t - 2.), bb[2].min(r + 2.), bb[3].min(b + 2.)];
+    }
+    bb
+}

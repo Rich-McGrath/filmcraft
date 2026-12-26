@@ -240,6 +240,7 @@ fn edge_stroke(m: &Mask, width: f32, kind: StrokeKind) -> Option<Mask> {
     Some(Mask { w: m.w, h: m.h, a })
 }
 
+#[cfg(test)]
 /// How a box-filter pass walks a mask: `lanes` independent lines of `count` samples, `stride`
 /// apart within a line and `lane_stride` apart between lines.
 #[derive(Clone, Copy)]
@@ -250,6 +251,7 @@ struct Lines {
     lane_stride: usize,
 }
 
+#[cfg(test)]
 /// One running-sum box filter of radius `r` along every line of `src` into `dst`.
 fn box_pass(src: &[f32], dst: &mut [f32], lines: Lines, r: usize) {
     let Lines { stride, count, lanes, lane_stride } = lines;
@@ -264,6 +266,31 @@ fn box_pass(src: &[f32], dst: &mut [f32], lines: Lines, r: usize) {
         for i in 0..count {
             dst[base + i * stride] = acc * norm;
             acc += at(i as isize + r as isize + 1) - at(i as isize - r as isize);
+        }
+    }
+}
+
+// Split off borders so the long interior loop reads two contiguous slices.
+fn horizontal_pass(src: &[f32], dst: &mut [f32], w: usize, r: usize) {
+    let norm = 1. / (2 * r + 1) as f32;
+    for (row, out) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        let mut sum = row.iter().take(r + 1).fold(0., |a, x| a + x);
+        let mut emit = |p: &mut f32, add: f32, sub: f32| {
+            *p = sum * norm;
+            sum += add - sub;
+        };
+        let left = r.min(w);
+        let end = w.saturating_sub(r + 1).max(left);
+        for (i, p) in out[..left].iter_mut().enumerate() {
+            emit(p, row.get(i + r + 1).copied().unwrap_or(0.), 0.);
+        }
+        if left < end {
+            for ((p, &a), &b) in out[left..end].iter_mut().zip(&row[2 * r + 1..]).zip(row) {
+                emit(p, a, b);
+            }
+        }
+        for (p, &b) in out[end..].iter_mut().zip(&row[end - left..]) {
+            emit(p, 0., b);
         }
     }
 }
@@ -292,15 +319,20 @@ fn vertical_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
 
 /// Blur a mask with three box passes per axis (≈ Gaussian of standard deviation `sigma`).
 pub fn blur(m: &Mask, sigma: f32) -> Mask {
+    blur_owned(m.clone(), sigma)
+}
+
+/// Reuse the input allocation when the unblurred mask is no longer needed.
+pub fn blur_owned(m: Mask, sigma: f32) -> Mask {
     if sigma < 0.3 || m.w == 0 || m.h == 0 {
-        return m.clone();
+        return m;
     }
     // box radius for 3 passes ≈ sigma * sqrt(3)
     let r = ((sigma * sigma + 1.0).sqrt().round() as usize).max(1);
-    let mut a = m.a.clone();
+    let mut a = m.a;
     let mut b = vec![0.0f32; a.len()];
     for _ in 0..3 {
-        box_pass(&a, &mut b, Lines { stride: 1, count: m.w, lanes: m.h, lane_stride: m.w }, r);
+        horizontal_pass(&a, &mut b, m.w, r);
         std::mem::swap(&mut a, &mut b);
         vertical_pass(&a, &mut b, m.w, m.h, r);
         std::mem::swap(&mut a, &mut b);
@@ -432,6 +464,20 @@ mod tests {
         assert!(inner.get(12, 20) > 0.99 && inner.get(7, 20) < 0.01 && inner.get(20, 20) < 0.01);
         let centre = stroke(&m, 4.0, StrokeKind::Center);
         assert!(centre.get(9, 20) > 0.99 && centre.get(11, 20) > 0.99 && centre.get(20, 20) < 0.01 && centre.get(5, 20) < 0.01);
+    }
+
+    #[test]
+    fn horizontal_edges_match_zero_padded_boxes() {
+        for w in [1, 2, 3, 8, 13, 64, 217] {
+            let src: Vec<_> = (0..w * 4).map(|i| ((i * 13) % 39) as f32 / 39.).collect();
+            for r in [1, 2, 3, 6, 11, 64] {
+                let mut a = vec![0.; src.len()];
+                let mut b = a.clone();
+                box_pass(&src, &mut a, Lines { stride: 1, count: w, lanes: 4, lane_stride: w }, r);
+                horizontal_pass(&src, &mut b, w, r);
+                assert_eq!(a, b);
+            }
+        }
     }
 
     #[test]
