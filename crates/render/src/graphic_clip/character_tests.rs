@@ -6,7 +6,7 @@ fn displaced_filter_preserves_premultiplied_color_and_coverage() {
     let mut image = Image::new(5, 5);
     let center = 12 * 4;
     image.px[center..center + 4].copy_from_slice(&[0.5, 0.25, 0., 1.]);
-    filter_displaced_plane(&mut image);
+    filter_displaced_plane::<4>(&mut image.px, image.w, image.h);
     assert_eq!(image.px[center + 3], 0.75 * 0.75);
     let mut area = 0.;
     for &[r, g, b, a] in image.px.as_chunks::<4>().0 {
@@ -20,7 +20,7 @@ fn displaced_filter_preserves_premultiplied_color_and_coverage() {
 fn displaced_emission_tracks_coverage_independently_of_opacity() {
     let mut image = Image::new(3, 1);
     image.px.copy_from_slice(&[0., 0., 0., 0., 0.125, 0., 0., 0.25, 0.25, 0., 0., 0.5]);
-    attenuate_fringe(&mut image, 0.5);
+    attenuate_fringe(&mut image, 0.5, None);
     assert_eq!(image.px, [0., 0., 0., 0., 0.0625, 0., 0., 0.25, 0.25, 0., 0., 0.5]);
 }
 
@@ -28,7 +28,7 @@ fn displaced_emission_tracks_coverage_independently_of_opacity() {
 fn fitted_ink_retains_fractional_baseline_motion() {
     let (_, spec) = selector("H", 0., 100., 100.);
     let centroid = |source: &LayerSpec, y| {
-        let r = raster_masked(source, &[1., 0., 0., 1., 200., y], 400, 400, &[], None, true).unwrap();
+        let r = raster_masked(source, &[1., 0., 0., 1., 200., y], 400, 400, &[], None, GlyphMode::Fitted).unwrap();
         let mut weighted = 0.;
         let mut total = 0.;
         for (i, pixel) in r.img.px.as_chunks::<4>().0.iter().enumerate() {
@@ -42,6 +42,27 @@ fn fitted_ink_retains_fractional_baseline_motion() {
     let (e, original) = selector("HH", 0., 50., 50.);
     let fading = character_frame(&e, Tick::ZERO, &original).unwrap();
     assert!((centroid(&fading, 200.25) - centroid(&fading, 200.) - 0.25).abs() < 0.05);
+}
+
+#[test]
+fn displaced_glyph_opacity_preserves_straight_color() {
+    let (_, mut spec) = selector("H", 0., 100., 100.);
+    let paint = [0.7, 0.3, 0.9, 1.];
+    spec.appearance.fill = Some(paint);
+    spec.transform.opacity = 0.75;
+    let render = |s: &LayerSpec| raster_masked(s, &[1., 0., 0., 1., 200., 200.], 400, 400, &[], None, GlyphMode::Displaced).unwrap().img;
+    let full = render(&spec);
+    let faded = [paint[0], paint[1], paint[2], 0.5];
+    let mut half = spec.clone();
+    half.appearance.fill = Some(faded);
+    let LayerContent::Text(t) = &mut spec.content else { unreachable!() };
+    t.runs.push((0..1, CharStyle { fill: Some(faded), ..Default::default() }));
+    for image in [render(&half), render(&spec)] {
+        assert_eq!(image.px.len(), full.px.len());
+        for (a, b) in image.px.iter().zip(&full.px) {
+            assert!((a - b * 0.5).abs() < 1e-5);
+        }
+    }
 }
 
 fn selector(text: &str, offset: f64, end: f64, opacity: f64) -> (EffectInstance, LayerSpec) {

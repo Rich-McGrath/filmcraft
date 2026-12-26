@@ -416,7 +416,7 @@ fn fitted_fringe(registered: &[(usize, f64, f64)], specs: &mut [LayerSpec], perc
         height = height.max(bottom - top);
         passes.push((index, direction, registration));
     }
-    let edge = height * 0.05 * strength;
+    let edge = height * 0.049 * strength;
     for (index, direction, registration) in passes {
         let spec = &mut specs[index];
         // The stored vector points toward registration, not toward the rim.

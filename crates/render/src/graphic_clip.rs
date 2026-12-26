@@ -561,7 +561,7 @@ fn paint_mixed_gradient(input: MixedGradient<'_>) {
 
 /// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
 pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
-    raster_masked(spec, m, cw, ch, &[], None, false)
+    raster_masked(spec, m, cw, ch, &[], None, GlyphMode::Normal)
 }
 
 fn stroke_extent(spec: &LayerSpec) -> f32 {
@@ -687,7 +687,15 @@ fn layer_cover(text: Option<&Layout>, shape: Option<&filmcraft_text::Path>, m: &
     cover
 }
 
-fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>, subpixel: bool) -> Option<LayerRaster> {
+fn raster_masked(
+    spec: &LayerSpec,
+    m: &Xform,
+    cw: usize,
+    ch: usize,
+    masks: &[native_mask::Sample],
+    glow: Option<Glow>,
+    glyph_mode: GlyphMode,
+) -> Option<LayerRaster> {
     // The first outline supplies geometry. Its group alpha belongs on
     // the completed shape, including strokes outside the filled path.
     let group_alpha = masks.first().filter(|s| s.outline && matches!(spec.content, LayerContent::Shape(_))).map_or(1., |s| s.opacity);
@@ -734,7 +742,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     // Fitted animated rows use their outline centers for reflow. The
     // ordinary glyph cache snaps baselines to whole pixels, which loses
     // the fractional displacement each time a substitution changes.
-    let subpixel = subpixel && text.as_deref().is_some_and(|l| l.glyphs.len() <= 128 && l.lines.len() == 1);
+    let subpixel = glyph_mode != GlyphMode::Normal && text.as_deref().is_some_and(|l| l.glyphs.len() <= 128 && l.lines.len() == 1);
     let mut cover = if subpixel && let Some(l) = text.as_deref() {
         let path = render::layout_path(l, m);
         layer_cover(None, Some(&path), m, (x0, y0), (w, h))
@@ -840,17 +848,48 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     for stroke in strokes.iter().rev() {
         stroke_cover.visit(stroke, |k| !outer(k), |sm, style| over_mask(&mut px, sm, premul_linear(style.color)));
     }
+    // A partially transparent swatch or range selector changes the paint,
+    // not the contour. Retain geometric coverage for those color passes so
+    // fading a letter does not also darken its fully covered interior.
+    let separate_coverage = glyph_mode == GlyphMode::Displaced && (ap.fill.is_some_and(|c| c[3] < 1.) || run_fills.iter().flatten().any(|c| c[3] < 1.));
+    let img = finish_layer(Image { w, h, px }, cover, clip, under, glow.map(|g| (g, s)), layer_opacity, (glyph_mode, separate_coverage));
+    Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img })
+}
+
+fn finish_layer(
+    image: Image,
+    mut cover: Mask,
+    clip: Option<Mask>,
+    under: Option<(Mask, [f32; 4])>,
+    glow: Option<(Glow, f32)>,
+    op: f32,
+    (glyph_mode, separate_coverage): (GlyphMode, bool),
+) -> Image {
+    let Image { w, h, mut px } = image;
     if let Some(alpha) = clip {
+        if separate_coverage {
+            for (value, a) in cover.a.iter_mut().zip(&alpha.a) {
+                *value *= a;
+            }
+        }
         native_mask::finish(&mut px, &alpha, under);
     }
-    if let Some(g) = glow {
+    if let Some((g, s)) = glow {
         g.paint(&mut px, w, h, s);
     }
-    let op = layer_opacity;
+
     if op < 1.0 {
         px.iter_mut().for_each(|v| *v *= op);
     }
-    Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } })
+    let mut img = Image { w, h, px };
+    if glyph_mode == GlyphMode::Displaced {
+        filter_displaced_plane::<4>(&mut img.px, w, h);
+        if separate_coverage {
+            filter_displaced_plane::<1>(&mut cover.a, w, h);
+        }
+        attenuate_fringe(&mut img, op, separate_coverage.then_some(&cover));
+    }
+    img
 }
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
@@ -869,15 +908,14 @@ enum GlyphMode {
 // Integrate the bilinear reconstruction of a displaced color plane
 // across one destination pixel. Keep RGBA premultiplied and leave the
 // primary glyphs sharp. The integrated tent has weights 1/8, 6/8, 1/8.
-fn filter_displaced_plane(image: &mut Image) {
-    let (w, h) = (image.w, image.h);
+fn filter_displaced_plane<const N: usize>(values: &mut [f32], w: usize, h: usize) {
     if w < 2 || h < 2 {
         return;
     }
     let taps = |prev: f32, value: f32, next: f32| (prev + 6. * value + next) * 0.125;
-    let stride = w * 4;
-    for row in image.px.chunks_exact_mut(stride) {
-        let pixels = row.as_chunks_mut::<4>().0;
+    let stride = w * N;
+    for row in values.chunks_exact_mut(stride) {
+        let pixels = row.as_chunks_mut::<N>().0;
         let mut prev = pixels[0];
         for i in 0..w {
             let current = pixels[i];
@@ -886,9 +924,9 @@ fn filter_displaced_plane(image: &mut Image) {
             prev = current;
         }
     }
-    let mut prev = image.px[..stride].to_vec();
+    let mut prev = values[..stride].to_vec();
     for y in 0..h {
-        let (row, rest) = image.px[y * stride..].split_at_mut(stride);
+        let (row, rest) = values[y * stride..].split_at_mut(stride);
         for x in 0..stride {
             let current = row[x];
             row[x] = taps(prev[x], current, rest.get(x).copied().unwrap_or(current));
@@ -900,12 +938,12 @@ fn filter_displaced_plane(image: &mut Image) {
 // A displaced pass is an emissive edge behind the primary ink. Weight
 // emission by local coverage, independently of the clip opacity, so
 // partially covered edge pixels do not carry full chroma into the halo.
-fn attenuate_fringe(image: &mut Image, opacity: f32) {
+fn attenuate_fringe(image: &mut Image, opacity: f32, geometry: Option<&Mask>) {
     if opacity <= 0. {
         return;
     }
-    for p in image.px.as_chunks_mut::<4>().0 {
-        let coverage = (p[3] / opacity).clamp(0., 1.);
+    for (i, p) in image.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let coverage = geometry.map_or_else(|| p[3] / opacity, |mask| mask.a[i]).clamp(0., 1.);
         let gain = coverage * coverage * (3. - 2. * coverage);
         for v in &mut p[..3] {
             *v *= gain;
@@ -952,7 +990,7 @@ fn cached(
         384usize << 20
     };
     raster_cache::get_or_render(hs.finish(), budget, || {
-        let mut r = raster_masked(spec, m, cw, ch, masks, glow, glyph_mode != GlyphMode::Normal).or_else(|| {
+        let mut r = raster_masked(spec, m, cw, ch, masks, glow, glyph_mode).or_else(|| {
             if !matches!(panel, Some(panel::Panel::BackRail(..))) {
                 return None;
             }
@@ -960,10 +998,6 @@ fn cached(
         })?;
         r.blend = blend;
         r.encoded_over = encoded_over;
-        if glyph_mode == GlyphMode::Displaced {
-            filter_displaced_plane(&mut r.img);
-            attenuate_fringe(&mut r.img, spec.transform.opacity);
-        }
         if let Some(g) = style {
             let bounds = masks
                 .first()
