@@ -40,6 +40,14 @@ fn apply_shadow(l: &mut EffectInstance, s: craft_mogrt::composition::Shadow, est
     Some(())
 }
 
+fn apply_grid_shear(l: &mut EffectInstance, shear_keys: Vec<(i32, f64)>, clock: (u64, u64), duration: Tick) -> Option<()> {
+    if let Some(&(_, first)) = shear_keys.first() {
+        set(l, "fc_grid_shear", V::Float(first));
+        animate(l.params.get_mut("fc_grid_shear")?, clock, duration, shear_keys.into_iter().map(|(t, v)| (t, V::Float(v))))?;
+    }
+    Some(())
+}
+
 fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
     let style = input.style_ramp().map(|(stops, settings)| (stops.to_vec(), settings));
     let conditions = input.visibility_conditions().to_vec();
@@ -60,6 +68,7 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
     let base_geometry = input.omitted_channels().contains(&"vector_base_geometry");
     let window = input.visible_time_range();
     let width = input.horizontal_scale();
+    let shear_keys = input.grid_shear_keys().to_vec();
     let width_keys = input.horizontal_keys().to_vec();
     let pos = Vec2::new(input.position[0], input.position[1]);
     let mut l = match input.content {
@@ -107,6 +116,7 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
         set(&mut l, "fc_gradient_amount", V::Float(opacity));
     }
     if let Some(g) = grid {
+        apply_grid_shear(&mut l, shear_keys, clock, duration)?;
         set(&mut l, "fc_grid_anchor", V::Vec2(Vec2::new(g.anchor[0], g.anchor[1])));
         set(&mut l, "fc_grid_cell", V::Vec2(Vec2::new(g.cell[0], g.cell[1])));
         set(&mut l, "fc_grid_border", V::Float(g.border));
@@ -1017,6 +1027,32 @@ fn mark_plate(plate: &mut EffectInstance, plates: usize, extended: bool, follows
     }
 }
 
+// The partial reader attaches the project's transfer setting to recovered
+// vector plates. Opacity is composited in that same space across the stack,
+// including text, displaced passes and generated decorations. Leave stacks
+// with no evidence or conflicting flags unchanged.
+fn inherit_composition_transfer(layers: &mut [EffectInstance]) {
+    // Per-character color passes are registered and displaced together.
+    // Converting each pass separately changes their overlap colors.
+    // Repeating a text layer alone does not imply channel separation.
+    if layers.iter().any(|l| l.params.contains_key("fc_glitch_spread")) {
+        return;
+    }
+    let mut flags = layers.iter().filter_map(|l| match &l.params.get("fc_encoded_over")?.value {
+        V::Bool(v) => Some(*v),
+        _ => None,
+    });
+    let Some(encoded) = flags.next() else { return };
+    if flags.any(|v| v != encoded) {
+        return;
+    }
+    for layer in layers {
+        if !layer.params.contains_key("fc_encoded_over") {
+            set(layer, "fc_encoded_over", V::Bool(encoded));
+        }
+    }
+}
+
 /// Apply only the reader's unambiguous text tracks. Keep the published
 /// defaults, UIDs and editable fallback fields for all other visible titles.
 pub(super) fn partial_text(
@@ -1155,6 +1191,7 @@ pub(super) fn partial_text(
     }
     template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
     let (source_glow, path_warnings) = partial_controls(template, source, rect_preview)?;
+    inherit_composition_transfer(&mut template.layers);
     keep_preview_behind_text(&mut template.layers);
     template.validate().ok()?;
     let count = order.len() - plates;
