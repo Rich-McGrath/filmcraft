@@ -310,7 +310,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let recovered = if (source.kind == Kind::AfterEffects || (source.kind == Kind::Premiere && legacy)) && mapped.is_none() && live.is_none() {
         duration.and_then(|d| {
             if source.kind == Kind::AfterEffects {
-                if let Some(v) = craft_mogrt::composition::graphic_tracks_with_metrics(&report, mapping::measure_text).and_then(|comp| {
+                if let Some(v) = craft_mogrt::composition::graphic_tracks_with_switches(&report, mapping::measure_text).and_then(|comp| {
                     // A current export can contain a verified vector ramp even
                     // when strict decoding rejects the shape or its anchor.
                     if !legacy && !comp.layers.iter().any(|l| l.vector_gradient().is_some_and(|(_, _, _, stops)| !stops.is_empty())) {
@@ -368,6 +368,12 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
                 }
                 text_projection = json!(projection);
             }
+        }
+        if mapping::estimated_controls(source, &mut recovered.template) {
+            issues.push("EstimatedControlBindings".into());
+            recovered
+                .warnings
+                .push("Some controls use approximate native transforms, case or color passes. Lowercase letters may use a substitute if a display font has only capitals.".into());
         }
         issues.push(recovery_kind(&recovered.template).into());
         (recovered.template, recovered.warnings)

@@ -45,8 +45,19 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
         let [x, _, r, _] = super::text_ink_bounds(&measure)?;
         widths[row] = widths[row].max(r - x);
     }
-    let (wide, ratio) = shrink(widths)?;
-    for (i, row, _) in rows {
+    // A width-linked row follows the edited leader in either direction.
+    // Do not shrink the leader before the published group scale applies.
+    let follower = rows.iter().find(|(_, _, e)| e.params.contains_key("fc_width_follower")).map(|x| x.1);
+    let (wide, ratio) = if let Some(i) = follower {
+        let k = widths[1 - i] / widths[i];
+        if !(0.5..=2.).contains(&k) {
+            return None;
+        }
+        (i, k)
+    } else {
+        shrink(widths)?
+    };
+    for &(i, row, _) in &rows {
         if row != wide {
             continue;
         }
@@ -58,6 +69,26 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
         tr.position.y = center.y + (tr.position.y - center.y) * ratio;
         tr.scale.x *= ratio;
         tr.scale.y *= ratio;
+    }
+    if follower.is_some() {
+        // Enlargement can bring the upper row into the lower row. Reserve
+        // a third of the smaller ink height and keep the lower baseline.
+        let mut extent = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+        for &(i, row, _) in &rows {
+            let [_, top, _, bottom] = super::text_ink_bounds(&specs[i])?;
+            extent[row][0] = extent[row][0].min(top);
+            extent[row][1] = extent[row][1].max(bottom);
+        }
+        let [[top, base], [next, end]] = extent;
+        let gap = (base - top).min(end - next) / 3.;
+        let lift = base + gap - next;
+        if top < next && lift > 0. && lift <= (base - top).max(end - next) {
+            for (i, row, _) in rows {
+                if row == 0 {
+                    specs[i].transform.position.y -= lift;
+                }
+            }
+        }
     }
     Some(())
 }
@@ -165,7 +196,23 @@ fn fit_edited_row(layer: &EffectInstance, spec: &mut LayerSpec) -> Option<()> {
 
 pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
     let rows = row_correction(effects, t, canvas);
+    let switches = effects.iter().find(|e| e.params.keys().any(|k| k.starts_with("fc_switch_")));
     for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs.iter_mut()) {
+        if let Some(owner) = switches {
+            for (key, p) in &owner.params {
+                if let Some(id) = key.strip_prefix("fc_switch_")
+                    && let Some(required) = layer.params.get(&format!("fc_requires_{id}"))
+                    && required.value != p.value_at(t)
+                {
+                    spec.enabled = false;
+                }
+            }
+        }
+        if layer.params.contains_key("fc_case_switch")
+            && let LayerContent::Text(text) = &mut spec.content
+        {
+            restore_case(text);
+        }
         if rows.is_none() || fit_edited_row(layer, spec).is_none() {
             let _ = respond(layer, spec);
         }
@@ -189,6 +236,14 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
             && v.x.abs() <= 16384.
             && v.y.abs() <= 16384.
         {
+            if let Some(scale) = layer.params.get("fc_row_fit").and_then(|p| p.value.as_f64()).filter(|v| (0.01..1.).contains(v))
+                && let Some([x, y, r, b]) = super::text_ink_bounds(spec)
+            {
+                let center = Vec2::new((x + r) * 0.5, (y + b) * 0.5);
+                spec.transform.position = center + (spec.transform.position - center) * scale;
+                spec.transform.scale.x *= scale;
+                spec.transform.scale.y *= scale;
+            }
             spec.transform.position.x += v.x * fit;
             spec.transform.position.y += v.y * fit;
         }
@@ -196,6 +251,7 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     if effects.iter().any(|l| l.params.contains_key("fc_fitted_width")) {
         let _ = refit(effects, specs);
     }
+    estimated_transform(effects, t, canvas, specs);
     let mut carriers = effects.iter().filter(|e| e.params.contains_key("fc_text_group_position") && filmcraft_project::graphic::is_layer(e));
     let Some(carrier) = carriers.next() else { return };
     if carriers.next().is_some() {
@@ -269,4 +325,166 @@ fn fitted_pass_cancels_offsets_on_a_wide_canvas_only_after_scrambling() {
     assert_eq!(x(&e), 96.);
     e.params.insert("fc_char_1_0".into(), Param::new(ParamValue::Float(-2.)));
     assert_eq!(x(&e), 100.);
+}
+
+fn ratio(layer: &EffectInstance, key: &str, base: &str, t: Tick) -> Option<f64> {
+    let value = layer.params.get(key)?.value_at(t).as_f64()?;
+    let origin = layer.params.get(base)?.value.as_f64()?;
+    (origin > 0. && value >= 0. && value.is_finite()).then(|| (value / origin).min(16.))
+}
+
+pub(super) fn animation_time(effects: &[EffectInstance], t: Tick) -> Tick {
+    if let Some(owner) = effects.iter().find(|e| e.params.contains_key("fc_animation_rate"))
+        && let Some(rate) = ratio(owner, "fc_animation_rate", "fc_animation_rate_base", t)
+        && let Some(end) = owner.params.get("fc_clock_end").and_then(|p| p.value.as_f64())
+    {
+        return edge_clock(t, rate, end);
+    }
+    t
+}
+
+// Change the entrance and exit rate symmetrically. Preserve the original
+// endpoints and midpoint so a faster intro cannot exhaust the source.
+fn edge_clock(t: Tick, rate: f64, end: f64) -> Tick {
+    let x = t.0 as f64;
+    if !(x > 0. && x < end && end.is_finite()) || rate == 1. {
+        return t;
+    }
+    let d = x.min(end - x);
+    let k = rate.clamp(0.01, 16.);
+    let mapped = d * k / (1. + (k - 1.) * 2. * d / end);
+    Tick(if x <= end * 0.5 { mapped } else { end - mapped }.round() as i64)
+}
+
+#[test]
+fn speed_edits_keep_both_transitions_on_the_clip() {
+    for k in [0.1, 1., 2.5, 16.] {
+        let f = |x| edge_clock(Tick(x), k, 1000.).0;
+        assert_eq!([f(0), f(500), f(1000)], [0, 500, 1000]);
+        assert!((0..1000).all(|i| f(i) <= f(i + 1)));
+        assert_eq!(f(80) + f(920), 1000);
+    }
+    assert!(edge_clock(Tick(80), 2., 1000.).0 > 80);
+}
+
+fn estimated_transform(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
+    let Some(owner) = effects
+        .iter()
+        .find(|e| ["fc_art_flip_x", "fc_art_flip_y", "fc_title_zoom", "fc_chromatic", "fc_motion_angle"].iter().any(|k| e.params.contains_key(*k)))
+    else {
+        return;
+    };
+    let on = |k: &str| matches!(owner.params.get(k).map(|p| p.value_at(t)), Some(ParamValue::Bool(true)));
+    let fx = on("fc_art_flip_x") != on("fc_art_flip_x_base");
+    let fy = on("fc_art_flip_y") != on("fc_art_flip_y_base");
+    let zoom = ratio(owner, "fc_title_zoom", "fc_title_zoom_base", t).unwrap_or(1.);
+    let angle = owner
+        .params
+        .get("fc_motion_angle")
+        .and_then(|v| v.value_at(t).as_f64())
+        .zip(owner.params.get("fc_motion_angle_base").and_then(|v| v.value.as_f64()))
+        .map_or(0., |(x, y)| x - y);
+    let center = Vec2::new(f64::from(canvas.0) * 0.5, f64::from(canvas.1) * 0.5);
+    for (e, s) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs) {
+        let text = matches!(s.content, LayerContent::Text(_));
+        if text && e.params.contains_key("fc_pass_shift") && owner.params.contains_key("fc_chromatic") && !on("fc_chromatic") {
+            s.enabled = false;
+        }
+        let tr = &mut s.transform;
+        if zoom != 1. {
+            tr.position = center + (tr.position - center) * zoom;
+            tr.scale.x *= zoom;
+            tr.scale.y *= zoom;
+        }
+        if text {
+            continue;
+        }
+        if angle != 0.
+            && angle.is_finite()
+            && let Some(p) = e.params.get("position").filter(|p| p.is_animated())
+            && let ParamValue::Vec2(end) = p.value_at(Tick(i64::MAX))
+        {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let d = tr.position - end;
+            tr.position = end + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+        }
+        if fx {
+            tr.position.x = 2. * center.x - tr.position.x;
+            tr.scale.x *= -1.;
+        }
+        if fy {
+            tr.position.y = 2. * center.y - tr.position.y;
+            tr.scale.y *= -1.;
+        }
+        if fx != fy {
+            tr.rotation *= -1.;
+        }
+    }
+}
+
+// Display faces sometimes map both cases to the same outlines. Only
+// substitute lowercase spans when mixed case was explicitly requested.
+// The source characters, selected font and uppercase shapes are preserved.
+fn restore_case(text: &mut super::TextProps) {
+    if text.caps != 0 || !text.runs.is_empty() || text.text.len() > 1024 || !text.text.bytes().any(|v| v.is_ascii_lowercase()) {
+        return;
+    }
+    let mut probe = text.clone();
+    probe.size = 64.;
+    let outline = |v: &mut super::TextProps, s: &str| {
+        v.text = s.to_string();
+        let glyphs = super::text_layout(v);
+        super::render::layout_path(&glyphs, &super::xform(&super::Affine::IDENTITY)).contours
+    };
+    let lower = outline(&mut probe, "aeg");
+    if lower.is_empty() || lower != outline(&mut probe, "AEG") {
+        return;
+    }
+    let mut start = None;
+    for (i, c) in text.text.bytes().chain([0]).enumerate() {
+        if c.is_ascii_lowercase() {
+            start.get_or_insert(i);
+        } else if let Some(a) = start.take() {
+            text.runs.push((
+                a..i,
+                filmcraft_project::graphic_design::CharStyle {
+                    font: Some(filmcraft_text::fonts::DEFAULT_FAMILY.into()),
+                    font_style: Some("Bold".into()),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+}
+
+#[test]
+fn estimated_art_flip_reflects_shapes_only_and_keeps_default_layout() {
+    use filmcraft_project::{
+        Param,
+        graphic::{new_shape_layer, new_text_layer},
+    };
+    let mut head = new_text_layer("Mixed", Vec2::new(100., 90.), 24.);
+    head.params.insert("fc_art_flip_x".into(), Param::new(ParamValue::Bool(false)));
+    let mut layers = [head, new_shape_layer(0, Vec2::new(60., 40.), Vec2::new(50., 20.), vec![])];
+    let original = super::graphic_specs(&layers, Tick::ZERO, (400, 200));
+    layers[0].params.insert("fc_art_flip_x".into(), Param::new(ParamValue::Bool(true)));
+    let edited = super::graphic_specs(&layers, Tick::ZERO, (400, 200));
+    assert_eq!(original[0].transform.position, edited[0].transform.position);
+    assert_eq!(edited[1].transform.position, Vec2::new(340., 40.));
+    assert_eq!(edited[1].transform.scale.x, -original[1].transform.scale.x);
+}
+
+#[test]
+fn opacity_switch_hides_only_matching_layers() {
+    use filmcraft_project::{Param, graphic::new_text_layer};
+    let text = new_text_layer("Ink", Vec2::new(20., 50.), 16.);
+    let mut layers = [text.clone(), text.clone(), text];
+    layers[0].params.insert("fc_switch_a".into(), Param::new(ParamValue::Bool(true)));
+    for (i, value) in [(1, true), (2, false)] {
+        layers[i].params.insert("fc_requires_a".into(), Param::new(ParamValue::Bool(value)));
+    }
+    let flags = |rows: &[EffectInstance]| super::graphic_specs(rows, Tick::ZERO, (400, 200)).into_iter().map(|s| s.enabled).collect::<Vec<_>>();
+    assert_eq!(flags(&layers), [true, true, false]);
+    layers[0].params.insert("fc_switch_a".into(), Param::new(ParamValue::Bool(false)));
+    assert_eq!(flags(&layers), [true, false, true]);
 }

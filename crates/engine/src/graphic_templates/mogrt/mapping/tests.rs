@@ -537,3 +537,24 @@ fn ramp_colors_follow_proven_links_only() {
     assert_eq!(super::super::super::control_targets(&layers, 0, "gradient_start"), [(0, "gradient_start"), (1, "gradient_end")]);
     assert_eq!(super::super::super::control_targets(&layers, 0, "gradient_end"), [(0, "gradient_end")]);
 }
+
+#[test]
+fn estimated_switch_requires_case_projection_and_keeps_source_text() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    let i = source.items.iter().position(|v| !v.hidden && matches!(v.role, Role::Editable { default: DefaultValue::Text(_), .. })).unwrap();
+    let mut switch = source.items[i].clone();
+    let id = switch.id.clone();
+    switch.label = "Force Uppercase".into();
+    switch.id = "published.switch".into();
+    switch.role = Role::Editable { default: DefaultValue::Checkbox(true), font: None };
+    source.items.insert(i + 1, switch);
+    let (mut g, _) = titles(&source, "test", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    assert!(!estimated_controls(&source, &mut g.template));
+    let text = g.template.layers[0].params["text"].clone();
+    assert!(case_controls(&source, &mut g, &[(id, "controller_uppercase_expression")].into()));
+    assert!(estimated_controls(&source, &mut g.template));
+    assert_eq!(g.template.layers[0].params["text"].value, text.value);
+    assert_eq!(g.template.layers[0].params["caps"].value, V::Choice(1));
+    assert!(g.template.controls.iter().any(|c| c.id == "published.switch" && c.param == "caps"));
+}

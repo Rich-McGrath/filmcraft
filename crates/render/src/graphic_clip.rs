@@ -989,6 +989,7 @@ pub fn apply_pins(specs: &mut [LayerSpec], canvas: (u32, u32)) {
 /// Evaluated layers of a graphic clip's effect list at clip time `t`, in paint order, with pins
 /// resolved.
 pub fn graphic_specs(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> Vec<LayerSpec> {
+    let t = group::animation_time(effects, t);
     let mut v: Vec<LayerSpec> = effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).filter_map(|e| eval_layer(e, t, canvas)).collect();
     apply_pins(&mut v, canvas);
     group::translate(effects, t, canvas, &mut v);
@@ -1004,7 +1005,7 @@ pub fn graphic_time(item: &TrackItem, mt: Tick) -> (Tick, Tick, Tick) {
         Some(m) if m.has_responsive_time() => remap_time(m, u, d),
         _ => mt,
     };
-    (t, u, d)
+    (group::animation_time(&item.effects, t), u, d)
 }
 
 /// Union of the layers' bounds (with background padding) for rolls and crawls.
