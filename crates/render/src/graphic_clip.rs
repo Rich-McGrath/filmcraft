@@ -414,15 +414,39 @@ fn color_groups(color: [f32; 4], overrides: &[Option<[f32; 4]>], used: &[bool], 
     groups
 }
 
+// A slight optical weight adjustment for fitted outline type. Keep
+// fully covered pixels, empty pixels and paint opacity unchanged.
+fn fitted_coverage(mask: &mut Mask) {
+    for c in &mut mask.a {
+        *c += 0.05 * *c * (1. - *c);
+    }
+}
+
+#[test]
+fn fitted_coverage_retains_solid_and_empty_pixels() {
+    let mut m = Mask::new(3, 1);
+    m.a.copy_from_slice(&[0., 0.5, 1.]);
+    fitted_coverage(&mut m);
+    assert_eq!(m.a, [0., 0.5125, 1.]);
+}
+
 /// Solid fill, one mask per distinct colour when text runs carry their own.
-fn paint_solid(px: &mut [f32], cover: &Mask, color: [f32; 4], text: Option<(&Layout, bool)>, m: &Xform, run_fills: &[Option<[f32; 4]>], origin: (i32, i32)) {
-    let Some((layout, subpixel)) = text.filter(|_| run_fills.iter().any(Option::is_some)) else {
+fn paint_solid(
+    px: &mut [f32],
+    cover: &Mask,
+    color: [f32; 4],
+    text: Option<(&Layout, GlyphMode)>,
+    m: &Xform,
+    run_fills: &[Option<[f32; 4]>],
+    origin: (i32, i32),
+) {
+    let Some((layout, mode)) = text.filter(|_| run_fills.iter().any(Option::is_some)) else {
         over_mask(px, cover, premul_linear(color));
         return;
     };
     for (col, runs) in color_groups(color, run_fills, &used_runs(layout), max_groups(cover)) {
         let mut m_run = Mask::new(cover.w, cover.h);
-        if subpixel {
+        if mode != GlyphMode::Normal {
             // A selector can introduce fractional opacity on individual
             // glyphs. Use the same outline coordinates as the full run
             // so opening a gap cannot snap all baselines back to pixels.
@@ -431,6 +455,9 @@ fn paint_solid(px: &mut [f32], cover: &Mask, color: [f32; 4], text: Option<(&Lay
                 path.extend(&render::layout_path_run(layout, m, Some(r)));
             }
             fill_into(&path, &mut m_run, -origin.0 as f32, -origin.1 as f32);
+            if mode == GlyphMode::SinglePass {
+                fitted_coverage(&mut m_run);
+            }
         } else {
             for r in runs {
                 render::draw_run(layout, m, &mut m_run, origin, Some(r));
@@ -749,6 +776,9 @@ fn raster_masked(
     } else {
         layer_cover(text.as_deref(), shape.as_ref(), m, (x0, y0), (w, h))
     };
+    if subpixel && glyph_mode == GlyphMode::SinglePass {
+        fitted_coverage(&mut cover);
+    }
     if let Some(grid) = &ap.grid {
         let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
         if let (Some(alpha), Some(color)) = (&clip, ap.fill)
@@ -843,7 +873,7 @@ fn raster_masked(
             over_linear_gradient(&mut px, &cover, grad, lb, &inv, (x0, y0));
         }
     } else if let Some(c) = ap.fill {
-        paint_solid(&mut px, &cover, c, text.as_deref().map(|layout| (layout, subpixel)), m, &run_fills, (x0, y0));
+        paint_solid(&mut px, &cover, c, text.as_deref().map(|layout| (layout, if subpixel { glyph_mode } else { GlyphMode::Normal })), m, &run_fills, (x0, y0));
     }
     for stroke in strokes.iter().rev() {
         stroke_cover.visit(stroke, |k| !outer(k), |sm, style| over_mask(&mut px, sm, premul_linear(style.color)));
@@ -902,6 +932,7 @@ use panel::sweep::Sweep;
 enum GlyphMode {
     Normal,
     Fitted,
+    SinglePass,
     Displaced,
 }
 
@@ -1228,8 +1259,9 @@ pub fn apply_roll(meta: &GraphicMeta, specs: &mut [LayerSpec], u: Tick, d: Tick,
 /// pixels to `out` pixels.
 pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
     let t = graphic_time(item, mt).0;
-    let paint = GroupPaint::read(&item.effects, t, canvas, m);
-    for (index, spec) in item_layer_specs(item, mt, canvas) {
+    let layers = item_layer_specs(item, mt, canvas);
+    let paint = GroupPaint::read(&item.effects, t, canvas, m, layers.iter().map(|(i, s)| (*i, s)));
+    for (index, spec) in layers {
         if let Some(r) = layer_at(&item.effects[index], t, &spec, m, out.w, out.h, paint) {
             composite_raster(out, &r, 0, 0);
         }
@@ -1239,7 +1271,7 @@ pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine
 /// Draw a graphic's layers (an effect list, without clip settings) at time `t` onto `out`.
 pub fn render_graphic_layers(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
     let (idx, specs) = indexed_specs(effects, t, canvas);
-    let paint = GroupPaint::read(effects, t, canvas, m);
+    let paint = GroupPaint::read(effects, t, canvas, m, idx.iter().copied().zip(&specs));
     for (i, spec) in idx.into_iter().zip(specs) {
         if let Some(r) = layer_at(&effects[i], t, &spec, m, out.w, out.h, paint) {
             composite_raster(out, &r, 0, 0);
@@ -1297,8 +1329,9 @@ pub fn unchanged_package_frame(item: &TrackItem, from: Tick, to: Tick, canvas: (
 
 fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
     let t = graphic_time(item, mt).0;
-    let paint = GroupPaint::read(&item.effects, t, canvas, m);
-    item_layer_specs(item, mt, canvas).iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h, paint)).collect()
+    let layers = item_layer_specs(item, mt, canvas);
+    let paint = GroupPaint::read(&item.effects, t, canvas, m, layers.iter().map(|(i, s)| (*i, s)));
+    layers.iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h, paint)).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1671,14 +1704,18 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
 }
 #[derive(Clone, Copy)]
 struct GroupPaint {
+    single_pass: bool,
     sweep: Option<Sweep>,
     displaced: bool,
 }
 
 impl GroupPaint {
-    fn read(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), m: &Affine) -> Self {
+    fn read<'a>(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), m: &Affine, mut layers: impl Iterator<Item = (usize, &'a LayerSpec)>) -> Self {
         let spread = effects.iter().find_map(|e| e.params.get("fc_glitch_spread")).and_then(|p| p.value_at(t).as_f64());
-        Self { sweep: Sweep::read(effects, t, canvas, m), displaced: spread.is_some_and(|v| v.is_finite() && v > 0.) }
+        // Color-separated text already builds up coverage across
+        // several passes. Only add weight to an isolated outline.
+        let single_pass = spread.is_some() && !layers.any(|(i, s)| s.enabled && s.transform.opacity > 0. && effects[i].params.contains_key("fc_pass_shift"));
+        Self { single_pass, sweep: Sweep::read(effects, t, canvas, m), displaced: spread.is_some_and(|v| v.is_finite() && v > 0.) }
     }
 }
 
@@ -1689,7 +1726,7 @@ fn layer_at(
     m: &Affine,
     w: usize,
     h: usize,
-    GroupPaint { sweep, displaced }: GroupPaint,
+    GroupPaint { sweep, displaced, single_pass }: GroupPaint,
 ) -> Option<Arc<LayerRaster>> {
     // Visibility and opacity are already evaluated by the group layout.
     // Skip mask decoding, shaping and cache work for hidden passes.
@@ -1736,6 +1773,8 @@ fn layer_at(
         && matches!(effect.params.get("fc_pass_shift").map(|p| &p.value), Some(filmcraft_project::ParamValue::Vec2(v)) if v.x.abs() > 0. && v.x.hypot(v.y) <= 0.025)
     {
         GlyphMode::Displaced
+    } else if single_pass {
+        GlyphMode::SinglePass
     } else {
         GlyphMode::Fitted
     };
