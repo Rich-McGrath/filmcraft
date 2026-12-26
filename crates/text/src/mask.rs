@@ -114,20 +114,84 @@ pub fn signed_distance(m: &Mask) -> Vec<f32> {
 
 /// Stroke coverage of width `width` pixels around the shape in `m`.
 pub fn stroke(m: &Mask, width: f32, kind: StrokeKind) -> Mask {
+    if m.a.len() >= 16_384
+        && let Some(result) = edge_stroke(m, width, kind)
+    {
+        return result;
+    }
+    dense_stroke(m, width, kind)
+}
+
+fn stroke_pixel(d: f32, c: f32, width: f32, kind: StrokeKind) -> f32 {
+    let v = match kind {
+        StrokeKind::Outer => (width + 0.5 - d).clamp(0.0, 1.0).max(c),
+        StrokeKind::Center => (width / 2.0 + 0.5 - d.abs()).clamp(0.0, 1.0),
+        StrokeKind::Inner => (width + 0.5 + d).clamp(0.0, 1.0).min(c),
+    };
+    if kind == StrokeKind::Outer { v } else { v.min(1.0) }
+}
+
+fn dense_stroke(m: &Mask, width: f32, kind: StrokeKind) -> Mask {
     let sd = signed_distance(m);
-    let a = sd
-        .iter()
+    let a = sd.iter().zip(&m.a).map(|(&d, &c)| stroke_pixel(d, c, width, kind)).collect();
+    Mask { w: m.w, h: m.h, a }
+}
+
+// The nearest pixel of opposite coverage must touch the boundary in
+// at least one cardinal direction. Outside the stroke radius only the
+// sign matters. Store squared distances in the narrow band around those
+// boundary pixels, with the full transform as fallback on dense masks.
+fn edge_stroke(m: &Mask, width: f32, kind: StrokeKind) -> Option<Mask> {
+    let reach = if kind == StrokeKind::Center { width * 0.5 } else { width };
+    if !(0.0..=16.).contains(&reach) || m.w == 0 || m.h == 0 {
+        return None;
+    }
+    let radius = reach.ceil() as usize + 1;
+    let mut budget = m.a.len().saturating_mul(12) / ((2 * radius + 1) * (2 * radius + 1));
+    let mut distances = vec![u16::MAX; m.a.len()];
+    let inside = |i: usize| m.a[i] >= 0.5;
+    for y in 0..m.h {
+        for x in 0..m.w {
+            let i = y * m.w + x;
+            let seed = inside(i);
+            if (kind == StrokeKind::Outer && !seed) || (kind == StrokeKind::Inner && seed) {
+                continue;
+            }
+            if (x == 0 || inside(i - 1) == seed)
+                && (x + 1 == m.w || inside(i + 1) == seed)
+                && (y == 0 || inside(i - m.w) == seed)
+                && (y + 1 == m.h || inside(i + m.w) == seed)
+            {
+                continue;
+            }
+            budget = budget.checked_sub(1)?;
+            for row in y.saturating_sub(radius)..=(y + radius).min(m.h - 1) {
+                let dy = row.abs_diff(y);
+                for col in x.saturating_sub(radius)..=(x + radius).min(m.w - 1) {
+                    let j = row * m.w + col;
+                    if inside(j) != seed {
+                        let dx = col.abs_diff(x);
+                        distances[j] = distances[j].min((dx * dx + dy * dy) as u16);
+                    }
+                }
+            }
+        }
+    }
+    let a = distances
+        .into_iter()
         .zip(&m.a)
-        .map(|(&d, &c)| {
-            let v = match kind {
-                StrokeKind::Outer => (width + 0.5 - d).clamp(0.0, 1.0).max(c),
-                StrokeKind::Center => (width / 2.0 + 0.5 - d.abs()).clamp(0.0, 1.0),
-                StrokeKind::Inner => (width + 0.5 + d).clamp(0.0, 1.0).min(c),
+        .map(|(d, &c)| {
+            // Preserve the dense transform's subpixel coverage and operation order.
+            let sd = if c > 0. && c < 1. {
+                0.5 - c
+            } else {
+                let v = (f32::from(d).sqrt() - 0.5).max(0.);
+                if c >= 0.5 { -v } else { v }
             };
-            if kind == StrokeKind::Outer { v } else { v.min(1.0) }
+            stroke_pixel(sd, c, width, kind)
         })
         .collect();
-    Mask { w: m.w, h: m.h, a }
+    Some(Mask { w: m.w, h: m.h, a })
 }
 
 /// How a box-filter pass walks a mask: `lanes` independent lines of `count` samples, `stride`
@@ -158,6 +222,28 @@ fn box_pass(src: &[f32], dst: &mut [f32], lines: Lines, r: usize) {
     }
 }
 
+// Keep the running sums of adjacent columns together. Each column
+// accumulates in exactly the original order, with contiguous row reads.
+fn vertical_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let mut sums = vec![0f32; w];
+    let norm = 1. / (2 * r + 1) as f32;
+    for src_row in src.chunks_exact(w).take(r + 1) {
+        for (s, x) in sums.iter_mut().zip(src_row) {
+            *s += x;
+        }
+    }
+    let zeros = vec![0f32; w];
+    let row = |y: usize| if y < h { &src[y * w..(y + 1) * w] } else { zeros.as_slice() };
+    for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
+        let add = row(y + r + 1);
+        let sub = row(y.wrapping_sub(r));
+        for x in 0..w {
+            dst_row[x] = sums[x] * norm;
+            sums[x] += add[x] - sub[x];
+        }
+    }
+}
+
 /// Blur a mask with three box passes per axis (≈ Gaussian of standard deviation `sigma`).
 pub fn blur(m: &Mask, sigma: f32) -> Mask {
     if sigma < 0.3 || m.w == 0 || m.h == 0 {
@@ -170,7 +256,7 @@ pub fn blur(m: &Mask, sigma: f32) -> Mask {
     for _ in 0..3 {
         box_pass(&a, &mut b, Lines { stride: 1, count: m.w, lanes: m.h, lane_stride: m.w }, r);
         std::mem::swap(&mut a, &mut b);
-        box_pass(&a, &mut b, Lines { stride: m.w, count: m.h, lanes: m.w, lane_stride: 1 }, r);
+        vertical_pass(&a, &mut b, m.w, m.h, r);
         std::mem::swap(&mut a, &mut b);
     }
     Mask { w: m.w, h: m.h, a }
@@ -187,6 +273,48 @@ pub fn offset(m: &Mask, dx: i32, dy: i32) -> Mask {
 mod tests {
     use super::*;
     use crate::raster::{Path, fill};
+
+    #[test]
+    fn narrow_strokes_match_full_distance_transform() {
+        let mut m = Mask::new(521, 321);
+        for y in 0..m.h {
+            for x in 0..m.w {
+                let d = x as f32 - y as f32 * 0.83;
+                m.a[y * m.w + x] = if (10.0..=170.).contains(&d) {
+                    1.
+                } else if (170.0..171.).contains(&d) {
+                    171. - d
+                } else {
+                    0.
+                };
+            }
+        }
+        for width in [0., 0.5, 1., 2.75, 7., 13.] {
+            for kind in [StrokeKind::Outer, StrokeKind::Center, StrokeKind::Inner] {
+                let fast = edge_stroke(&m, width, kind).unwrap();
+                let full = dense_stroke(&m, width, kind);
+                assert!(fast.a == full.a, "{width} {kind:?}");
+            }
+        }
+        for (i, v) in m.a.iter_mut().enumerate() {
+            *v = (i % 2) as f32;
+        }
+        assert!(edge_stroke(&m, 8., StrokeKind::Center).is_none());
+        assert!(stroke(&m, 8., StrokeKind::Center).a == dense_stroke(&m, 8., StrokeKind::Center).a);
+    }
+
+    #[test]
+    fn vertical_blur_matches_column_sums() {
+        let (w, h) = (257, 51);
+        let src = (0..w * h).map(|i| (i % 73) as f32 / 72.).collect::<Vec<_>>();
+        for r in [1, 3, 15, 51, 94] {
+            let mut a = vec![0.; w * h];
+            let mut b = a.clone();
+            box_pass(&src, &mut a, Lines { stride: w, count: h, lanes: w, lane_stride: 1 }, r);
+            vertical_pass(&src, &mut b, w, h, r);
+            assert!(a == b);
+        }
+    }
 
     #[test]
     fn distance_transform_is_euclidean() {
