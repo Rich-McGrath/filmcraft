@@ -204,6 +204,8 @@ pub struct LinearGradient {
     pub offset: f32,
     /// Optional radial center relative to the top left, and radius in local pixels.
     pub radial: Option<[f32; 3]>,
+    /// Imported ramps in non-linear projects interpolate encoded channels.
+    pub encoded: bool,
     /// A path gradient uses absolute layer coordinates, independent of
     /// the animated contour's current bounding box.
     pub vector: Option<VectorGradient>,
@@ -580,6 +582,7 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
                 end: cc(e, "gradient_end", t),
                 angle: ff(e, "gradient_angle", t),
                 offset: ff(e, "gradient_offset", t).clamp(-100.0, 100.0),
+                encoded: bb(e, "fc_encoded_gradient", t),
                 radial: e.params.get("fc_gradient_radius").and_then(|r| {
                     let radius = r.value_at(t).as_f64()?;
                     let p = vv(e, "fc_gradient_center", t);

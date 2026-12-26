@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use filmcraft_geom::{Affine, Vec2};
 use filmcraft_project::graphic::{LayerContent, LayerSpec, LinearGradient, ShapeProps, Stroke, StrokeStyle, TextProps, eval_layer};
@@ -28,6 +28,7 @@ mod embedded;
 mod group;
 mod native_glow;
 mod native_mask;
+mod raster_cache;
 pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
 use native_glow::Glow;
 
@@ -337,7 +338,15 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
     let corners = [(lb[0], lb[1]), (lb[2], lb[1]), (lb[0], lb[3]), (lb[2], lb[3])];
     let half = corners.iter().map(|(x, y)| ((x - cx) * ax + (y - cy) * ay).abs()).fold(1e-3_f32, f32::max);
     let w = msk.w;
-    let ramp = linear_ramp(grad.start, grad.end);
+    let linear = linear_ramp(grad.start, grad.end);
+    let table = grad.encoded.then(Transfer::shared);
+    let ramp = |t: f32| {
+        let Some(table) = table else { return linear(t) };
+        let mix = |i: usize| (grad.start[i] * (1. - t) + grad.end[i] * t).clamp(0., 1.);
+        let alpha = mix(3);
+        let channel = |i| Transfer::sample(&table.decode, mix(i)) * alpha;
+        [channel(0), channel(1), channel(2), alpha]
+    };
     let path = grad.vector.as_ref().filter(|g| g.stops.len() >= 2 && g.alpha_stops.len() >= 2).map(path_ramp);
     let center = 1.0 - grad.offset / 50.0;
     px.par_chunks_mut(4 * w).enumerate().for_each(|(row, dest)| {
@@ -808,13 +817,6 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } })
 }
 
-type Cache = Mutex<HashMap<u64, (u64, Option<Arc<LayerRaster>>)>>;
-
-fn raster_cache() -> &'static Cache {
-    static C: OnceLock<Cache> = OnceLock::new();
-    C.get_or_init(Default::default)
-}
-
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
     cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None))
@@ -845,25 +847,6 @@ fn cached(
     format!("{spec:?}").hash(&mut hs);
     m.iter().for_each(|v| v.to_bits().hash(&mut hs));
     (cw, ch).hash(&mut hs);
-    let key = hs.finish();
-    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let Some(e) = raster_cache().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
-        e.0 = now;
-        return e.1.clone();
-    }
-    let r = raster_masked(spec, m, cw, ch, masks, glow).map(|mut r| {
-        r.blend = blend;
-        r.encoded_over = encoded_over;
-        if let Some(g) = style {
-            g.apply(&mut r, m, layer_local_bounds(spec));
-        }
-        if let Some(overlay) = overlay {
-            overlay.apply(&mut r.img);
-        }
-        Arc::new(r)
-    });
-    let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
     // Bound retained pixels too. A single UHD RGBA-f32 image can use 127 MiB.
     // Two stacked UHD graphics can evict the first layer of the
     // current frame before the next worker can reuse it. Give large
@@ -873,23 +856,23 @@ fn cached(
     } else {
         384usize << 20
     };
-    let cost = |v: &Option<Arc<LayerRaster>>| v.as_ref().map_or(0, |v| v.img.px.capacity().saturating_mul(size_of::<f32>()));
-    let incoming = cost(&r);
-    if incoming > budget {
-        return r;
-    }
-    if let Some(hit) = c.get(&key) {
-        return hit.1.clone();
-    }
-    let mut used = c.values().map(|v| cost(&v.1)).sum::<usize>();
-    while c.len() >= 96 || used + incoming > budget {
-        let Some(k) = c.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| *k) else { break };
-        if let Some((_, old)) = c.remove(&k) {
-            used -= cost(&old);
+    raster_cache::get_or_render(hs.finish(), budget, || {
+        let mut r = raster_masked(spec, m, cw, ch, masks, glow)?;
+        r.blend = blend;
+        r.encoded_over = encoded_over;
+        if let Some(g) = style {
+            let bounds = masks
+                .first()
+                .filter(|mask| mask.outline)
+                .and_then(|mask| mask.path(&[1., 0., 0., 1., 0., 0.]).bounds())
+                .map_or_else(|| layer_local_bounds(spec), |(x, y, r, b)| [x, y, r, b]);
+            g.apply(&mut r, m, bounds);
         }
-    }
-    c.insert(key, (now, r.clone()));
-    r
+        if let Some(overlay) = overlay {
+            overlay.apply(&mut r.img);
+        }
+        Some(Arc::new(r))
+    })
 }
 
 /// Over-composite a raster at (`r.x` + `dx`, `r.y` + `dy`) onto `img`.

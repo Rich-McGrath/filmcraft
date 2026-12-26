@@ -497,3 +497,34 @@ fn incomplete_artwork_cannot_cover_editable_text() {
     keep_preview_behind_text(&mut layers);
     assert_eq!(layers.iter().map(layer_uid).collect::<Vec<_>>(), [0, 2, 5, 1, 3, 4].map(|i| ids[i]));
 }
+
+#[test]
+fn estimated_shading_requires_matching_pairs_and_unpainted_contours() {
+    let mut shape = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(30., 60.), vec![]);
+    set(&mut shape, "fc_vector_outline", V::Bool(true));
+    set(&mut shape, "stroke", V::Bool(true));
+    set(&mut shape, "fill_color", V::Color([1., 0.4, 0., 1.]));
+    let mut text = graphic::new_text_layer("Sample", Vec2::new(0., 0.), 24.);
+    set(&mut text, "fill_color", V::Color([1., 0.6, 0., 1.]));
+    set(&mut text, "fc_gradient_style", V::Text("demo".into()));
+    set(&mut text, "fc_gradient_amount", V::Float(100.));
+    let mut layers = vec![shape.clone(), shape.clone(), text.clone(), text];
+    assert_eq!(accent_style(&shape, &layers), Some((V::Text("demo".into()), 75.)));
+    set(&mut layers[3], "fc_gradient_style", V::Text("different".into()));
+    assert!(accent_style(&shape, &layers).is_none());
+    layers[3] = layers[2].clone();
+    set(&mut shape, "fc_path_stops", V::Text("[]".into()));
+    assert!(accent_style(&shape, &layers).is_none());
+}
+
+#[test]
+fn ramp_colors_follow_proven_links_only() {
+    let mut shape = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(30., 60.), vec![]);
+    set(&mut shape, "gradient_start", V::Color([1., 0., 0., 1.]));
+    set(&mut shape, "gradient_end", V::Color([1., 0., 0., 1.]));
+    let mut layers = vec![shape.clone(), shape];
+    link_ramp(&mut layers[0], [Some("a".into()), None]);
+    link_ramp(&mut layers[1], [None, Some("a".into())]);
+    assert_eq!(super::super::super::control_targets(&layers, 0, "gradient_start"), [(0, "gradient_start"), (1, "gradient_end")]);
+    assert_eq!(super::super::super::control_targets(&layers, 0, "gradient_end"), [(0, "gradient_end")]);
+}

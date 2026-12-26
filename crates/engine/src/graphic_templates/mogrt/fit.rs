@@ -508,7 +508,13 @@ pub(super) fn projected_rows(t: &mut GraphicsTemplate) -> Option<()> {
     for ([x, y, r, b], i) in rows {
         let delta = Vec2::new((w - x - r) * 0.5, top - y);
         top += b - y + h * 0.025;
-        next.layers[i].params.insert("fc_row_shift".into(), Param::new(V::Vec2(delta)));
+        let params = &mut next.layers[i].params;
+        let source = params.get("text")?.clone();
+        params.insert("fc_row_source".into(), source);
+        // Both rows share the space occupied by the wider original row.
+        // The ratio preserves relative widths through animated scale.
+        params.insert("fc_row_room".into(), Param::new(V::Float(((large[2] - large[0]).max(small[2] - small[0])) / (r - x))));
+        params.insert("fc_row_shift".into(), Param::new(V::Vec2(delta)));
     }
     let carrier = &mut next.layers[rows[0].1];
     carrier.params.insert("fc_center_rows".into(), Param::new(V::Bool(true)));
@@ -672,6 +678,16 @@ mod tests {
             let [x, y, r, _] = text_ink_bounds(&specs[0]).unwrap();
             let [u, _, v, b] = text_ink_bounds(&specs[1]).unwrap();
             assert!(b < y && (x + r - f64::from(w)).abs() < 1. && (u + v - f64::from(w)).abs() < 1.);
+            let mut changed = layers.clone();
+            changed[0].params.get_mut("text").unwrap().value = V::Text("A MUCH LONGER TITLE".into());
+            for tick in [Tick(300), Tick(400), Tick(500)] {
+                let old = graphic_specs(&layers, tick, (w, h));
+                let new = graphic_specs(&changed, tick, (w, h));
+                let [l, t, r, b] = text_ink_bounds(&old[0]).unwrap();
+                let [x, y, right, bottom] = text_ink_bounds(&new[0]).unwrap();
+                assert!((right - x) <= (r - l).max(v - u) + 1.);
+                assert!((x + right - l - r).abs() < 1. && (y + bottom - t - b).abs() < 1.);
+            }
         }
         t.layers[1].params.get_mut("fc_center_rows").unwrap().value = V::Bool(false);
         let after = graphic_specs(&t.layers, Tick(400), (800, 400));
