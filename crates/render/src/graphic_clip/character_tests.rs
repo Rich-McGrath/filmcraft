@@ -187,3 +187,21 @@ fn fitted_scramble_keeps_pair_kerning_between_replacement_centers() {
     }
     assert!((before.caret(6).0 - after.caret(6).0).abs() < 0.1);
 }
+
+#[test]
+fn only_visible_secondary_passes_count_towards_fitted_coverage() {
+    let (mut main, spec) = selector("A", 0., 100., 100.);
+    let mut pass = main.clone();
+    main.params.insert("fc_glitch_spread".into(), Param::new(ParamValue::Float(35.)));
+    pass.params.insert("fc_pass_shift".into(), Param::new(ParamValue::Vec2(Vec2::new(0.01, 0.))));
+    let effects = [main, pass];
+    let single = |enabled, opacity| {
+        let mut other = spec.clone();
+        other.enabled = enabled;
+        other.transform.opacity = opacity;
+        GroupPaint::read(&effects, Tick::ZERO, (400, 200), &Affine::IDENTITY, [(0, &spec), (1, &other)].into_iter()).single_pass
+    };
+    assert!(single(false, 1.));
+    assert!(single(true, 0.));
+    assert!(!single(true, 1.));
+}

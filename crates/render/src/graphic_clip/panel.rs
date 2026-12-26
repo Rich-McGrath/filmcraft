@@ -11,6 +11,7 @@ pub(super) enum Panel {
     Face,
     Rail,
     BackRail(u32, u32),
+    ReturnFace(u32, u32),
     ReverseRail(Option<(usize, [u32; 3])>),
     Plate,
     End,
@@ -96,6 +97,10 @@ impl Panel {
             && (0.63..0.86).contains(&(x / w as f32))
             && (0.16..0.43).contains(&(y / h as f32)))
         .then_some(Self::Rail)
+        .or_else(|| {
+            (masks.first().is_some_and(|m| m.outline) && side > 0.08 && b - y > 0.08 * h as f32 && ((r - x) - (b - y)).abs() < h as f32 * 0.25)
+                .then_some(Self::ReturnFace(w as u32, h as u32))
+        })
     }
     pub(super) fn paint(self, r: &mut LayerRaster, spec: &LayerSpec, m: &Xform, masks: &[native_mask::Sample]) {
         if let Self::Shade(channel, tint) = self {
@@ -115,6 +120,10 @@ impl Panel {
         let [x, y, right, b] = outline(spec, m, masks);
         let (w, h) = (right - x, b - y);
         if w < 1. || h < 1. {
+            return;
+        }
+        if let Self::ReturnFace(cw, ch) = self {
+            return_face(r, cw as usize, ch as usize);
             return;
         }
         if let Self::BackRail(cw, ch) = self {
@@ -300,6 +309,87 @@ fn reverse_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
     r.img = out;
     r.x = left;
     r.y = top;
+}
+
+fn projected_edge(r: &LayerRaster, left: bool, h: f32) -> Option<(i32, [f32; 4])> {
+    let trace = |y: i32| {
+        let row = usize::try_from(y - r.y).ok()?;
+        if row >= r.img.h {
+            return None;
+        }
+        let span = r.img.px.as_chunks::<4>().0.get(row * r.img.w..(row + 1) * r.img.w)?;
+        let pale = |p: &[f32; 4]| p[3] > 0.5 && p[0] > 0.24 * p[3] && p[2] > p[0] && p[1] > p[0];
+        let i = if left { span.iter().rposition(pale)? } else { span.iter().position(pale)? };
+        let j = if left { i.saturating_sub(2) } else { (i + 2).min(span.len() - 1) };
+        pale(&span[j]).then_some((r.x + i as i32 - y, span[j]))
+    };
+    let y = (h * if left { 0.34 } else { 0.84 }) as i32;
+    let (axis, ink) = trace(y)?;
+    let (other, _) = trace(y + (h * 0.06) as i32)?;
+    let zone = if left { -0.26..-0.11 } else { 0.59..0.82 };
+    if (axis - other).abs() > 2 || !zone.contains(&(axis as f32 / h)) {
+        return None;
+    }
+    Some((axis, ink))
+}
+
+// Extend the missing side of a pale projected rail. Require two
+// separated scanlines with a common diagonal edge before extrapolating.
+// Work behind the original ink so the cap and its antialiasing survive.
+fn return_face(r: &mut LayerRaster, cw: usize, ch: usize) {
+    if ch < 32 || cw < 32 || r.img.w < 2 || r.img.h < 2 {
+        return;
+    }
+    let h = ch as f32;
+    let left = r.x < (cw / 2) as i32;
+    let Some((axis, ink)) = projected_edge(r, left, h) else { return };
+    let width = if left { 0.18 * h } else { 0.10 * h };
+    let start = if left { 0 } else { (0.75 * h) as i32 };
+    let end = if left { r.y + r.img.h as i32 } else { ch as i32 };
+    let x0 = r.x.min((start + axis - if left { 0 } else { width.ceil() as i32 }).max(0));
+    let x1 = (r.x + r.img.w as i32).max((end + axis + if left { width.ceil() as i32 } else { 0 }).min(cw as i32));
+    let y0 = r.y.min(start);
+    let y1 = (r.y + r.img.h as i32).max(end);
+    if (x1 - x0) as i64 * (y1 - y0) as i64 > 8 << 20 {
+        return;
+    }
+    let mut img = super::Image::new((x1 - x0) as usize, (y1 - y0) as usize);
+    for j in start..end {
+        let edge = j + axis;
+        let exposure = if left && (j as f32) < h * 0.15 { 0.36 + 1.35 * j as f32 / h } else { 1. };
+        let a = if left { edge } else { edge - width.ceil() as i32 };
+        let b = if left { edge + width.ceil() as i32 } else { edge + (h * 0.008).ceil() as i32 };
+        for i in a.max(x0)..b.min(x1) {
+            let d = (i - edge).unsigned_abs() as f32;
+            let gain = if left { if d < width * 0.5 { [0.60, 0.76, 0.90] } else { [0.97, 1., 1.] } } else { [0.65, 0.69, 0.82] };
+            let alpha = (width - d + 0.5).clamp(0., 1.);
+            let index = ((j - y0) as usize * img.w + (i - x0) as usize) * 4;
+            for k in 0..3 {
+                img.px[index + k] = ink[k] * gain[k] * alpha * exposure;
+            }
+            img.px[index + 3] = ink[3] * alpha;
+        }
+    }
+    // The side used to infer the projection can have a short
+    // triangular overhang above the cap. Trim only that overhang.
+    if left {
+        for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
+            let y = r.y + j as i32;
+            if y as f32 >= h * 0.335 {
+                break;
+            }
+            let edge = y + axis - r.x;
+            let count = (edge + 1).max(0) as usize;
+            if count <= r.img.w {
+                let from = count.saturating_sub(width.ceil() as usize);
+                row[from * 4..count * 4].fill(0.);
+            }
+        }
+    }
+    super::composite_raster(&mut img, r, -x0, -y0);
+    r.x = x0;
+    r.y = y0;
+    r.img = img;
 }
 
 // Draw the exposed faces behind a small receding square. Clip to the
@@ -569,11 +659,11 @@ fn header_reflection(p: &mut [f32; 4], u: f32, v: f32, gain: f32) {
     if gain <= 0. || a <= 0. || g <= b || r <= g {
         return;
     }
-    let dx = (u - 0.285) * 4.6;
+    let dx = (u - 0.285) * 3.6;
     let dy = (v - 0.145) * 7.;
     let spot = (1. - dx * dx - dy * dy).max(0.);
     let amber = ((g - b) * 4. / a).clamp(0., 1.);
-    let strength = (gain * amber * spot * spot).min(1.);
+    let strength = (gain * amber * spot * 1.55).min(1.);
     for (c, reflectance) in p[..3].iter_mut().zip([1., 0.88, 0.20]) {
         *c += (a - *c) * reflectance * strength;
     }
@@ -1552,4 +1642,26 @@ fn dots_keep_coverage_and_clear_pixels() {
     assert_eq!(pixels[0], [0.; 4]);
     assert!(pixels[1..].iter().all(|c| c[3] == 0.5));
     assert!(pixels[1..].iter().any(|c| c[0] > 0.1));
+}
+
+#[test]
+fn projected_face_tracks_a_moving_edge_and_preserves_the_source() {
+    let paint = [0.4, 0.6, 0.9, 1.];
+    let make = |drift: i32, diagonal: bool| {
+        let mut r = LayerRaster { x: 0, y: 0, img: super::Image::new(100, 60), blend: super::Blend::Normal, encoded_over: false };
+        for y in 20..60 {
+            let right = if diagonal { y - 16 + drift } else { 20 };
+            for x in 0..=right {
+                r.img.px.as_chunks_mut::<4>().0[(y * 100 + x) as usize] = paint;
+            }
+        }
+        return_face(&mut r, 180, 100);
+        r
+    };
+    let sample = |r: &LayerRaster, x: usize| r.img.px.as_chunks::<4>().0[34 * r.img.w + x];
+    let first = make(0, true);
+    assert_eq!(sample(&first, 18), paint);
+    assert_eq!(sample(&first, 37), [0.; 4]);
+    assert_eq!(sample(&make(3, true), 37)[3], 1.);
+    assert_eq!(sample(&make(0, false), 27), [0.; 4]);
 }
