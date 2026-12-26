@@ -154,10 +154,10 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
         set(&mut l, "fc_glow_gain", V::Float(gain));
         set(&mut l, "fc_glow_threshold", V::Float(threshold));
     }
-    // Project blending settings do not identify the interpolation of
-    // every ramp effect. Offer encoded interpolation as an opt-in.
+    // Match radial interpolation to the imported SDR blend space. Keep
+    // the switch editable for ramps authored with a different transfer.
     if radial.is_some() && encoded {
-        set(&mut l, "fc_encoded_gradient", V::Bool(false));
+        set(&mut l, "fc_encoded_gradient", V::Bool(true));
     }
     if let Some((start, end, [x, y], radius)) = radial {
         set(&mut l, "fill_kind", V::Choice(1));
