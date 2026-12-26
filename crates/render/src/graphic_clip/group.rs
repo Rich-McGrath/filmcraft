@@ -409,10 +409,14 @@ fn fitted_fringe(effects: &[EffectInstance], specs: &mut [LayerSpec], percent: f
         }
         let Some([_, top, _, bottom]) = super::text_ink_bounds(spec) else { continue };
         // The stored vector points toward registration, not toward the rim.
-        let edge = (bottom - top) * 0.05 * strength;
+        let edge = (bottom - top) * 0.048 * strength;
         spec.transform.position.x -= v.x.signum() * edge;
         if let Some(color) = &mut spec.appearance.fill {
             corners::soften_fringe(color);
+            // Cap the secondary channel on bright two-channel rims
+            // without altering the primary paint or stored control.
+            let secondary = color[1].min(color[2]);
+            color[1] -= (secondary - color[0]).max(0.) * 0.13;
         }
     }
 }
