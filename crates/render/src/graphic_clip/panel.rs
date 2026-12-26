@@ -1161,6 +1161,37 @@ fn reverse_bank_enters_with_the_opening_control() {
     assert_eq!(reverse_entry(1800., 20., 60.), 2. * reverse_entry(900., 10., 30.));
 }
 
+// A projected face and its cap share x-y along the direction of
+// extrusion. Use this axis even when the cap is outside the viewport.
+// The high bank enters from the right, opposite the low connected bank.
+fn reverse_bank_offset([l, t, r, b]: [f32; 4], height: f64, pan: f64) -> f64 {
+    if height <= 0. {
+        return 0.;
+    }
+    let w = f64::from(r - l) / height;
+    let h = f64::from(b - t) / height;
+    if !(0.03..2.5).contains(&w) || h <= 0. || (w - h).abs() > 0.23 {
+        return 0.;
+    }
+    let axis = f64::from(l + r - t - b) * 0.5 / height;
+    if (-0.09..0.37).contains(&axis) && f64::from(t) < height * 0.5 {
+        height * 0.66 + pan * 0.54
+    } else if (-1.1..-0.09).contains(&axis) && w > 0.1 {
+        -pan
+    } else {
+        0.
+    }
+}
+#[test]
+fn reverse_banks_share_offsets_across_a_diagonal_but_not_the_canvas() {
+    let shift = |rect| reverse_bank_offset(rect, 900., 600.);
+    assert_eq!(shift([0., 0., 1600., 900.]), 0.);
+    assert_eq!(shift([100., 70., 180., 150.]), shift([-240., -270., 180., 150.]));
+    assert!(shift([100., 70., 180., 150.]) > 600.);
+    assert_eq!(shift([-50., 350., 320., 720.]), -600.);
+    assert_eq!(shift([900., 20., 1350., 470.]), 0.);
+}
+
 fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (u32, u32), alternate: bool, height: f64, clock: f64, duration: f64) {
     // Determine seam membership in original coordinates so individual
     // cap offsets cannot separate a surface from its attached sides.
@@ -1175,12 +1206,15 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
                 specs[id].transform.position.x -= pan;
                 continue;
             }
+            let offset = reverse_bank_offset(bounds, height, pan);
             if reverse_cap(bounds, canvas.0 as usize, canvas.1 as usize) {
                 // Isolated near caps need the reverse inset before their
                 // missing faces are projected. Smaller caps sit farther up
                 // the diagonal than the large connected family.
                 specs[id].transform.position.x -= height * 0.126 + pan;
                 specs[id].transform.position.y -= height * 0.111;
+            } else if offset != 0. {
+                specs[id].transform.position.x += offset;
             } else if outer_diagonal(bounds, canvas) {
                 // Continue along the vertical axis so the end of the beam
                 // crosses the light instead of terminating above it.
