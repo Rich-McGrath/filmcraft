@@ -44,3 +44,24 @@ fn scrambling_keeps_single_line_paragraph_cell_advances() {
         assert!((before.caret(at).0 - after.caret(at).0).abs() < 0.1);
     }
 }
+
+#[test]
+fn fitted_scramble_centers_surviving_ink_and_keeps_source_editable() {
+    let (mut e, spec) = selector("ABCD", -36., 100., 100.);
+    e.params.insert("fc_char_0_1".into(), Param::new(ParamValue::Float(75.)));
+    e.params.insert("fc_char_0_7".into(), Param::new(ParamValue::Float(2.)));
+    let ordinary = character_frame(&e, Tick::ZERO, &spec).unwrap();
+    assert_eq!(ordinary.transform.position, spec.transform.position);
+    e.params.insert("fc_fitted_row".into(), Param::new(ParamValue::Choice(0)));
+    let centered = character_frame(&e, Tick::ZERO, &spec).unwrap();
+    let LayerContent::Text(s) = &centered.content else { unreachable!() };
+    assert_eq!(s.text, "ABC ");
+    let center = |s| {
+        let [x, y, right, bottom] = text_ink_bounds(s).unwrap();
+        Vec2::new((x + right) * 0.5, (y + bottom) * 0.5)
+    };
+    assert!(center(&ordinary).x < center(&spec).x);
+    let delta = center(&centered) - center(&spec);
+    assert!(delta.x.hypot(delta.y) < 0.1);
+    assert_eq!(e.params["text"].value, ParamValue::Text("ABCD".into()));
+}

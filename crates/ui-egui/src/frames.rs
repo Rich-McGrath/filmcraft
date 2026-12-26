@@ -883,7 +883,21 @@ impl FrameServer {
 
     /// The default number of frame workers for this machine.
     pub fn default_workers() -> usize {
-        std::thread::available_parallelism().map(|n| n.get().clamp(2, 6)).unwrap_or(3)
+        let stack_mib = option_env!("FILMCRAFT_STACK_CACHE_MIB").and_then(|v| v.parse().ok()).unwrap_or(0);
+        std::thread::available_parallelism().map(|n| Self::worker_limit(n.get(), stack_mib)).unwrap_or(3)
+    }
+
+    fn worker_limit(cpus: usize, stack_mib: u64) -> usize {
+        // Frame jobs also use Rayon internally. Leave most logical CPUs
+        // available for those parallel passes and the playback UI.
+        if cpus >= 20 && stack_mib >= 4096 { 8 } else { cpus.clamp(2, 6) }
+    }
+
+    pub(crate) fn hd_stack_ahead(&self, key: FrameKey) -> i64 {
+        // Retain the six-frame queue on smaller systems. Scale up only
+        // when nearby plans leave space for the playhead and a finisher.
+        let requested = self.workers().clamp(6, 8) as i64;
+        self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).playback_ahead(key, requested)
     }
 
     pub fn set_context(&self, ctx: &egui::Context) {
@@ -2594,6 +2608,18 @@ mod tests {
 mod plan_budget_tests {
     use super::{FrameKey, GpuPlan, PlanCache, Target};
     use filmcraft_render::plan::{DeviceCaps, FramePlan};
+
+    #[test]
+    fn larger_hd_worker_pool_requires_both_cpu_and_cache_headroom() {
+        use super::FrameServer;
+        assert_eq!(FrameServer::worker_limit(4, 7680), 4);
+        assert_eq!(FrameServer::worker_limit(16, 7680), 6);
+        assert_eq!(FrameServer::worker_limit(24, 2048), 6);
+        assert_eq!(FrameServer::worker_limit(24, 4096), 8);
+        assert_eq!(FrameServer::worker_limit(96, 7680), 8);
+        assert_eq!(PlanCache::fit_ahead(8, 1920 * 1080 * 24), 8);
+        assert_eq!(PlanCache::fit_ahead(8, 1920 * 1080 * 24 * 3), 5);
+    }
 
     #[test]
     fn lookahead_uses_only_nearby_plans_of_the_same_picture() {

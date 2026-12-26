@@ -1445,10 +1445,37 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
     if !matches!(effect.params.get("fc_hold_cells").map(|v| v.value_at(t)), Some(filmcraft_project::ParamValue::Bool(false))) {
         hold_character_cells(text, s, n);
     }
+    // Width-linked rows were fitted around their ink center. Reapply this
+    // constraint after scrambling: blank substitutions still reserve their
+    // advance, but must not drag the visible title toward one side.
+    if substitutions
+        && n <= 128
+        && !text.vertical
+        && s.text != text.text
+        && effect.params.contains_key("fc_fitted_row")
+        && spec.transform.rotation == 0.
+        && let Some([left, top, right, bottom]) = text_ink_bounds(spec)
+        && let Some([x, y, r, b]) = text_ink_bounds(&out)
+    {
+        let delta = Vec2::new((left + right - x - r) * 0.5, (top + bottom - y - b) * 0.5);
+        if delta.x.abs() <= (right - left) * 0.5 && delta.y.abs() <= (bottom - top) * 0.5 {
+            out.transform.position = out.transform.position + delta;
+        }
+    }
     Some(out)
 }
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
-    let masks = native_mask::at(effect, t, spec)?;
+    let panel = panel::Panel::read(effect, t);
+    // The estimated wipe replaces the projected text matte during the
+    // opening. Intersecting both would hide the incoming glyphs twice.
+    let masks = if matches!(panel, Some(panel::Panel::Reveal(1..=750)))
+        && matches!(spec.content, LayerContent::Text(_))
+        && effect.params.contains_key("fc_native_mask")
+    {
+        Vec::new()
+    } else {
+        native_mask::at(effect, t, spec)?
+    };
     let animated = character_frame(effect, t, spec);
     let spec = animated.as_ref().unwrap_or(spec);
     let blend = match effect.params.get("fc_vector_blend").map(|p| &p.value) {
@@ -1470,7 +1497,7 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
         h,
         &masks,
         Glow::read(effect, t),
-        (blend, encoded, Overlay::read(effect, t), TextRamp::read(effect, t), panel::Panel::read(effect, t)),
+        (blend, encoded, Overlay::read(effect, t), TextRamp::read(effect, t), panel),
     )
 }
 
