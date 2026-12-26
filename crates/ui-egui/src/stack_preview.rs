@@ -95,6 +95,45 @@ fn eligible_span(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick, fram
     }
 }
 
+fn held_title_frame(project: &filmcraft_project::Project, q: &filmcraft_project::Sequence, frame: i64) -> bool {
+    use filmcraft_project::{ItemKind, graphic_design::RollMode};
+    if frame <= 0 || q.multicam.is_some() || !q.caption_tracks.is_empty() {
+        return false;
+    }
+    let rate = q.settings.frame_rate;
+    let (a, b) = (rate.tick_of(frame - 1), rate.tick_of(frame));
+    let mut found = false;
+    for track in q.video_tracks.iter().filter(|t| t.enabled) {
+        if !track.transitions.is_empty() || !track.effects.is_empty() {
+            return false;
+        }
+        for it in track.items.iter().filter(|it| it.enabled && it.start <= b && it.end() > a) {
+            if it.start > a
+                || it.end() <= b
+                || it.multicam.is_some()
+                || it.has_opacity_masks()
+                || it.has_standard_effects()
+                || !matches!(project.item(it.item).map(|i| &i.kind), Some(ItemKind::Graphic { .. }))
+                || !package_title(it.graphic.as_deref())
+                || it.graphic.as_ref().is_none_or(|m| m.roll.mode != RollMode::Off)
+            {
+                return false;
+            }
+            let Some(size) = filmcraft_render::source_size(project, it.item) else {
+                return false;
+            };
+            if !filmcraft_render::graphic_clip::unchanged_package_frame(it, a, b, size) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn lookahead(width: u32) -> i64 {
+    if width == 1920 { 4 } else { 2 }
+}
 fn fixed_layer(e: &filmcraft_project::EffectInstance) -> bool {
     !e.is_animated()
         && !e.params.contains_key("fc_native_mask")
@@ -176,6 +215,19 @@ impl Stack {
             self.max_lag = self.max_lag.max(lag);
         }
         true
+    }
+    fn reuse_held(&mut self, preroll: bool, first: i64, end: i64, project: &filmcraft_project::Project, q: &filmcraft_project::Sequence) {
+        if preroll && !self.still && !self.on_disk() && !self.views.is_empty() {
+            for _ in 0..12 {
+                let frame = first + self.views.len() as i64;
+                if frame >= end || !held_title_frame(project, q, frame) {
+                    break;
+                }
+                let Some(view) = self.views.last().cloned() else { break };
+                self.views.push(view);
+                self.progress = Some(Instant::now());
+            }
+        }
     }
     fn should_feed(&mut self, preroll: bool) -> bool {
         // Keep presentation ahead of composition. Allow one outstanding
@@ -347,6 +399,7 @@ impl FilmcraftApp {
             }
             Ok((_, recipe)) => recipe,
         };
+        c.reuse_held(preroll, first.frame, end, &self.session.project, q);
         let feed = c.should_feed(preroll);
         if feed && first.frame + (c.count() as i64) < end {
             if !preroll && !c.streaming {
@@ -357,7 +410,8 @@ impl FilmcraftApp {
             let plan = self.frames.get_plan(&next);
             // Feed the workers in order. Two eight-layer 4K plans already
             // occupy almost the entire normal plan cache.
-            for f in next.frame..(next.frame + 2).min(end) {
+            let ahead = lookahead(w);
+            for f in next.frame..(next.frame + ahead).min(end) {
                 self.frames.request(FrameKey { frame: f, ..next }, rate.tick_of(f), 1.0, &self.session.project, 1);
             }
             c.preparing = preroll;

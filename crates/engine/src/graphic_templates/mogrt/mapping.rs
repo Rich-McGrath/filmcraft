@@ -23,6 +23,8 @@ pub(super) fn measure_text(text: &str, face: &str, size: f64, align: u32) -> Opt
 }
 
 fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
+    let style = input.style_ramp().map(|(stops, settings)| (stops.to_vec(), settings));
+    let characters = input.character_tracks().to_vec();
     let mut layer_shadow = input.take_vector_shadow();
     let overlay = input.vector_overlay();
     let encoded = !input.omitted_channels().contains(&"vector_linear_blend");
@@ -75,6 +77,20 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
         for (name, track) in ["shadow_opacity", "shadow_angle", "shadow_distance", "shadow_blur"].into_iter().zip(s.motion) {
             animate(l.params.get_mut(name)?, clock, duration, track.into_iter().map(|(t, v)| (t, V::Float(v))))?;
         }
+    }
+    for (i, tracks) in characters.into_iter().enumerate() {
+        for (j, track) in tracks.into_iter().enumerate() {
+            let Some((_, v)) = track.first() else { continue };
+            let mut param = Param::new(V::Float(*v));
+            if track.len() > 1 {
+                animate(&mut param, clock, duration, track.into_iter().map(|(t, x)| (t, V::Float(x))))?;
+            }
+            l.params.insert(format!("fc_char_{i}_{j}"), param);
+        }
+    }
+    if let Some((stops, [angle, scale, opacity, mode, x, y, kind])) = style {
+        set(&mut l, "fc_gradient_style", V::Text(serde_json::to_string(&(stops, [angle, scale, mode, x, y, kind])).ok()?));
+        set(&mut l, "fc_gradient_amount", V::Float(opacity));
     }
     if let Some(g) = grid {
         set(&mut l, "fc_grid_anchor", V::Vec2(Vec2::new(g.anchor[0], g.anchor[1])));
@@ -476,6 +492,7 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     "pathBlendModes":layers.iter().filter(|l|l.vector_gradient().is_some()).filter_map(|l|l.vector_blend()).collect::<Vec<_>>(),
     "gridLayers":layers.iter().filter(|l|l.grid().is_some()).count(),
     "shapePreviews":layers.iter().filter(|l|l.omitted_channels().contains(&"vector_base_geometry")).count(),
+    "characterAnimators":layers.iter().map(|l|l.character_tracks().len()).sum::<usize>(),
     "authoredGradients":layers.iter().filter(|l|!l.vector_alpha_stops().is_empty()).count(),
     "vectorGradients":layers.iter().filter(|l|l.vector_gradient().is_some()).count(),
     "radialLayers":layers.iter().filter(|l|l.solid_radial().is_some()).count(),
@@ -530,6 +547,9 @@ fn appearance_warnings(template: &GraphicsTemplate, warnings: &mut Vec<String>, 
     }
     if vector {
         warnings.push("Recovered vector artwork uses approximate opacity, gradients, strokes and path timing.".into());
+    }
+    if template.layers.iter().any(|l| l.params.contains_key("fc_char_0_0")) {
+        warnings.push("Character offsets use the edited text. Random order, character ranges and timing may differ.".into());
     }
     if template.layers.iter().any(|l| l.params.contains_key("fc_gradient_radius")) {
         warnings.push("Radial background is approximate. Scatter, matte strokes and transparency may differ.".into());
@@ -896,6 +916,21 @@ pub(super) fn partial_text(
     grid_controls(template);
     shape_preview(template, &mut path_warnings);
     path_controls(template, &mut path_warnings);
+    for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {
+        let uid = layer_uid(layer);
+        template.controls.push(TemplateControl {
+            id: format!("filmcraft.ramp.{uid}"),
+            name: format!("Text {} · Gradient overlay (%)", i + 1),
+            kind: ControlKind::Slider,
+            layer: uid,
+            param: "fc_gradient_amount".into(),
+            min: Some(0.),
+            max: Some(100.),
+        });
+        if i == 0 {
+            path_warnings.push("A gradient overlay uses the current text bounds. Lower its opacity to reveal the editable text color.".into());
+        }
+    }
     keep_preview_behind_text(&mut template.layers);
     template.validate().ok()?;
     let count = order.len() - plates;
