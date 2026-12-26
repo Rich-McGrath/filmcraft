@@ -240,7 +240,9 @@ fn fit_sibling_width(t: &GraphicsTemplate, groups: &[usize]) -> Option<GraphicsT
             }
             other => other,
         });
-        if i == child && t.layers.iter().any(|l| l.params.contains_key("fc_title_zoom")) {
+        // Width dependence belongs to the fitted rows. A missing group
+        // zoom must not switch off either the gutter or edit-time reflow.
+        if i == child {
             layer.params.insert("fc_width_follower".into(), Param::new(V::Bool(true)));
         }
         layer.params.insert("fc_fitted_width".into(), Param::new(V::Bool(true)));
@@ -933,6 +935,12 @@ mod tests {
             l.params.insert("size".into(), Param::new(V::Float(50.)));
         }
         let fitted = fit_sibling_width(&t, &[0, 1]).unwrap();
+        assert_eq!(fitted.layers.iter().filter(|l| l.params.contains_key("fc_width_follower")).count(), 1);
+        t.layers[0].params.insert("fc_title_zoom".into(), Param::new(V::Float(100.)));
+        let with_zoom = fit_sibling_width(&t, &[0, 1]).unwrap();
+        for (a, b) in fitted.layers.iter().zip(&with_zoom.layers) {
+            assert_eq!(a.params.contains_key("fc_width_follower"), b.params.contains_key("fc_width_follower"));
+        }
         let specs = graphic_specs(&fitted.layers, Tick::ZERO, (800, 400));
         let [x, _, r, b] = text_ink_bounds(&specs[0]).unwrap();
         let [u, y, v, _] = text_ink_bounds(&specs[1]).unwrap();

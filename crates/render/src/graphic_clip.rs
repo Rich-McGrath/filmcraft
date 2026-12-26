@@ -219,6 +219,21 @@ fn over_mask(px: &mut [f32], m: &Mask, c: [f32; 4]) {
     });
 }
 
+// A drop shadow starts on a transparent plane. Avoid loading the
+// destination and multiplying zero by the inverse coverage per channel.
+fn first_shadow(px: &mut [f32], m: &Mask, ink: [f32; 4]) {
+    if ink[3] <= 0. {
+        return;
+    }
+    px.as_chunks_mut::<4>().0.par_chunks_mut(16384).zip(m.a.par_chunks(16384)).for_each(|(pixels, alpha)| {
+        for (p, &a) in pixels.iter_mut().zip(alpha) {
+            if a > 0. {
+                *p = ink.map(|v| v * a);
+            }
+        }
+    });
+}
+
 fn invert_xform(m: &Xform) -> Option<Xform> {
     let det = m[0] * m[3] - m[1] * m[2];
     if det.abs() < 1e-8 {
@@ -490,6 +505,33 @@ struct StrokePlan {
 }
 
 impl StrokeCoverage<'_> {
+    // A single, uniform outer stroke already contains the entire fill.
+    // Inner strokes never cover more than the filled source. Reuse these
+    // planes until a clip or mixed paint actually needs a mutable union.
+    fn shadow_source<'a>(&'a self, strokes: &'a [StrokePlan]) -> std::borrow::Cow<'a, Mask> {
+        use std::borrow::Cow;
+        if strokes.is_empty() && self.filled {
+            return Cow::Borrowed(self.cover);
+        }
+        if let [stroke] = strokes
+            && let [group] = stroke.groups.as_slice()
+            && group.style.active()
+            && let Some(whole) = &stroke.whole
+        {
+            if !self.filled || stroke_kind(group.style.kind) == StrokeKind::Outer {
+                return Cow::Borrowed(whole);
+            }
+            if stroke_kind(group.style.kind) == StrokeKind::Inner {
+                return Cow::Borrowed(self.cover);
+            }
+        }
+        let mut source = if self.filled { self.cover.clone() } else { Mask::new(self.cover.w, self.cover.h) };
+        for stroke in strokes {
+            self.visit(stroke, |_| true, |mask, _| source.max_with(mask));
+        }
+        Cow::Owned(source)
+    }
+
     fn mask(&self, source: &Mask, stroke: &StrokeStyle) -> Mask {
         let mut sm = mask::stroke(source, stroke.width * self.scale, stroke_kind(stroke.kind));
         // Outer coverage includes the glyph for a seamless fill. With Fill off, retain only
@@ -822,27 +864,24 @@ fn raster_masked(
     });
     let mut px = vec![0.0f32; w * h * 4];
     if let Some(sh) = &ap.shadow {
-        let mut u = if ap.fill.is_some() { cover.clone() } else { Mask::new(w, h) };
-        for stroke in &strokes {
-            stroke_cover.visit(stroke, |_| true, |sm, _| u.max_with(sm));
-        }
+        let mut u = stroke_cover.shadow_source(&strokes);
         if let Some((bm, _)) = &bg {
-            u.max_with(bm);
+            u.to_mut().max_with(bm);
         }
         if let Some(alpha) = &clip {
-            for (a, b) in u.a.iter_mut().zip(&alpha.a) {
+            for (a, b) in u.to_mut().a.iter_mut().zip(&alpha.a) {
                 *a *= b;
             }
         }
         if sh.size > 0.0 {
-            u = mask::stroke(&u, sh.size * s, StrokeKind::Outer);
+            u = std::borrow::Cow::Owned(mask::stroke(&u, sh.size * s, StrokeKind::Outer));
         }
         let u = mask::offset(&u, shadow_dev.0.round() as i32, shadow_dev.1.round() as i32);
         let u = mask::blur_owned(u, sh.blur * s / 3.);
         if clip.is_some() && !sh.only {
             under = Some((u, premul_linear(sh.color)));
         } else {
-            over_mask(&mut px, &u, premul_linear(sh.color));
+            first_shadow(&mut px, &u, premul_linear(sh.color));
         }
         if sh.only {
             let opacity = layer_opacity;

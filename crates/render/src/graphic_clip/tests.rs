@@ -6,6 +6,36 @@ fn set(e: &mut EffectInstance, k: &str, v: ParamValue) {
     e.params.get_mut(k).unwrap_or_else(|| panic!("{k}")).value = v;
 }
 
+#[test]
+fn shadow_shortcuts_match_union_and_transparent_over() {
+    let path = filmcraft_text::Path::round_rect(10.3, 11.7, 163.5, 125.4, 7.);
+    let mut cover = Mask::new(179, 141);
+    fill_into(&path, &mut cover, 0., 0.);
+    for filled in [false, true] {
+        let source = StrokeCoverage { cover: &cover, text: None, transform: &[1., 0., 0., 1., 0., 0.], origin: (0, 0), scale: 1., filled };
+        for kinds in [&[][..], &[0], &[1], &[2], &[0, 2]] {
+            let ink = [0.24, 0.23, 0.35, 0.7];
+            let mut expected = if filled { cover.clone() } else { Mask::new(cover.w, cover.h) };
+            let plans: Vec<_> = kinds
+                .iter()
+                .map(|&kind| {
+                    let style = StrokeStyle { enabled: true, kind, width: 2.3, color: ink };
+                    let plan = source.prepare(&Stroke { style, runs: Vec::new() });
+                    source.visit(&plan, |_| true, |mask, _| expected.max_with(mask));
+                    plan
+                })
+                .collect();
+            let actual = source.shadow_source(&plans);
+            assert!(actual.a == expected.a);
+            let mut a = vec![0.; cover.a.len() * 4];
+            let mut b = a.clone();
+            first_shadow(&mut a, &actual, ink);
+            over_mask(&mut b, &expected, ink);
+            assert!(a == b);
+        }
+    }
+}
+
 /// A 5 s graphic clip holding `layers` (canvas 400×300 at 25 fps).
 fn graphic_item(layers: Vec<EffectInstance>) -> TrackItem {
     let mut p = filmcraft_project::Project::new("t");

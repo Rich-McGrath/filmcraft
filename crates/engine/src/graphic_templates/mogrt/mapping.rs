@@ -507,7 +507,44 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     let projections = comp.layers.iter().flat_map(|l| l.projected_channels()).collect::<std::collections::BTreeSet<_>>();
 
     let layers = &comp.layers;
+    // Ordinals refer only to this projection, before mapping and reordering.
+    // Report reader-defined categories and counts, never source IDs or values.
+    const MAX_LAYER_REPORTS: usize = 256;
+    let layer_losses = layers
+        .iter()
+        .take(MAX_LAYER_REPORTS)
+        .enumerate()
+        .map(|(ordinal, layer)| {
+            let kind = match &layer.content {
+                Content::Text { .. } => "text",
+                Content::Rectangle { .. } => "rectangle",
+                _ => "other",
+            };
+            let characters = layer.character_tracks();
+            serde_json::json!({
+                "ordinal":ordinal,
+                "kind":kind,
+                "omitted":layer.omitted_channels(),
+                "projected":layer.projected_channels(),
+                "matteOmissions":layer.matte_omissions(),
+                "omittedMatte":layer.omitted_matte(),
+                "omittedAnimation":layer.omitted_animation(),
+                "omittedParentExpression":layer.omitted_parent_expression(),
+                "positionTrack":layer.positions.len()>1,
+                "scaleTrack":layer.keys.len()>1 || layer.horizontal_keys().len()>1,
+                "opacityTrack":layer.opacities.len()>1,
+                "rotationTrack":layer.rotations.len()>1,
+                "characterAnimators":characters.len(),
+                "characterTracks":characters.iter().flatten().filter(|track|track.len()>1).count(),
+                "masks":layer.masks.len(),
+                "maskTracks":layer.masks.iter().filter(|mask|mask.keys.len()>1).count(),
+                "trimmed":layer.visible_time_range().is_some()
+            })
+        })
+        .collect::<Vec<_>>();
     serde_json::json!({
+    "layerLosses":layer_losses,
+    "layerLossesTruncated":layers.len()>MAX_LAYER_REPORTS,
     "switchedOutlines": layers.iter().filter(|l| !l.visibility_conditions().is_empty() && matches!(l.content,Content::Rectangle{width,..} if width>0.))
         .map(|l|serde_json::json!({"activeOn":l.visibility_conditions().first().map(|v|v.1),
         "paint":l.omitted_channels().into_iter().filter(|s|["color","overlay","stroke","tritone","fill","opacity"].iter().any(|t|s.contains(t))).collect::<Vec<_>>(),
@@ -968,6 +1005,18 @@ fn bind_fills(source: &Template, template: &mut GraphicsTemplate) {
         }
     }
 }
+fn mark_plate(plate: &mut EffectInstance, plates: usize, extended: bool, follows_text: bool) {
+    if extended {
+        // Keep the identities of older, already editable contours.
+        // Fresh IDs are otherwise allocated from the lowest free slot.
+        plate.layer.get_or_insert_with(Default::default).uid = 1_000_000 + plates as u64;
+        set(plate, "fc_extended_outline", V::Bool(true));
+    }
+    if follows_text {
+        set(plate, "fc_text_group_decoration", V::Bool(true));
+    }
+}
+
 /// Apply only the reader's unambiguous text tracks. Keep the published
 /// defaults, UIDs and editable fallback fields for all other visible titles.
 pub(super) fn partial_text(
@@ -1007,6 +1056,7 @@ pub(super) fn partial_text(
             let hints = input.omitted_channels();
             // Treat a measured rectangle or a decoration with a text-driven
             // cutout as part of the recovered title, never the whole backdrop.
+            let extended = hints.contains(&"vector_extended_outline");
             let follows_text = hints.contains(&"vector_rect_preview")
                 && (hints.contains(&"vector_rect_measured") || input.matte_omissions().contains(&"matte_nested_ink_bounds"));
             let mid = input.midtone().and_then(|(src, c, w)| Some((lookup(src)?, c, w)));
@@ -1014,9 +1064,7 @@ pub(super) fn partial_text(
             let overlay = input.overlay_source().and_then(lookup);
             let links = input.ramp_sources().map(|s| s.and_then(lookup));
             if let Some(mut plate) = build_plate(input, clock, duration, colors) {
-                if follows_text {
-                    set(&mut plate, "fc_text_group_decoration", V::Bool(true));
-                }
+                mark_plate(&mut plate, plates, extended, follows_text);
                 if let Some(id) = stroke
                     && plate.params.get("stroke").is_some_and(|p| p.value == V::Bool(true))
                 {
@@ -1175,28 +1223,57 @@ pub(super) fn styled_text(
 /// recovered titles. Preserve authored keys and the original coordinate space
 /// so initial placement has zero displacement at every sequence resolution.
 pub(super) fn bind_text_position(source: &Template, confirmed_id: &str, graphic: &mut NativeGraphic) -> Option<()> {
+    let mut points = source.items.iter().filter(|i| !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Pair(_), .. }));
+    let item = points.next()?;
+    if item.id != confirmed_id || points.next().is_some() {
+        return None;
+    }
+    let Role::Editable { default: DefaultValue::Pair(xy), .. } = item.role else { return None };
+    attach_group_point(source, item, graphic, xy, false)
+}
+
+/// A recovered group is only a placement estimate. A verified numeric point
+/// supplies its origin. Without that origin, expose a clearly marked delta,
+/// never an invented absolute value or a claim of a verified source target.
+/// Return true for relative coordinates. Leave the reader's report intact.
+pub(super) fn bind_title_position(source: &Template, graphic: &mut NativeGraphic, published_point: Option<(&str, [f64; 2])>) -> Option<bool> {
+    let unique = |name: &str| {
+        let mut matches = source.items.iter().filter(|i| !i.hidden && i.label.trim().eq_ignore_ascii_case(name));
+        let item = matches.next()?;
+        matches.next().is_none().then_some(item)
+    };
+    let item = unique("title position")?;
+    let scale = unique("title scale")?;
+    if !matches!(scale.role, Role::Editable { default: DefaultValue::Slider { value,.. }, .. } if value.is_finite() && value > 0.)
+        || source.items.iter().any(|other| !other.hidden && other.id != item.id && matches!(other.role, Role::Editable { default: DefaultValue::Pair(_), .. }))
+    {
+        return None;
+    }
+    let (origin, relative) = match (&item.role, published_point) {
+        (Role::Unknown, Some((id, xy))) if id == item.id => (xy, false),
+        (Role::Editable { default: DefaultValue::Pair(pair), .. }, Some((id, xy))) if id == item.id && *pair == xy => (xy, false),
+        (Role::Unknown, None) => ([0., 0.], true),
+        _ => return None,
+    };
+    attach_group_point(source, item, graphic, origin, relative)?;
+    Some(relative)
+}
+
+fn attach_group_point(source: &Template, item: &craft_mogrt::Item, graphic: &mut NativeGraphic, [x, y]: [f64; 2], relative: bool) -> Option<()> {
     let template = &mut graphic.template;
     if source.kind != craft_mogrt::Kind::AfterEffects
-        || confirmed_id.trim().is_empty()
+        || item.id.trim().is_empty()
         || template.canvas.contains(&0)
         || template
             .layers
             .iter()
             .any(|l| !matches!(l.effect.as_str(), graphic::TEXT_LAYER | graphic::SHAPE_LAYER) || l.params.contains_key("fc_text_group_position"))
-        || template.controls.iter().any(|c| c.id == confirmed_id)
-    {
-        return None;
-    }
-    let mut points = source.items.iter().filter(|i| !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Pair(_), .. }));
-    let item = points.next()?;
-    if item.id != confirmed_id
-        || points.next().is_some()
+        || template.controls.iter().any(|c| c.id == item.id)
         || item.label.trim().is_empty()
         || source.items.iter().filter(|i| i.id == item.id || i.label == item.label).count() != 1
     {
         return None;
     }
-    let Role::Editable { default: DefaultValue::Pair([x, y]), .. } = &item.role else { return None };
     if !(x.abs() <= 100_000. && y.abs() <= 100_000.) {
         return None;
     }
@@ -1206,13 +1283,13 @@ pub(super) fn bind_text_position(source: &Template, confirmed_id: &str, graphic:
         return None;
     }
     let [w, h] = template.canvas.map(f64::from);
-    let point = Vec2::new(*x, *y);
+    let point = Vec2::new(x, y);
     set(first, "fc_text_group_position", V::Vec2(point));
     set(first, "fc_text_group_origin", V::Vec2(point));
     set(first, "fc_text_group_canvas", V::Vec2(Vec2::new(w, h)));
     template.controls.push(TemplateControl {
         id: item.id.clone(),
-        name: item.label.clone(),
+        name: if relative { format!("{} (relative offset)", item.label) } else { item.label.clone() },
         kind: ControlKind::Position,
         layer: uid,
         param: "fc_text_group_position".into(),
@@ -1500,6 +1577,19 @@ fn alternate_plate(template: &mut GraphicsTemplate, source: &Template) -> bool {
         set(l, "fc_badge_face", V::Bool(true));
         let carrier = layer_uid(l);
         mark_badge(template, source, &key);
+        if template.layers.iter().any(|l| l.params.contains_key("fc_extended_outline")) {
+            for layer in template.layers.iter_mut().filter(|l| l.params.contains_key("fc_panel_preview")) {
+                set(layer, "fc_source_faces", V::Bool(false));
+            }
+            template.controls.push(TemplateControl {
+                id: "filmcraft.sourceFaces".into(),
+                name: "Use source beam contours".into(),
+                layer: carrier,
+                param: "fc_source_faces".into(),
+                kind: ControlKind::Checkbox,
+                ..Default::default()
+            });
+        }
         template.controls.push(TemplateControl {
             id: format!("filmcraft.badge.{carrier}"),
             name: "Preview end caps, shadow and backdrop lighting".into(),

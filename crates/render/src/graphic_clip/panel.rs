@@ -24,6 +24,10 @@ fn active(e: &EffectInstance, t: Tick) -> bool {
     e.params.get("fc_panel_preview").is_some_and(|p| matches!(p.value_at(t), V::Bool(true)))
 }
 
+fn source_faces(e: &EffectInstance, t: Tick) -> bool {
+    e.params.get("fc_source_faces").is_some_and(|v| matches!(v.value_at(t), V::Bool(true)))
+}
+
 fn outline(spec: &LayerSpec, m: &Xform, masks: &[native_mask::Sample]) -> [f32; 4] {
     masks
         .first()
@@ -64,7 +68,7 @@ impl Panel {
     // Only extend small square faces in the upper foreground. Larger
     // blocks already carry their own perspective geometry.
     pub(super) fn rail(e: &EffectInstance, t: Tick, s: &LayerSpec, masks: &[native_mask::Sample], w: usize, h: usize) -> Option<Self> {
-        if !active(e, t) || !matches!(s.content, LayerContent::Shape(_)) || h == 0 {
+        if !active(e, t) || source_faces(e, t) || !matches!(s.content, LayerContent::Shape(_)) || h == 0 {
             return None;
         }
         let [x, y, r, b] = outline(s, &xform(&layer_matrix(s)), masks);
@@ -1117,6 +1121,34 @@ fn fit_entering_title(s: &mut LayerSpec, canvas: (u32, u32), progress: f64, lead
     }
 }
 
+// Recovered extended faces and estimated projections occupy the same
+// space. With panel preview off, leave source visibility unchanged.
+fn needs_projection(e: &EffectInstance, s: &mut LayerSpec, t: Tick) -> bool {
+    if !s.enabled || !active(e, t) {
+        return false;
+    }
+    if e.params.contains_key("fc_extended_outline") {
+        s.enabled = source_faces(e, t);
+        return false;
+    }
+    true
+}
+
+#[test]
+fn extended_faces_follow_preview_without_reenabling_hidden_layers() {
+    use filmcraft_project::Param;
+    let mut e = filmcraft_project::graphic::new_shape_layer(0, filmcraft_geom::Vec2::new(10., 10.), filmcraft_geom::Vec2::new(10., 10.), Vec::new());
+    for (panel, source, enabled, expected) in [(true, false, true, false), (true, true, true, true), (false, false, true, true), (true, true, false, false)] {
+        for (k, v) in [("fc_panel_preview", panel), ("fc_source_faces", source), ("fc_extended_outline", true)] {
+            e.params.insert(k.into(), Param::new(V::Bool(v)));
+        }
+        let mut spec = super::eval_layer(&e, Tick::ZERO, (80, 80)).unwrap();
+        spec.enabled = enabled;
+        assert!(!needs_projection(&e, &mut spec, Tick::ZERO));
+        assert_eq!(spec.enabled, expected);
+    }
+}
+
 pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
     let Some(face) = effects.iter().find(|e| e.params.contains_key("fc_badge_face") && active(e, t)) else {
         return;
@@ -1152,7 +1184,7 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(index, _)| index);
     for (index, (e, s)) in layers().zip(specs.iter_mut()).enumerate() {
-        if !s.enabled || !active(e, t) {
+        if !needs_projection(e, s, t) {
             continue;
         }
         if let LayerContent::Text(text) = &s.content {
