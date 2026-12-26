@@ -22,11 +22,29 @@ pub(super) fn measure_text(text: &str, face: &str, size: f64, align: u32) -> Opt
     Some([x, y, r - x, b - y])
 }
 
+fn apply_shadow(l: &mut EffectInstance, s: craft_mogrt::composition::Shadow, estimated_shadow: bool, clock: (u64, u64), duration: Tick) -> Option<()> {
+    if estimated_shadow {
+        set(l, "fc_shadow_preview", V::Bool(true));
+    }
+    set(l, "shadow", V::Bool(true));
+    set(l, "shadow_only", V::Bool(s.only));
+    set(l, "shadow_color", V::Color(s.color));
+    set(l, "shadow_opacity", V::Float(s.opacity));
+    set(l, "shadow_angle", V::Float(s.direction));
+    set(l, "shadow_distance", V::Float(s.distance));
+    set(l, "shadow_blur", V::Float(s.softness));
+    for (name, track) in ["shadow_opacity", "shadow_angle", "shadow_distance", "shadow_blur"].into_iter().zip(s.motion) {
+        animate(l.params.get_mut(name)?, clock, duration, track.into_iter().map(|(t, v)| (t, V::Float(v))))?;
+    }
+    Some(())
+}
+
 fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
     let style = input.style_ramp().map(|(stops, settings)| (stops.to_vec(), settings));
     let conditions = input.visibility_conditions().to_vec();
     let characters = input.character_tracks().to_vec();
     let mut layer_shadow = input.take_vector_shadow();
+    let estimated_shadow = input.omitted_channels().iter().any(|s| matches!(*s, "style_shadow_projected" | "shadow_stack_projected"));
     let overlay = input.vector_overlay();
     let encoded = !input.omitted_channels().contains(&"vector_linear_blend");
     let response = input.width_response();
@@ -71,16 +89,7 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
         set(&mut l, &format!("fc_requires_{id}"), V::Bool(required));
     }
     if let Some(s) = layer_shadow {
-        set(&mut l, "shadow", V::Bool(true));
-        set(&mut l, "shadow_only", V::Bool(s.only));
-        set(&mut l, "shadow_color", V::Color(s.color));
-        set(&mut l, "shadow_opacity", V::Float(s.opacity));
-        set(&mut l, "shadow_angle", V::Float(s.direction));
-        set(&mut l, "shadow_distance", V::Float(s.distance));
-        set(&mut l, "shadow_blur", V::Float(s.softness));
-        for (name, track) in ["shadow_opacity", "shadow_angle", "shadow_distance", "shadow_blur"].into_iter().zip(s.motion) {
-            animate(l.params.get_mut(name)?, clock, duration, track.into_iter().map(|(t, v)| (t, V::Float(v))))?;
-        }
+        apply_shadow(&mut l, s, estimated_shadow, clock, duration)?;
     }
     for (i, tracks) in characters.into_iter().enumerate() {
         for (j, track) in tracks.into_iter().enumerate() {
@@ -498,14 +507,22 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
 
     let layers = &comp.layers;
     serde_json::json!({
+    "switchedOutlines": layers.iter().filter(|l| !l.visibility_conditions().is_empty() && matches!(l.content,Content::Rectangle{width,..} if width>0.))
+        .map(|l|serde_json::json!({"activeOn":l.visibility_conditions().first().map(|v|v.1),
+        "paint":l.omitted_channels().into_iter().filter(|s|["color","overlay","stroke","tritone","fill","opacity"].iter().any(|t|s.contains(t))).collect::<Vec<_>>(),
+        "publishedMid":l.midtone().and_then(|(src,_,_)|comp.controls.iter().position(|(_,t)|(t.composition,t.layer)==(src.0,src.1)&&t.channel==Channel::FillSource{effect:src.2,parameter:src.3})),
+        "publishedEdge":l.stroke_source().and_then(|src|comp.controls.iter().position(|(_,t)|(t.composition,t.layer)==(src.0,src.1)&&t.channel==Channel::FillSource{effect:src.2,parameter:src.3})),
+        "sameInk":l.midtone().is_some_and(|(id,_,_)|Some(id)==l.stroke_source()),"mid":l.midtone().is_some(),"overlay":l.overlay_source().is_some(),"fill":l.fill_source().is_some(),"stroke":l.stroke_source().is_some()})).collect::<Vec<_>>(),
     "pathBlendModes":layers.iter().filter(|l|l.vector_gradient().is_some()).filter_map(|l|l.vector_blend()).collect::<Vec<_>>(),
     "gridLayers":layers.iter().filter(|l|l.grid().is_some()).count(),
     "shapePreviews":layers.iter().filter(|l|l.omitted_channels().contains(&"vector_base_geometry")).count(),
     "characterAnimators":layers.iter().map(|l|l.character_tracks().len()).sum::<usize>(),
     "authoredGradients":layers.iter().filter(|l|!l.vector_alpha_stops().is_empty()).count(),
+    "linkedGradientMidtones":layers.iter().filter(|l|!l.midtone_weights().is_empty()).count(),
     "vectorGradients":layers.iter().filter(|l|l.vector_gradient().is_some()).count(),
     "radialLayers":layers.iter().filter(|l|l.solid_radial().is_some()).count(),
     "glowLayers":layers.iter().filter(|l|l.glow().is_some()).count(),
+    "strokeSources":layers.iter().filter(|l|l.stroke_source().is_some()).count(),
     "fillSources":layers.iter().filter(|l|l.fill_source().is_some()).count(),
     "fillBindings":comp.controls.values().filter(|t|matches!(t.channel,Channel::FillSource{..})).count(),
     "channels":omissions,
@@ -606,6 +623,7 @@ fn palette(layers: &[Layer]) -> Option<[[f32; 4]; 2]> {
 
 fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<[[f32; 4]; 2]>) -> Option<EffectInstance> {
     let blend = input.vector_blend();
+    let weights = input.midtone_weights().to_vec();
     let stored_path = input.omitted_channels().contains(&"gradient_stored_path");
     let alpha = input.vector_alpha_stops().to_vec();
     let known = input.vector_gradient_opacity_known();
@@ -627,6 +645,9 @@ fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<
     }
     if !(2..=64).contains(&stops.len()) {
         return None;
+    }
+    if !weights.is_empty() && weights.len() == stops.len() {
+        set(&mut plate, "fc_path_mid_weights", V::Text(serde_json::to_string(&weights).ok()?));
     }
     if !alpha.is_empty() {
         // Matching counts can reuse swatch alpha, even with distinct positions.
@@ -988,11 +1009,17 @@ pub(super) fn partial_text(
             let follows_text = hints.contains(&"vector_rect_preview")
                 && (hints.contains(&"vector_rect_measured") || input.matte_omissions().contains(&"matte_nested_ink_bounds"));
             let mid = input.midtone().and_then(|(src, c, w)| Some((lookup(src)?, c, w)));
+            let stroke = input.stroke_source().and_then(lookup);
             let overlay = input.overlay_source().and_then(lookup);
             let links = input.ramp_sources().map(|s| s.and_then(lookup));
             if let Some(mut plate) = build_plate(input, clock, duration, colors) {
                 if follows_text {
                     set(&mut plate, "fc_text_group_decoration", V::Bool(true));
+                }
+                if let Some(id) = stroke
+                    && plate.params.get("stroke").is_some_and(|p| p.value == V::Bool(true))
+                {
+                    set(&mut plate, "fc_stroke_link", V::Text(id));
                 }
                 link_ramp(&mut plate, links);
                 link_plate_colors(&mut plate, mid, overlay);
@@ -1387,10 +1414,114 @@ fn bind_opacity_switches(template: &mut GraphicsTemplate, source: &Template) -> 
     Some(switched)
 }
 
+// Approximate an unlinked alternate plate only when both switch states
+// repeat a midtone on sibling outlines. Prefer a unique named main/highlight pair.
+fn alternate_plate(template: &mut GraphicsTemplate, source: &Template) -> bool {
+    let mut changed = false;
+    for item in &source.items {
+        if !matches!(item.role, Role::Editable { default: DefaultValue::Checkbox(_), .. }) {
+            continue;
+        }
+        let key = format!("fc_requires_{}", item.id);
+        let mut palette = std::collections::BTreeSet::new();
+        let mut seen = [0; 2];
+        let mut free = Vec::new();
+        for (i, l) in template.layers.iter().enumerate() {
+            let p = &l.params;
+            let Some(V::Bool(on)) = p.get(&key).map(|p| &p.value) else {
+                continue;
+            };
+            if !p.contains_key("fc_vector_outline") || p.get("stroke").is_none_or(|p| p.value != V::Bool(true)) {
+                continue;
+            }
+            if let Some(V::Text(mid)) = p.get("fc_mid_link").map(|p| &p.value) {
+                let edge = p.get("fc_stroke_link").and_then(|p| match &p.value {
+                    V::Text(id) => Some(id.clone()),
+                    _ => None,
+                });
+                palette.insert((mid.clone(), edge));
+                seen[usize::from(*on)] += 1;
+            } else if !p.contains_key("fc_path_stops")
+                && !super::super::COLOR_LINKS.iter().any(|(k, _)| p.contains_key(*k))
+                && p.keys().filter(|k| k.starts_with("fc_requires_")).count() == 1
+                && ["fill_color", "stroke_color"].iter().all(|k| p.get(*k).and_then(|v| v.value.as_color()).is_some_and(|c| c[3] == 1.))
+            {
+                free.push(i);
+            }
+        }
+        let [i] = free.as_slice() else {
+            continue;
+        };
+        if seen.iter().any(|n| *n < 2) {
+            continue;
+        }
+        let mut choices = Vec::new();
+        for (mid, stroke) in &palette {
+            let Some(base) = source.items.iter().find(|v| v.id == *mid) else {
+                continue;
+            };
+            let name = base.label.to_ascii_lowercase();
+            if let Some(suffix) = name.strip_prefix("main ").or_else(|| name.strip_prefix("highlight "))
+                && suffix.ends_with(" color")
+            {
+                let highlight = name.starts_with("highlight ");
+                let target = if highlight { format!("main {suffix}") } else { format!("highlight {suffix}") };
+                for peer in source.items.iter().filter(|v| !v.hidden && v.label.eq_ignore_ascii_case(&target)) {
+                    choices.push(if highlight { (peer.id.clone(), mid.clone()) } else { (mid.clone(), peer.id.clone()) });
+                }
+            } else if palette.len() == 1
+                && let Some(id) = stroke
+                && id != mid
+            {
+                choices.push((mid.clone(), id.clone()));
+            }
+        }
+        choices.sort();
+        choices.dedup();
+        if choices.len() != 1 {
+            continue;
+        }
+        let (mid, edge) = choices.remove(0);
+        let color = |id: &str| {
+            source.items.iter().find(|c| c.id == id && !c.hidden).and_then(|c| match c.role {
+                Role::Editable { default: DefaultValue::Rgba(v), .. } => Some(v.map(|x| x as f32)),
+                _ => None,
+            })
+        };
+        let (Some(fill), Some(stroke)) = (color(&mid), color(&edge)) else {
+            continue;
+        };
+        let l = &mut template.layers[*i];
+        set(l, "fc_fill_link", V::Text(mid));
+        set(l, "fill_color", V::Color(fill));
+        set(l, "fc_stroke_link", V::Text(edge));
+        set(l, "stroke_color", V::Color(stroke));
+        changed = true;
+    }
+    changed
+}
+
 fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_preview: bool) -> Option<(bool, Vec<String>)> {
     let mut path_warnings = Vec::new();
     if bind_opacity_switches(template, source)? {
         path_warnings.push("Binary layer visibility follows the published checkbox. Other uses of the same switch may differ.".into());
+    }
+    for (i, l) in template.layers.iter().filter(|l| l.params.contains_key("fc_shadow_preview")).enumerate() {
+        let uid = layer_uid(l);
+        if i == 0 {
+            path_warnings.push("Text shadow previews may differ where styles and effects overlap.".into());
+        }
+        if !template.controls.iter().any(|c| c.layer == uid && c.param == "shadow_opacity") {
+            template.controls.push(TemplateControl {
+                id: format!("filmcraft.shadow.{uid}"),
+                name: format!("Text {} · Shadow opacity (%)", i + 1),
+                layer: uid,
+                param: "shadow_opacity".into(),
+                kind: ControlKind::Slider,
+                min: Some(0.),
+                max: Some(100.),
+            });
+        }
     }
     let source_glow = bind_glow_preview(template);
 
@@ -1399,6 +1530,9 @@ fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_pre
     path_controls(template, &mut path_warnings);
     // Publish one color field per controller after generating the fallback
     // controls. Otherwise a second alias can overwrite edits on reapply.
+    if alternate_plate(template, source) {
+        path_warnings.push("Alternate outline colors are estimated from sibling midtone and stroke controls.".into());
+    }
     bind_fills(source, template);
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {
         let uid = layer_uid(layer);

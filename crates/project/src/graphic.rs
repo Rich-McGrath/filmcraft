@@ -246,6 +246,16 @@ fn path_gradient(e: &EffectInstance, t: Tick) -> Option<VectorGradient> {
     }
     stops.first_mut()?.1 = cc(e, "gradient_start", t);
     stops.last_mut()?.1 = cc(e, "gradient_end", t);
+    let weights = match e.params.get("fc_path_mid_weights").map(|p| &p.value) {
+        Some(ParamValue::Text(s)) if s.len() <= 2048 && e.params.contains_key("fc_mid_link") => {
+            let weights: Vec<f32> = serde_json::from_str(s).ok()?;
+            if weights.len() != stops.len() || weights.iter().any(|w| !(0.0..=1.0).contains(w)) {
+                return None;
+            }
+            Some((weights, cc(e, "fc_mid_original", t), cc(e, "fc_mid_color", t)))
+        }
+        _ => None,
+    };
     let standalone = e.params.contains_key("fc_path_alpha_value_0");
     let mut alpha_stops = Vec::with_capacity(stops.len());
     let count = stops.len();
@@ -255,6 +265,15 @@ fn path_gradient(e: &EffectInstance, t: Tick) -> Option<VectorGradient> {
             && let Some(value) = e.params.get(&format!("fc_path_color_{i}"))
         {
             *c = value.value_at(t).as_color()?;
+        }
+        // Apply the linked palette delta after evaluating the user's stop
+        // edits. Alpha uses its own curve and must not track palette color.
+        if let Some((weights, old, new)) = &weights
+            && old != new
+        {
+            for j in 0..3 {
+                c[j] = (c[j] + weights[i] * (new[j] - old[j])).clamp(0., 1.);
+            }
         }
         if c.iter().any(|v| !v.is_finite()) {
             return None;
@@ -834,4 +853,29 @@ mod tests {
         assert_eq!(at(50), "A");
         assert_eq!(at(150), "B");
     }
+}
+
+#[test]
+fn tritone_gradient_preserves_alpha_and_stop_edits() {
+    use crate::{Param, ParamValue as V};
+    let mut e = new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(20., 20.), vec![]);
+    for (k, v) in [
+        ("fc_path_stops", V::Text("[[0,[0,0,0,1]],[0.5,[1,0,0,1]],[1,[1,1,1,1]]]".into())),
+        ("fc_path_from", V::Vec2(Vec2::new(0., 0.))),
+        ("fc_path_to", V::Vec2(Vec2::new(20., 0.))),
+        ("gradient_start", V::Color([0., 0., 0., 0.])),
+        ("gradient_end", V::Color([1.; 4])),
+        ("fc_path_color_1", V::Color([1., 0., 0.25, 0.75])),
+        ("fc_mid_original", V::Color([1., 0., 0., 1.])),
+        ("fc_mid_color", V::Color([0., 1., 0., 0.])),
+        ("fc_mid_link", V::Text("test".into())),
+        ("fc_path_mid_weights", V::Text("[0,1,0]".into())),
+    ] {
+        e.params.insert(k.into(), Param::new(v));
+    }
+    let gradient = path_gradient(&e, Tick::ZERO).unwrap();
+    assert_eq!(gradient.stops[1].1, [0., 1., 0.25, 0.75]);
+    assert_eq!(gradient.alpha_stops, [(0., 0.), (0.5, 0.75), (1., 1.)]);
+    e.params.insert("fc_path_mid_weights".into(), Param::new(V::Text("[1]".into())));
+    assert!(path_gradient(&e, Tick::ZERO).is_none());
 }

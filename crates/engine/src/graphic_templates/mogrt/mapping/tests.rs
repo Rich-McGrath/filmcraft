@@ -558,3 +558,49 @@ fn estimated_switch_requires_case_projection_and_keeps_source_text() {
     assert_eq!(g.template.layers[0].params["caps"].value, V::Choice(1));
     assert!(g.template.controls.iter().any(|c| c.id == "published.switch" && c.param == "caps"));
 }
+
+#[test]
+fn alternate_plate_rejects_ambiguous_siblings() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    let (mut g, _) = titles(&source, "test", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    let mut item = source.items.iter().find(|i| !i.hidden).unwrap().clone();
+    source.items.clear();
+    for (name, default) in
+        [("alt", DefaultValue::Checkbox(true)), ("mid", DefaultValue::Rgba([0., 0., 1., 1.])), ("edge", DefaultValue::Rgba([1., 0., 0., 1.]))]
+    {
+        item.id = name.into();
+        item.role = Role::Editable { default, font: None };
+        source.items.push(item.clone());
+    }
+    let mut plate = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(10., 10.), Vec::new());
+    for k in ["stroke", "fc_vector_outline"] {
+        set(&mut plate, k, V::Bool(true));
+    }
+    for k in ["stroke_color", "fill_color"] {
+        set(&mut plate, k, V::Color([1.; 4]));
+    }
+    set(&mut plate, "fc_requires_alt", V::Bool(false));
+    g.template.layers = vec![plate.clone(); 2];
+    set(&mut plate, "fc_mid_link", V::Text("mid".into()));
+    set(&mut plate, "fc_stroke_link", V::Text("edge".into()));
+    for on in [true, true, false, false] {
+        set(&mut plate, "fc_requires_alt", V::Bool(on));
+        g.template.layers.push(plate.clone());
+    }
+    assert!(!alternate_plate(&mut g.template, &source));
+    g.template.layers.remove(0);
+    let mut named = g.template.clone();
+    for l in &mut named.layers {
+        l.params.remove("fc_stroke_link");
+    }
+    let mut controls = source.clone();
+    controls.items[1].label = "Highlight Emblem Color".into();
+    controls.items[2].label = "Main Emblem Color".into();
+    assert!(alternate_plate(&mut named, &controls));
+    assert_eq!(named.layers[0].params["fill_color"].value, V::Color([1., 0., 0., 1.]));
+    assert_eq!(named.layers[0].params["stroke_color"].value, V::Color([0., 0., 1., 1.]));
+    assert!(alternate_plate(&mut g.template, &source));
+    assert_eq!(g.template.layers[0].params["fill_color"].value, V::Color([0., 0., 1., 1.]));
+    assert!(!alternate_plate(&mut g.template, &source));
+}
