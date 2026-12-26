@@ -769,7 +769,7 @@ fn raster_cache() -> &'static Cache {
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None))
+    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None))
 }
 
 fn cached(
@@ -779,11 +779,14 @@ fn cached(
     ch: usize,
     masks: &[native_mask::Sample],
     glow: Option<Glow>,
-    (blend, encoded_over, overlay): (Blend, bool, Option<Overlay>),
+    (blend, encoded_over, overlay, style): (Blend, bool, Option<Overlay>, Option<TextRamp>),
 ) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     blend.index().hash(&mut hs);
     encoded_over.hash(&mut hs);
+    if let Some(g) = &style {
+        format!("{g:?}").hash(&mut hs);
+    }
     overlay.map(|o| (o.mode.index(), o.color.map(f32::to_bits))).hash(&mut hs);
     masks.hash(&mut hs);
     if let Some(g) = glow {
@@ -804,6 +807,9 @@ fn cached(
     let r = raster_masked(spec, m, cw, ch, masks, glow).map(|mut r| {
         r.blend = blend;
         r.encoded_over = encoded_over;
+        if let Some(g) = style {
+            g.apply(&mut r, m, layer_local_bounds(spec));
+        }
         if let Some(overlay) = overlay {
             overlay.apply(&mut r.img);
         }
@@ -1029,6 +1035,36 @@ pub(crate) fn plan_graphic(
     frames::frame(&tight_rasters(item, mt, canvas, m, w, h), w, h)
 }
 
+/// Within one document revision, compare the sampled parameters and
+/// complete mask geometry before sharing a prepared title picture.
+pub fn unchanged_package_frame(item: &TrackItem, from: Tick, to: Tick, canvas: (u32, u32)) -> bool {
+    let a = graphic_time(item, item.effect_time_at(from)).0;
+    let b = graphic_time(item, item.effect_time_at(to)).0;
+    for e in &item.effects {
+        if !filmcraft_project::graphic::is_layer(e) {
+            if e.is_animated() || !matches!(e.effect.as_str(), "motion" | "opacity" | "time_remap") {
+                return false;
+            }
+            continue;
+        }
+        if e.params.iter().any(|(key, p)| key != "fc_native_mask_time" && p.is_animated() && p.value_at(a) != p.value_at(b)) {
+            return false;
+        }
+        if e.params.contains_key("fc_native_mask") {
+            let Some(spec) = eval_layer(e, a, canvas) else {
+                return false;
+            };
+            let Some(first) = native_mask::at(e, a, &spec) else {
+                return false;
+            };
+            if native_mask::at(e, b, &spec).as_ref() != Some(&first) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
     let t = graphic_time(item, mt).0;
     item_layer_specs(item, mt, canvas).iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h)).collect()
@@ -1076,8 +1112,156 @@ impl Overlay {
     }
 }
 
+#[derive(Debug)]
+struct TextRamp {
+    mode: Blend,
+    offset: [f32; 2],
+    kind: f32,
+    stops: Vec<(f32, [f32; 4])>,
+    angle: f32,
+    scale: f32,
+    amount: f32,
+}
+impl TextRamp {
+    fn read(effect: &EffectInstance, t: Tick) -> Option<Self> {
+        let filmcraft_project::ParamValue::Text(data) = &effect.params.get("fc_gradient_style")?.value else {
+            return None;
+        };
+        let amount = effect.params.get("fc_gradient_amount")?.value_at(t).as_f64()? as f32 / 100.;
+        if data.len() > 16384 || !(0.0..=1.).contains(&amount) || amount == 0. {
+            return None;
+        }
+        let (stops, [angle, scale, mode, x, y, kind]): (Vec<(f32, [f32; 4])>, [f32; 6]) = serde_json::from_str(data).ok()?;
+        let mode = match mode {
+            1. => Blend::Normal,
+            5. => Blend::Multiply,
+            11. => Blend::Screen,
+            13. => Blend::LinearDodge,
+            16. => Blend::Overlay,
+            17. => Blend::SoftLight,
+            18. => Blend::HardLight,
+            29. => Blend::Color,
+            _ => return None,
+        };
+        if !matches!(kind, 1. | 2. | 4.) || !(x.abs() <= 1000. && y.abs() <= 1000.) {
+            return None;
+        }
+        if !(2..=64).contains(&stops.len())
+            || stops.windows(2).any(|p| p[0].0 >= p[1].0)
+            || !angle.is_finite()
+            || !(1.0..=1000.).contains(&scale)
+            || stops.iter().any(|(p, c)| !(0.0..=1.).contains(p) || c.iter().any(|x| !(0.0..=1.).contains(x)))
+        {
+            return None;
+        }
+        Some(Self { stops, angle, scale, amount, mode, offset: [x, y], kind })
+    }
+    fn apply(&self, r: &mut LayerRaster, m: &Xform, [l, t, right, b]: [f32; 4]) {
+        let Some(inv) = invert_xform(m) else { return };
+        let (dy, dx) = (-self.angle).to_radians().sin_cos();
+        let span = ((right - l) * dx.abs() + (b - t) * dy.abs()) * self.scale / 100.;
+        if span < 0.001 {
+            return;
+        }
+        let table = Transfer::shared();
+        r.img.px.par_chunks_mut(r.img.w * 4).enumerate().for_each(|(y, row)| {
+            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if p[3] <= 0. {
+                    continue;
+                }
+                let (u, v) = apply(&inv, r.x as f32 + x as f32 + 0.5, r.y as f32 + y as f32 + 0.5);
+                let u = u - (l + right) * 0.5 - self.offset[0] * (right - l) / 100.;
+                let v = v - (t + b) * 0.5 - self.offset[1] * (b - t) / 100.;
+                let d = (u * dx + v * dy) / span;
+                let z = match self.kind {
+                    2. => u.hypot(v) * 2. / span,
+                    4. => d.abs() * 2.,
+                    _ => 0.5 + d,
+                };
+                let (a, b, k) = stop_interval(&self.stops, z);
+                let f = |i: usize| a[i] + (b[i] - a[i]) * k;
+                let amount = self.amount * f(3);
+                let base = std::array::from_fn(|i| Transfer::sample(&table.encode, (p[i] / p[3]).clamp(0., 1.)));
+                let rgb = [f(0), f(1), f(2)];
+                let mixed = if self.mode == Blend::Normal { rgb } else { crate::blend::blend_rgb(self.mode, base, rgb) };
+                for i in 0..3 {
+                    p[i] = p[3] * Transfer::sample(&table.decode, (base[i] + (mixed[i] - base[i]) * amount).clamp(0., 1.));
+                }
+            }
+        });
+    }
+}
+// Shift the evaluated glyphs, leaving the source text and layout bindings editable.
+fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option<LayerSpec> {
+    if !effect.params.contains_key("fc_char_0_0") {
+        return None;
+    }
+    let LayerContent::Text(text) = &spec.content else { return None };
+    if text.text.len() > 16384 {
+        return None;
+    }
+    let mut chars: Vec<_> = text.text.chars().collect();
+    let n = chars.len();
+    let mut alpha = vec![1.; n];
+    if n == 0 {
+        return None;
+    }
+    for i in 0..4 {
+        let field = |j: usize| effect.params.get(&format!("fc_char_{i}_{j}"))?.value_at(t).as_f64().filter(|v| v.abs() <= 65535.);
+        let Some(offset) = field(0) else { break };
+        let opacity = field(6).unwrap_or(100.) / 100.;
+        let (start, end, shift, amount) = (field(1)?, field(2)?, field(3)?, field(4)?);
+        let a = (start.min(end) + shift) * n as f64 / 100.;
+        let b = (start.max(end) + shift) * n as f64 / 100.;
+        let mut order: Vec<_> = (0..n).collect();
+        if let Some(seed) = field(5) {
+            let mut state = seed as i64 as u64;
+            for k in (1..n).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                order.swap(k, (state >> 32) as usize % (k + 1));
+            }
+        }
+        for (index, ch) in chars.iter_mut().enumerate() {
+            let slot = order[index] as f64;
+            let weight = ((slot + 1.).min(b) - slot.max(a)).clamp(0., 1.);
+            alpha[index] *= (1. + (opacity - 1.) * weight * amount / 100.).clamp(0., 1.) as f32;
+            let delta = (weight * amount * offset / 100.).round() as i64;
+            if ch.is_ascii_alphanumeric() {
+                let (lo, count) = if ch.is_ascii_digit() {
+                    (48, 10)
+                } else if ch.is_ascii_uppercase() {
+                    (65, 26)
+                } else {
+                    (97, 26)
+                };
+                *ch = (lo + (*ch as i64 - lo + delta).rem_euclid(count)) as u8 as char;
+            }
+        }
+    }
+    let mut out = spec.clone();
+    let LayerContent::Text(s) = &mut out.content else { return None };
+    s.text = chars.into_iter().collect();
+    if alpha.iter().all(|&v| v == alpha[0]) {
+        out.transform.opacity *= alpha[0];
+    } else if let Some(base) = out.appearance.fill
+        && s.runs.is_empty()
+        && n <= 512
+    {
+        for ((at, ch), v) in s.text.char_indices().zip(alpha) {
+            if v == 1. {
+                continue;
+            }
+            let mut color = base;
+            color[3] *= v;
+            s.runs.push((at..at + ch.len_utf8(), filmcraft_project::graphic_design::CharStyle { fill: Some(color), ..Default::default() }));
+        }
+    }
+    Some(out)
+}
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
     let masks = native_mask::at(effect, t, spec)?;
+    let animated = character_frame(effect, t, spec);
+    let spec = animated.as_ref().unwrap_or(spec);
     let blend = match effect.params.get("fc_vector_blend").map(|p| &p.value) {
         Some(filmcraft_project::ParamValue::Text(id)) => match id.as_str() {
             "add" => Blend::LinearDodge,
@@ -1090,7 +1274,15 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
         _ => Blend::Normal,
     };
     let encoded = matches!(effect.params.get("fc_encoded_over").map(|p| &p.value), Some(filmcraft_project::ParamValue::Bool(true)));
-    cached(spec, &xform(&m.then_apply(&layer_matrix(spec))), w, h, &masks, Glow::read(effect, t), (blend, encoded, Overlay::read(effect, t)))
+    cached(
+        spec,
+        &xform(&m.then_apply(&layer_matrix(spec))),
+        w,
+        h,
+        &masks,
+        Glow::read(effect, t),
+        (blend, encoded, Overlay::read(effect, t), TextRamp::read(effect, t)),
+    )
 }
 
 fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {

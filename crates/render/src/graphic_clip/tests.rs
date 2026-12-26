@@ -687,6 +687,19 @@ fn closed_shape_path_strokes_the_contour_instead_of_its_carrier() {
 }
 
 #[test]
+fn adjacent_hold_reuse_checks_mask_and_layer_animation() {
+    let layer = masked_shape(serde_json::json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-40,-20)},{"tick":100,"vertices":mask_rect(20,40)}]}]));
+    let mut item = graphic_item(vec![layer]);
+    let same = |item: &TrackItem, a, b| unchanged_package_frame(item, Tick(a), Tick(b), (160, 120));
+    assert!(!same(&item, 0, 100));
+    assert!(same(&item, 100, 200));
+    let p = item.effects.last_mut().unwrap().params.get_mut("fill_color").unwrap();
+    p.put_keyframe(Tick(100), ParamValue::Color([1., 0., 0., 1.]));
+    p.put_keyframe(Tick(200), ParamValue::Color([0., 1., 0., 1.]));
+    assert!(!same(&item, 100, 200));
+}
+
+#[test]
 fn native_mask_animates_on_cpu_and_gpu_plans_without_stale_frames() {
     use filmcraft_frame::PixelData;
     use serde_json::json;
@@ -832,4 +845,37 @@ fn grid_uses_local_anchor_and_never_fills_the_carrier_on_invalid_spacing() {
     assert_eq!(img.get(4, 15)[3], 0.);
     set(&mut shape, "fc_grid_cell", ParamValue::Vec2(Vec2::new(0., 10.)));
     assert_eq!(render(&shape).get(14, 15)[3], 0.);
+}
+
+#[test]
+fn gradient_overlay_respects_offset_and_preserves_alpha() {
+    let mut layer = filmcraft_project::graphic::new_text_layer("Test", Vec2::new(0., 0.), 60.);
+    let data = serde_json::json!([[[0, [1, 0, 0, 1]], [1, [0, 0, 1, 1]]], [0, 100, 1, 25, 0, 1]]);
+    layer.params.insert("fc_gradient_style".into(), filmcraft_project::Param::new(ParamValue::Text(data.to_string())));
+    layer.params.insert("fc_gradient_amount".into(), filmcraft_project::Param::new(ParamValue::Float(100.)));
+    let mut r = super::LayerRaster { x: 0, y: 0, img: Image::new(4, 1), encoded_over: false, blend: crate::blend::Blend::Normal };
+    r.img.px.fill(0.5);
+    super::TextRamp::read(&layer, Tick::ZERO).unwrap().apply(&mut r, &super::xform(&Affine::IDENTITY), [0., 0., 4., 1.]);
+    assert!(r.img.px[0] > 0.49 && r.img.px[2] < 0.01);
+    assert!(r.img.px[14] > r.img.px[12]);
+    assert!(r.img.px.as_chunks::<4>().0.iter().all(|p| p[3] == 0.5));
+    set(&mut layer, "fc_gradient_amount", ParamValue::Float(0.));
+    assert!(super::TextRamp::read(&layer, Tick::ZERO).is_none());
+}
+
+#[test]
+fn offset_preserves_edited_text_and_spaces() {
+    let mut e = filmcraft_project::graphic::new_text_layer("ABCDEF 1234", Vec2::new(0., 0.), 60.);
+    for (j, v) in [5., 0., 100., 0., 100.].into_iter().enumerate() {
+        e.params.insert(format!("fc_char_0_{j}"), filmcraft_project::Param::new(ParamValue::Float(v)));
+    }
+    let sample = |e: &EffectInstance| {
+        let spec = super::graphic_specs(std::slice::from_ref(e), Tick::ZERO, (1920, 1080)).remove(0);
+        let filmcraft_project::graphic::LayerContent::Text(s) = super::character_frame(e, Tick::ZERO, &spec).unwrap().content else { unreachable!() };
+        s.text
+    };
+    assert_eq!(sample(&e), "FGHIJK 6789");
+    set(&mut e, "text", ParamValue::Text("EDIT ME".into()));
+    assert_eq!(sample(&e), "JINY RJ");
+    assert_eq!(e.params["text"].value, ParamValue::Text("EDIT ME".into()));
 }

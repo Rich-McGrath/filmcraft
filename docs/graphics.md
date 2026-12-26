@@ -649,6 +649,23 @@ the ramp toward Gradient End. The ramp turns with the layer.
 as a solid; the rest of the text keeps the ramp. A singular layer transform falls back to the
 solid fill colour.
 
+## Native MOGRT previews
+
+Partial imports can animate the edited text with up to four character offset or opacity
+animators per layer. Supported selectors use percentage ranges. Offsets wrap within
+ASCII uppercase, lowercase and digit ranges. Random order is deterministic in FilmCraft
+and can differ from the source. Per-character opacity needs a plain fill and up to 512
+characters when the selected opacity varies across the text.
+
+For supported static linear, reflected and radial Gradient Overlay styles, use **Gradient overlay (%)** to
+adjust the layer overlay. At zero the underlying fill is visible. FilmCraft estimates
+the gradient across the raster bounds. Effects and typography can change these bounds.
+Unsupported style settings and animated stop records can leave the overlay absent.
+
+Preview preparation can reuse adjacent frames on graphic-only timelines in memory.
+Reuse requires unchanged sampled parameters and mask geometry. Clip boundaries,
+transitions, rolls, captions and standard effects disable this shortcut.
+
 ## Not yet
 
 Mask-with-text, per-layer blend modes, Bézier curves in the pen tool (paths are polygons), media

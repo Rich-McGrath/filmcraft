@@ -5,7 +5,7 @@ use filmcraft_project::ParamValue;
 use filmcraft_text::Path;
 use serde::Deserialize;
 
-#[derive(Clone, Copy, Deserialize, Hash)]
+#[derive(Clone, Copy, Deserialize, Hash, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     Add,
@@ -39,6 +39,7 @@ fn opaque() -> f32 {
     1.
 }
 
+#[derive(PartialEq)]
 pub(super) struct Sample {
     pub(super) outline: bool,
     mode: Mode,
@@ -137,13 +138,35 @@ fn fit_text(track: &Track, sample: &mut Sample, bounds: [f32; 4]) {
     }
 }
 
+// A clip's mask JSON stays fixed while scrubbing. Share the parsed tracks
+// across comparisons and raster workers. Verify the full string on lookup.
+fn tracks(json: &str) -> Option<std::sync::Arc<Vec<Track>>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Store = std::collections::VecDeque<(String, Arc<Vec<Track>>)>;
+    static CACHE: OnceLock<Mutex<Store>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((_, v)) = cache.lock().ok()?.iter().find(|(s, _)| s == json) {
+        return Some(v.clone());
+    }
+    let data: Vec<Track> = serde_json::from_str(json).ok()?;
+    if !(1..=16).contains(&data.len()) {
+        return None;
+    }
+    let data = Arc::new(data);
+    let mut c = cache.lock().ok()?;
+    while c.len() >= 64 || c.iter().map(|(s, _)| s.len()).sum::<usize>() + json.len() > 4 << 20 {
+        c.pop_front()?;
+    }
+    c.push_back((json.to_owned(), data.clone()));
+    Some(data)
+}
 pub(super) fn at(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec) -> Option<Vec<Sample>> {
     let Some(p) = layer.params.get("fc_native_mask") else { return Some(Vec::new()) };
     let ParamValue::Text(json) = &p.value else { return None };
     if json.len() > 1 << 20 {
         return None;
     }
-    let tracks: Vec<Track> = serde_json::from_str(json).ok()?;
+    let tracks = tracks(json)?;
     if !(1..=16).contains(&tracks.len()) {
         return None;
     }
