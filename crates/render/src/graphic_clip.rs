@@ -584,7 +584,13 @@ fn shape_geometry<'a>(sh: &ShapeProps, m: &Xform, masks: &'a [native_mask::Sampl
 
 // Integrate a periodic strip over one device pixel in layer coordinates.
 // The intersection of two lines is painted once even with translucent ink.
-fn grid_sampler(grid: &filmcraft_project::graphic::GridPaint, inv: Xform, lb: [f32; 4], origin: (i32, i32)) -> impl Fn(usize, usize) -> f32 + Sync + use<> {
+fn grid_sampler(
+    grid: &filmcraft_project::graphic::GridPaint,
+    inv: Xform,
+    lb: [f32; 4],
+    origin: (i32, i32),
+    size: (usize, usize),
+) -> impl Fn(usize, usize) -> f32 + Sync + use<> {
     let line = |axis: usize| {
         let period = grid.cell[axis];
         let width = grid.border.min(period);
@@ -603,7 +609,16 @@ fn grid_sampler(grid: &filmcraft_project::graphic::GridPaint, inv: Xform, lb: [f
         }
     };
     let (horizontal, vertical) = (line(1), line(0));
-    move |x, y| {
+    // Unrotated grids need only one integration per row and column.
+    let strips = (inv[1] == 0. && inv[2] == 0. && size.0.max(size.1) <= 65536).then(|| {
+        let cols = (0..size.0).map(|x| 1. - vertical(apply(&inv, origin.0 as f32 + x as f32 + 0.5, 0.).0)).collect::<Vec<_>>();
+        let rows = (0..size.1).map(|y| 1. - horizontal(apply(&inv, 0., origin.1 as f32 + y as f32 + 0.5).1)).collect::<Vec<_>>();
+        (cols, rows)
+    });
+    move |x: usize, y: usize| {
+        if let Some((cols, rows)) = &strips {
+            return 1. - rows[y] * cols[x];
+        }
         let (u, v) = apply(&inv, origin.0 as f32 + x as f32 + 0.5, origin.1 as f32 + y as f32 + 0.5);
         1. - (1. - horizontal(v)) * (1. - vertical(u))
     }
@@ -707,7 +722,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     let mut under = None;
     let mut cover = layer_cover(text.as_deref(), shape.as_ref(), m, (x0, y0), (w, h));
     if let Some(grid) = &ap.grid {
-        let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0));
+        let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
         if let (Some(alpha), Some(color)) = (&clip, ap.fill)
             && shape.is_some()
             && ap.strokes.is_empty()
@@ -927,13 +942,27 @@ fn compose_rows(img: &mut Image, layers: &[Arc<LayerRaster>], dx: i32, dy: i32, 
 fn composite_row(row: &mut [f32], r: &LayerRaster, sy: usize, rx: i32, xs: std::ops::Range<i32>) {
     let encoded = r.encoded_over.then(Transfer::shared);
     let multiply = (r.blend == Blend::Multiply).then(Transfer::shared);
-    for x in xs {
-        let si = (sy * r.img.w + (x - rx) as usize) * 4;
-        let s = &r.img.px[si..si + 4];
+    // Clip the scanline once so the inner loop does not need two range
+    // checks per pixel, even when an animated panel extends off screen.
+    let first = (sy * r.img.w + (xs.start - rx) as usize) * 4;
+    let source = r.img.px[first..first + xs.len() * 4].as_chunks::<4>().0;
+    let destination = row[xs.start as usize * 4..xs.end as usize * 4].as_chunks_mut::<4>().0;
+    if r.blend == Blend::Normal && encoded.is_none() {
+        for (s, d) in source.iter().zip(destination) {
+            if s[3] <= 0. {
+                continue;
+            }
+            let k = 1. - s[3];
+            for c in 0..4 {
+                d[c] = s[c] + d[c] * k;
+            }
+        }
+        return;
+    }
+    for (s, d) in source.iter().zip(destination) {
         if s[3] <= 0.0 {
             continue;
         }
-        let d = &mut row[x as usize * 4..x as usize * 4 + 4];
         if (s[3] < 1. || r.blend != Blend::Normal) && encoded.is_some_and(|t| t.encoded_over(d, s, r.blend)) {
             continue;
         }
@@ -1472,6 +1501,11 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
     Some(out)
 }
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
+    // Visibility and opacity are already evaluated by the group layout.
+    // Skip mask decoding, shaping and cache work for hidden passes.
+    if !spec.enabled || spec.transform.opacity <= 0. {
+        return None;
+    }
     let panel = panel::Panel::read(effect, t);
     // The estimated wipe replaces the projected text matte during the
     // opening. Intersecting both would hide the incoming glyphs twice.
@@ -1483,6 +1517,7 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
     } else {
         native_mask::at(effect, t, spec)?
     };
+    let panel = panel.or_else(|| panel::Panel::rail(effect, t, spec, &masks, w, h));
     let animated = character_frame(effect, t, spec);
     let spec = animated.as_ref().unwrap_or(spec);
     let blend = match effect.params.get("fc_vector_blend").map(|p| &p.value) {

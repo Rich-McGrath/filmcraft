@@ -8,6 +8,7 @@ use filmcraft_project::{
 #[derive(Clone, Copy, Hash)]
 pub(super) enum Panel {
     Face,
+    Rail,
     End,
     Reveal(u16),
     Light(u16, u8),
@@ -55,6 +56,20 @@ impl Panel {
             Some(Self::Shade(channel, std::array::from_fn(|i| (linear[i] / scale).to_bits())))
         }
     }
+    // Only extend small square faces in the upper foreground. Larger
+    // blocks already carry their own perspective geometry.
+    pub(super) fn rail(e: &EffectInstance, t: Tick, s: &LayerSpec, masks: &[native_mask::Sample], w: usize, h: usize) -> Option<Self> {
+        if !active(e, t) || !matches!(s.content, LayerContent::Shape(_)) || h == 0 {
+            return None;
+        }
+        let [x, y, r, b] = outline(s, &xform(&layer_matrix(s)), masks);
+        let side = (r - x) / h as f32;
+        ((0.035..0.062).contains(&side)
+            && ((r - x) - (b - y)).abs() < 0.1 * (r - x)
+            && (0.63..0.86).contains(&(x / w as f32))
+            && (0.16..0.43).contains(&(y / h as f32)))
+        .then_some(Self::Rail)
+    }
     pub(super) fn paint(self, r: &mut LayerRaster, spec: &LayerSpec, m: &Xform, masks: &[native_mask::Sample]) {
         if let Self::Shade(channel, tint) = self {
             // Recolor only a residual, saturated dark shade after overlays.
@@ -73,6 +88,10 @@ impl Panel {
         let [x, y, right, b] = outline(spec, m, masks);
         let (w, h) = (right - x, b - y);
         if w < 1. || h < 1. {
+            return;
+        }
+        if matches!(self, Self::Rail) {
+            extrude(r, [x, y, w, h]);
             return;
         }
         if let Self::Reveal(visible) = self {
@@ -127,6 +146,48 @@ impl Panel {
             }
         }
     }
+}
+
+// Project the cap's sampled paint onto two receding faces. Work in
+// premultiplied color and keep the original antialiased cap in front.
+fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
+    let (left, top) = (x - r.x as f32, y - r.y as f32);
+    let (cx, cy) = ((left + w * 0.5) as usize, (top + h * 0.5) as usize);
+    if cx >= r.img.w || cy >= r.img.h || w > 256. || h > 256. {
+        return;
+    }
+    let ink = r.img.px.as_chunks::<4>().0[cy * r.img.w + cx];
+    if ink[3] <= 0. || ink[2] < ink[0] || ink[2] < 0.2 * ink[3] {
+        return;
+    }
+    let len = (w * 12.).ceil() as usize;
+    if (r.img.w + len).saturating_mul(r.img.h + len) > 4 << 20 {
+        return;
+    }
+    let mut img = super::Image::new(r.img.w + len, r.img.h + len);
+    for (j, row) in img.px.chunks_exact_mut(img.w * 4).enumerate() {
+        let dy = j as f32 + 0.5 - top;
+        if dy < 0. {
+            continue;
+        }
+        let start = (left + dy - h - 1.).max(0.) as usize;
+        let end = ((left + dy + w + 1.) as usize).min(img.w);
+        if start >= end {
+            continue;
+        }
+        for (k, p) in row.as_chunks_mut::<4>().0[start..end].iter_mut().enumerate() {
+            let dx = (start + k) as f32 + 0.5 - left;
+            let depth = (dx - w).max(dy - h);
+            if depth <= 0. || dx < 0. {
+                continue;
+            }
+            let a = (0.5 + (dy + w - dx).min(dx + h - dy)).clamp(0., 1.);
+            let shade = if dx - w > dy - h { 0.77 } else { 0.38 };
+            *p = [ink[0] * shade * a, ink[1] * shade * a, ink[2] * shade * a, ink[3] * a];
+        }
+    }
+    super::composite_raster(&mut img, r, -r.x, -r.y);
+    r.img = img;
 }
 
 fn palette(effects: &[EffectInstance], t: Tick) -> Option<[[f32; 4]; 2]> {
@@ -261,6 +322,23 @@ fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, open:
     tr.opacity *= smooth(open * 8.) as f32;
 }
 
+// A perspective rail is made of an axis-aligned end and two diagonal
+// faces. Translate the entire family along its vanishing axis, keeping
+// the authored paint order so the foreground can still cross the trim.
+fn rail_offset([l, y, r, b]: [f32; 4], canvas: (u32, u32), clock: f64) -> f64 {
+    let (width, h) = (f64::from(canvas.0), f64::from(canvas.1));
+    let (x, top, w, dy) = (f64::from(l) - width * 0.5, f64::from(y), f64::from(r - l), f64::from(b - y));
+    if h <= 0. || w <= 0. || dy <= 0. {
+        return 0.;
+    }
+    let cap = (0.03..0.125).contains(&(w / h)) && (w - dy).abs() < w * 0.12;
+    let side = w.max(dy) > h * 0.15 && (w - dy).abs() < h * 0.15;
+    if (cap || side) && (0.14..0.66).contains(&(x / h)) && (-0.1..0.67).contains(&(top / h)) && (-0.37..0.34).contains(&((x - top) / h)) {
+        return h * (0.118 - 0.024 * smooth((clock - 50.) / 40.));
+    }
+    0.
+}
+
 pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
     let Some(face) = effects.iter().find(|e| e.params.contains_key("fc_badge_face") && active(e, t)) else {
         return;
@@ -272,6 +350,13 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
     let layers = || effects.iter().filter(|e| is_layer(e));
     let alternate = layers().zip(specs.iter()).any(|(e, s)| s.enabled && matches!(Panel::read(e, t), Some(Panel::Face)));
     let colors = palette(effects, t);
+    let move_rail = |s: &mut LayerSpec, bounds| {
+        if !alternate && let Some(clock) = value("fc_badge_clock") {
+            let shift = rail_offset(bounds, canvas, clock);
+            s.transform.position.x += shift;
+            s.transform.position.y += shift;
+        }
+    };
     let leading = specs
         .iter()
         .enumerate()
@@ -343,6 +428,8 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             continue;
         }
         if !e.params.contains_key("fc_vector_outline") {
+            let bounds = bbox_of(&xform(&layer_matrix(s)), layer_local_bounds(s), 0.);
+            move_rail(s, bounds);
             if !e.params.contains_key("fc_fill_link") {
                 backdrop(s, colors, light);
             }
@@ -372,8 +459,11 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
                 if face.params.contains_key("fc_badge_clock") {
                     s.transform.position.x += height * 0.08;
                 }
-            } else if !e.params.contains_key("fc_fill_link") && !e.params.contains_key("fc_mid_link") {
-                backdrop(s, colors, light);
+            } else {
+                move_rail(s, rect);
+                if !e.params.contains_key("fc_fill_link") && !e.params.contains_key("fc_mid_link") {
+                    backdrop(s, colors, light);
+                }
             }
         }
     }
@@ -445,4 +535,29 @@ fn title_gate_tracks_speed_and_can_be_disabled() {
     assert!((0.1..0.25).contains(&title_progress(10., 30.)));
     assert_eq!(title_progress(20., 30.), 1.);
     assert_eq!(title_progress(5., 15.), title_progress(10., 30.));
+}
+
+#[test]
+fn foreground_faces_stay_together_and_clear_the_background() {
+    let offset = |b| rail_offset(b, (1600, 900), 50.);
+    let cap = offset([1100., 350., 1190., 440.]);
+    assert!(cap > 0.);
+    assert_eq!(cap, offset([1190., 350., 1570., 820.]));
+    assert_eq!(offset([0., 0., 1600., 900.]), 0.);
+    assert_eq!(offset([350., 320., 1250., 580.]), 0.);
+}
+
+#[test]
+fn projected_faces_touch_and_keep_the_cap_color() {
+    let mut r = LayerRaster { x: 10, y: 20, img: super::Image::new(4, 4), blend: super::Blend::Normal, encoded_over: false };
+    for pixel in r.img.px.as_chunks_mut::<4>().0 {
+        *pixel = [0.2, 0.3, 0.5, 1.];
+    }
+    extrude(&mut r, [10., 20., 4., 4.]);
+    let at = |x: usize, y: usize| r.img.px.as_chunks::<4>().0[y * r.img.w + x];
+    assert_eq!(at(3, 3), [0.2, 0.3, 0.5, 1.]);
+    assert_eq!(at(4, 3)[3], 1.);
+    assert_eq!(at(3, 4)[3], 1.);
+    assert!(at(4, 3)[2] > at(3, 4)[2]);
+    assert_eq!(at(10, 2)[3], 0.);
 }
