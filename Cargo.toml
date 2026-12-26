@@ -147,6 +147,11 @@ debug = false
 opt-level = 1
 debug = "line-tables-only"
 
+# Interactive graphics preview spends most of its preparation time
+# in the software compositor, including masks, gradients and text.
+[profile.dev.package.filmcraft-render]
+opt-level = 3
+
 # Codec hot loops: debug-build tests (RFC/oracle vectors) are minutes slower below opt-level 3.
 [profile.dev.package.filmcraft-dng]
 opt-level = 3

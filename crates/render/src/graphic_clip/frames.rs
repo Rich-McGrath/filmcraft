@@ -79,6 +79,45 @@ impl Reuse {
     }
 }
 
+// Cache only a proven stationary prefix, keeping layer order and float
+// precision intact. Weak identities prevent recycling keys after eviction.
+struct Backdrop {
+    layers: Vec<Weak<LayerRaster>>,
+    bounds: [i32; 4],
+    pixels: Arc<Vec<f32>>,
+}
+
+fn backdrop(layers: &[Arc<LayerRaster>], count: usize, bounds: [i32; 4]) -> Option<(Image, i32, i32)> {
+    static LAST: OnceLock<Mutex<Option<Backdrop>>> = OnceLock::new();
+    let [x, y, right, bottom] = bounds;
+    let (w, h) = ((right - x) as usize, (bottom - y) as usize);
+    if !(3..=128).contains(&count) || count >= layers.len() || w * h > 1920 * 1080 || w * h < 256 * 256 {
+        return None;
+    }
+    let cache = LAST.get_or_init(Default::default);
+    let hit = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|b| b.bounds == bounds && b.layers.len() == count && b.layers.iter().zip(layers).all(|(old, r)| std::ptr::eq(old.as_ptr(), Arc::as_ptr(r))))
+        .map(|b| b.pixels.clone());
+    let region = [0, 0, w as i32, h as i32];
+    let mut img = if let Some(pixels) = hit {
+        Image { w, h, px: (*pixels).clone() }
+    } else {
+        let mut img = Image::new(w, h);
+        if img.px.is_empty() {
+            return None;
+        }
+        compose_rows(&mut img, &layers[..count], -x, -y, region);
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Backdrop { layers: layers[..count].iter().map(Arc::downgrade).collect(), bounds, pixels: Arc::new(img.px.clone()) });
+        img
+    };
+    compose_rows(&mut img, &layers[count..], -x, -y, region);
+    Some((img, x, y))
+}
+
 const MAX_BYTES: usize = 192 << 20;
 const MAX_ENTRIES: usize = 48;
 
@@ -90,7 +129,7 @@ pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<O
     let cache = CACHE.get_or_init(Default::default);
     let size = (w, h);
     let bounds = tight_bounds(layers, w, h)?;
-    let reuse = {
+    let (reuse, prefix) = {
         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = entries.iter().position(|entry| entry.matches(layers, size)) {
             let hit = entries.remove(i)?;
@@ -98,11 +137,15 @@ pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<O
             entries.push_front(hit);
             return Some(out);
         }
-        entries.iter().find_map(|e| e.reuse(layers, size, bounds))
+        let prefix = entries
+            .iter()
+            .find(|e| e.size == size)
+            .map_or(0, |e| e.layers.iter().zip(layers).take_while(|((a, _), b)| std::ptr::eq(a.as_ptr(), Arc::as_ptr(b))).count());
+        (entries.iter().find_map(|e| e.reuse(layers, size, bounds)), prefix)
     };
     let (img, x, y) = match reuse {
         Some(previous) => previous.compose(layers, bounds),
-        None => compose_tight(layers, w, h)?,
+        None => backdrop(layers, prefix, bounds).or_else(|| compose_tight(layers, w, h))?,
     };
     let bytes = img.px.capacity().saturating_mul(size_of::<f32>());
     let output = (Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px)), x, y);
@@ -126,6 +169,18 @@ pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<O
 mod tests {
     use super::*;
     use filmcraft_frame::PixelData;
+    #[test]
+    fn cached_backdrop_preserves_blends_and_rejects_changed_layers() {
+        use crate::blend::Blend;
+        let make = |x, blend| Arc::new(LayerRaster { x, y: 0, blend, encoded_over: true, img: Image::filled(256, 256, [0.24, 0.17, 0.11, 0.55]) });
+        let mut layers = [make(0, Blend::Normal), make(4, Blend::Multiply), make(8, Blend::Screen), make(30, Blend::Normal)];
+        for i in [3, 3, 1] {
+            layers[i] = make(-3, Blend::Multiply);
+            let cached = backdrop(&layers, 3, [0, 0, 256, 256]).unwrap();
+            let reference = compose_tight(&layers, 256, 256).unwrap();
+            assert!(cached.0.px == reference.0.px);
+        }
+    }
     #[test]
     fn dirty_region_matches_full_composition_after_motion_and_eviction() {
         use crate::blend::Blend;

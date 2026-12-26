@@ -28,6 +28,7 @@ mod embedded;
 mod group;
 mod native_glow;
 mod native_mask;
+mod panel;
 mod raster_cache;
 pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
 use native_glow::Glow;
@@ -819,9 +820,10 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None))
+    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None, None))
 }
 
+type PaintPass = (Blend, bool, Option<Overlay>, Option<TextRamp>, Option<panel::Panel>);
 fn cached(
     spec: &LayerSpec,
     m: &Xform,
@@ -829,11 +831,12 @@ fn cached(
     ch: usize,
     masks: &[native_mask::Sample],
     glow: Option<Glow>,
-    (blend, encoded_over, overlay, style): (Blend, bool, Option<Overlay>, Option<TextRamp>),
+    (blend, encoded_over, overlay, style, panel): PaintPass,
 ) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     blend.index().hash(&mut hs);
     encoded_over.hash(&mut hs);
+    panel.hash(&mut hs);
     if let Some(g) = &style {
         format!("{g:?}").hash(&mut hs);
     }
@@ -851,8 +854,8 @@ fn cached(
     // Two stacked UHD graphics can evict the first layer of the
     // current frame before the next worker can reuse it. Give large
     // preview profiles room for the active layers of both clips.
-    let budget = if (cw >= 3840 || ch >= 2160) && option_env!("FILMCRAFT_STACK_CACHE_MIB").and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| n >= 4096) {
-        1024usize << 20
+    let budget = if (cw >= 1920 && ch >= 1080) && option_env!("FILMCRAFT_STACK_CACHE_MIB").and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| n >= 4096) {
+        if cw >= 3840 || ch >= 2160 { 1024usize << 20 } else { 768usize << 20 }
     } else {
         384usize << 20
     };
@@ -870,6 +873,9 @@ fn cached(
         }
         if let Some(overlay) = overlay {
             overlay.apply(&mut r.img);
+        }
+        if let Some(panel) = panel {
+            panel.paint(&mut r, spec, m, masks);
         }
         Some(Arc::new(r))
     })
@@ -1434,7 +1440,7 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
         h,
         &masks,
         Glow::read(effect, t),
-        (blend, encoded, Overlay::read(effect, t), TextRamp::read(effect, t)),
+        (blend, encoded, Overlay::read(effect, t), TextRamp::read(effect, t), panel::Panel::read(effect, t)),
     )
 }
 
