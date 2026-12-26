@@ -166,8 +166,13 @@ fn tracks(json: &str) -> Option<std::sync::Arc<Vec<Track>>> {
     }
     let data = Arc::new(data);
     let mut c = cache.lock().ok()?;
+    // Multiple frame workers can finish decoding the same cold track.
+    // Admit only one copy so these races cannot evict other active masks.
+    if let Some((_, existing)) = c.iter().find(|(s, _)| s == json) {
+        return Some(existing.clone());
+    }
     let mib = if option_env!("FILMCRAFT_STACK_CACHE_MIB").and_then(|s| s.parse::<usize>().ok()).is_some_and(|n| n >= 4096) { 16 } else { 4 };
-    while c.len() >= 64 || c.iter().map(|(s, _)| s.len()).sum::<usize>() + json.len() > mib << 20 {
+    while c.len() >= 16 * mib || c.iter().map(|(s, _)| s.len()).sum::<usize>() + json.len() > mib << 20 {
         c.pop_front()?;
     }
     c.push_back((json.to_owned(), data.clone()));

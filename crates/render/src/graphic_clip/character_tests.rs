@@ -65,3 +65,25 @@ fn fitted_scramble_centers_surviving_ink_and_keeps_source_editable() {
     assert!(delta.x.hypot(delta.y) < 0.1);
     assert_eq!(e.params["text"].value, ParamValue::Text("ABCD".into()));
 }
+
+#[test]
+fn fitted_substitutions_keep_cell_centers_and_total_advance() {
+    let (_, spec) = selector("WIWI", 0., 100., 100.);
+    let LayerContent::Text(source) = spec.content else { unreachable!() };
+    let mut shifted = source.clone();
+    shifted.text = "IWIW".into();
+    let before = text_layout(&source);
+    let mut plain = shifted.clone();
+    plain.runs = (0..4).map(|i| (i..i + 1, Default::default())).collect();
+    let natural = text_layout(&plain);
+    hold_character_cells(&source, &mut shifted, 4, true);
+    let after = text_layout(&shifted);
+    let displacement = |i| {
+        let width = natural.caret(i + 1).0 - natural.caret(i).0;
+        after.caret(i).0 + width * 0.5 - (before.caret(i).0 + before.caret(i + 1).0) * 0.5
+    };
+    for i in 1..4 {
+        assert!((displacement(i) - displacement(0)).abs() < 0.1);
+    }
+    assert!((before.caret(4).0 - after.caret(4).0).abs() < 0.1);
+}

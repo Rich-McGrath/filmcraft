@@ -159,6 +159,31 @@ fn lookahead(width: u32) -> i64 {
     if width == 1920 { 4 } else { 2 }
 }
 
+fn plan_window(frames: &crate::frames::FrameServer, start: FrameKey, end: i64, width: u32, hd: bool) -> (i64, usize, usize, [bool; 12]) {
+    if hd {
+        let (slots, ready) = frames.hd_stack_window(start);
+        (end, slots, frames.workers().clamp(6, 10), ready)
+    } else {
+        let n = lookahead(width);
+        (end.min(start.frame.saturating_add(n)), n as usize, n as usize, [false; 12])
+    }
+}
+
+// Count completed plans toward cache pressure but not worker occupancy.
+// A held frame shares a texture and consumes neither. Keep the scan bounded
+// even for long holds and submit missing frames in presentation order.
+fn pending_frames(start: i64, end: i64, slots: usize, workers: usize, ready: [bool; 12], mut needed: impl FnMut(i64) -> bool) -> impl Iterator<Item = i64> {
+    ready
+        .into_iter()
+        .enumerate()
+        .map(move |(offset, cached)| (start.saturating_add(offset as i64), cached))
+        .take_while(move |&(f, _)| f < end)
+        .filter(move |&(f, _)| needed(f))
+        .take(slots)
+        .filter_map(|(f, cached)| (!cached).then_some(f))
+        .take(workers)
+}
+
 fn wake_waiting_preview(ctx: &egui::Context, hd: bool) {
     if hd {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -460,13 +485,15 @@ impl FilmcraftApp {
             // occupy almost the entire normal plan cache.
             // Fill the native frame pool during HD preparation. Keep the
             // per-repaint submission limit and the disk queue unchanged.
-            let ahead = if hd_preroll { self.frames.hd_stack_ahead(next) } else { lookahead(w) };
             // The in-memory path appends held views directly.
             // Once the next plan is in hand its worker slot can already be
             // refilled, before submitting the GPU composition.
             let start = next.frame + i64::from(hd_preroll && plan.is_some());
-            let upcoming = start..(start + ahead).min(end);
-            for f in upcoming.filter(|&f| c.request_plan(preroll, first.frame, f, || held_title_frame(&self.session.project, q, f))) {
+            let (limit, slots, workers, ready) = plan_window(&self.frames, FrameKey { frame: start, ..next }, end, w, hd_preroll);
+            let upcoming = pending_frames(start, limit, slots, workers, ready, |f| {
+                c.request_plan(preroll, first.frame, f, || held_title_frame(&self.session.project, q, f))
+            });
+            for f in upcoming {
                 self.frames.request(FrameKey { frame: f, ..next }, rate.tick_of(f), 1.0, &self.session.project, 1);
             }
             c.preparing = preroll;
@@ -589,6 +616,17 @@ impl FilmcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hd_refills_behind_out_of_order_plans_without_overbooking_memory() {
+        let mut ready = [false; 12];
+        ready[1] = true;
+        ready[3] = true;
+        let pending = |slots, workers, end| pending_frames(10, end, slots, workers, ready, |f| f != 12).collect::<Vec<_>>();
+        assert_eq!(pending(8, 4, 99), [10, 14, 15, 16]);
+        assert_eq!(pending(4, 4, 99), [10, 14]);
+        assert_eq!(pending(8, 4, 14), [10]);
+        assert_eq!(pending(12, 8, 99).len(), 8);
+    }
     #[test]
     fn hd_batches_are_bounded_and_other_playback_keeps_one_submission() {
         use std::time::Duration;

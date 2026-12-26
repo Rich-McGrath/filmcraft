@@ -1550,6 +1550,7 @@ fn mark_badge(template: &mut GraphicsTemplate, source: &Template, key: &str) {
                 set(l, "fc_badge_open", V::Float(30.));
             }
             if l.params.contains_key("fc_gradient_radius") {
+                l.params.insert("fc_light_clock".into(), clock.clone());
                 set(l, "fc_badge_light", V::Float(100.));
             }
         }
@@ -1564,6 +1565,15 @@ fn mark_badge(template: &mut GraphicsTemplate, source: &Template, key: &str) {
                 set(l, "fc_panel_base", V::Color(c.map(|v| v as f32)));
                 set(l, "fc_panel_param", V::Text((*param).into()));
                 break;
+            }
+        }
+        // Link unassigned painted panels to the swatch for the optional
+        // shade estimate, without overriding any authored fill controls.
+        for l in &mut template.layers {
+            if l.params.contains_key("fc_vector_outline") && !l.params.contains_key("fc_fill_link") && !l.params.contains_key("fc_badge_end") {
+                set(l, "fc_shade_link", V::Text(item.id.clone()));
+                set(l, "fc_shade_color", V::Color(c.map(|v| v as f32)));
+                set(l, "fc_shade_base", V::Color(c.map(|v| v as f32)));
             }
         }
     }

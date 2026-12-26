@@ -890,14 +890,22 @@ impl FrameServer {
     fn worker_limit(cpus: usize, stack_mib: u64) -> usize {
         // Frame jobs also use Rayon internally. Leave most logical CPUs
         // available for those parallel passes and the playback UI.
-        if cpus >= 20 && stack_mib >= 4096 { 8 } else { cpus.clamp(2, 6) }
+        if cpus >= 24 && stack_mib >= 6144 {
+            10
+        } else if cpus >= 20 && stack_mib >= 4096 {
+            8
+        } else {
+            cpus.clamp(2, 6)
+        }
     }
 
-    pub(crate) fn hd_stack_ahead(&self, key: FrameKey) -> i64 {
-        // Retain the six-frame queue on smaller systems. Scale up only
-        // when nearby plans leave space for the playhead and a finisher.
-        let requested = self.workers().clamp(6, 8) as i64;
-        self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).playback_ahead(key, requested)
+    /// Snapshot nearby completed HD plans and the number of distinct plans
+    /// that fit. Do not hold the cache lock while sampling title animation.
+    pub(crate) fn hd_stack_window(&self, start: FrameKey) -> (usize, [bool; 12]) {
+        let plans = self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = std::array::from_fn(|i| plans.map.contains_key(&FrameKey { frame: start.frame.saturating_add(i as i64), ..start }));
+        let slots = plans.playback_ahead(start, 12) as usize;
+        (slots, ready)
     }
 
     pub fn set_context(&self, ctx: &egui::Context) {
@@ -2616,7 +2624,8 @@ mod plan_budget_tests {
         assert_eq!(FrameServer::worker_limit(16, 7680), 6);
         assert_eq!(FrameServer::worker_limit(24, 2048), 6);
         assert_eq!(FrameServer::worker_limit(24, 4096), 8);
-        assert_eq!(FrameServer::worker_limit(96, 7680), 8);
+        assert_eq!(FrameServer::worker_limit(24, 6144), 10);
+        assert_eq!(FrameServer::worker_limit(96, 7680), 10);
         assert_eq!(PlanCache::fit_ahead(8, 1920 * 1080 * 24), 8);
         assert_eq!(PlanCache::fit_ahead(8, 1920 * 1080 * 24 * 3), 5);
     }
