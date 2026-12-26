@@ -633,6 +633,38 @@ fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<
     Some(plate)
 }
 
+fn artwork_controls(template: &mut GraphicsTemplate, rect_preview: bool, path_warnings: &mut Vec<String>) {
+    if rect_preview {
+        path_warnings.push("Some rectangle decorations use stored values. Their placement, opacity and timing may differ.".into());
+    }
+    grid_controls(template);
+    for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_vector_outline") && !l.params.contains_key("fc_path_stops")).enumerate() {
+        let uid = layer_uid(layer);
+        for (param, label) in [("fill_color", "Fill"), ("stroke_color", "Stroke"), ("fc_style_color", "Overlay")] {
+            if !layer.params.contains_key(param)
+                || (param == "stroke_color" && layer.params.get("stroke").is_none_or(|p| p.value != V::Bool(true)))
+                || (param == "fill_color" && layer.params[param].value.as_color().is_none_or(|c| c[3] == 0.))
+            {
+                continue;
+            }
+            template.controls.push(TemplateControl {
+                id: format!("filmcraft.contour.{uid}.{param}"),
+                name: format!("Contour {} · {label} color", i + 1),
+                kind: ControlKind::Color,
+                layer: uid,
+                param: param.into(),
+                min: None,
+                max: None,
+            });
+        }
+    }
+    if template.layers.iter().any(|l| l.params.contains_key("fc_grid_cell")) {
+        path_warnings.push(
+            "Grid preview shows the lines alone. Stored settings can replace unresolved formulas. Additional effects and source blending may be absent.".into(),
+        );
+    }
+}
+
 fn grid_controls(template: &mut GraphicsTemplate) {
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_grid_cell")).enumerate() {
         let uid = layer_uid(layer);
@@ -805,6 +837,7 @@ pub(super) fn partial_text(
 ) -> Option<(NativeGraphic, usize)> {
     let (mut graphic, _) = styled_text(source, styles, id, duration, canvas).or_else(|| titles(source, id, duration, canvas))?;
     let approximate = comp.layers.iter().any(|l| !l.masks.is_empty() && l.matte_omissions().contains(&"approximate_matte_bounds"));
+    let rect_preview = comp.layers.iter().any(|l| l.omitted_channels().contains(&"vector_rect_approximate"));
     let vector = comp.layers.iter().any(|l| l.omitted_channels().contains(&"vector_plate"));
     let sampled = comp.layers.iter().any(|l| l.projected_channels().iter().any(|x| x.starts_with("projected_")));
     let missing_matte = comp.layers.iter().any(|l| l.omitted_matte());
@@ -913,7 +946,7 @@ pub(super) fn partial_text(
     bind_fills(source, template);
     let source_glow = bind_glow_preview(template);
     let mut path_warnings = Vec::new();
-    grid_controls(template);
+    artwork_controls(template, rect_preview, &mut path_warnings);
     shape_preview(template, &mut path_warnings);
     path_controls(template, &mut path_warnings);
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {

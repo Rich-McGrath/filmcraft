@@ -257,6 +257,9 @@ pub(super) fn separate_instances(t: &mut GraphicsTemplate) -> Option<()> {
     if t.layers.iter().any(|l| l.effect != graphic::TEXT_LAYER) {
         let mut text = t.clone();
         text.layers.retain(|l| l.effect == graphic::TEXT_LAYER);
+        // Shape controls would point to absent layers in this temporary
+        // layout view. Leave the original bindings on the full template.
+        text.controls.retain(|c| text.layers.iter().any(|l| layer_uid(l) == c.layer));
         text.validate().ok()?;
         separate_instances(&mut text)?;
         for (layer, adjusted) in t.layers.iter_mut().filter(|l| l.effect == graphic::TEXT_LAYER).zip(text.layers) {
@@ -662,7 +665,20 @@ mod tests {
         }
         t.layers.push(t.layers[0].clone());
         filmcraft_project::gtemplate::ensure_uids(&mut t.layers);
+        let mut decorated = t.clone();
+        decorated.layers.push(graphic::new_shape_layer(0, filmcraft_geom::Vec2::new(10., 10.), filmcraft_geom::Vec2::new(20., 20.), vec![]));
+        filmcraft_project::gtemplate::ensure_uids(&mut decorated.layers);
+        let mut swatch = decorated.controls[0].clone();
+        swatch.layer = filmcraft_project::gtemplate::layer_uid(decorated.layers.last().unwrap());
+        swatch.kind = filmcraft_project::gtemplate::ControlKind::Color;
+        swatch.id = "contour".into();
+        swatch.param = "fill_color".into();
+        decorated.controls.push(swatch);
+        separate_instances(&mut decorated).unwrap();
+        decorated.validate().unwrap();
+        assert_eq!(decorated.controls.last().unwrap().id, "contour");
         separate_instances(&mut t).unwrap();
+        assert_eq!(decorated.layers[0].params["position"].value, t.layers[0].params["position"].value);
         let specs = graphic_specs(&t.layers, Tick::ZERO, (800, 400));
         assert!(layer_bounds(&specs[0])[3] < layer_bounds(&specs[1])[1]);
         assert_eq!(specs[0].transform.position, specs[2].transform.position);

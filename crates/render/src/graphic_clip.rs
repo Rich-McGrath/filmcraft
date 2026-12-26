@@ -817,17 +817,24 @@ fn cached(
     });
     let mut c = raster_cache().lock().unwrap_or_else(|e| e.into_inner());
     // Bound retained pixels too. A single UHD RGBA-f32 image can use 127 MiB.
-    const BUDGET: usize = 384 << 20;
+    // Two stacked UHD graphics can evict the first layer of the
+    // current frame before the next worker can reuse it. Give large
+    // preview profiles room for the active layers of both clips.
+    let budget = if (cw >= 3840 || ch >= 2160) && option_env!("FILMCRAFT_STACK_CACHE_MIB").and_then(|s| s.parse::<u32>().ok()).is_some_and(|n| n >= 4096) {
+        1024usize << 20
+    } else {
+        384usize << 20
+    };
     let cost = |v: &Option<Arc<LayerRaster>>| v.as_ref().map_or(0, |v| v.img.px.capacity().saturating_mul(size_of::<f32>()));
     let incoming = cost(&r);
-    if incoming > BUDGET {
+    if incoming > budget {
         return r;
     }
     if let Some(hit) = c.get(&key) {
         return hit.1.clone();
     }
     let mut used = c.values().map(|v| cost(&v.1)).sum::<usize>();
-    while c.len() >= 96 || used + incoming > BUDGET {
+    while c.len() >= 96 || used + incoming > budget {
         let Some(k) = c.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| *k) else { break };
         if let Some((_, old)) = c.remove(&k) {
             used -= cost(&old);
@@ -1191,6 +1198,40 @@ impl TextRamp {
         });
     }
 }
+// Keep each substituted glyph in the edited source character's cell.
+// Measuring the substituted string as one run per character matches the
+// way the output will be shaped after adding tracking overrides.
+fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: usize) {
+    if count > 128 || original.vertical || original.box_width > 0. || !original.runs.is_empty() || original.size < 0.1 || original.text == shifted.text {
+        return;
+    }
+    let before = text_layout(original);
+    let [a] = before.lines.as_slice() else { return };
+    if a.carets.len() != count + 1 || a.runs.iter().any(|(_, rtl)| *rtl) {
+        return;
+    }
+    let mut tmp = shifted.clone();
+    let mut prior = tmp.runs.into_iter().peekable();
+    tmp.runs = tmp
+        .text
+        .char_indices()
+        .map(|(i, c)| prior.next_if(|(range, _)| range.start == i).unwrap_or_else(|| (i..i + c.len_utf8(), Default::default())))
+        .collect();
+    let after = text_layout(&tmp);
+    let [b] = after.lines.as_slice() else { return };
+    if b.carets.len() != count + 1 || b.runs.iter().any(|(_, rtl)| *rtl) {
+        return;
+    }
+    for (((_, style), src), dst) in tmp.runs.iter_mut().zip(a.carets.windows(2)).zip(b.carets.windows(2)) {
+        let delta = (src[1].1 - src[0].1) - (dst[1].1 - dst[0].1);
+        if !delta.is_finite() || delta.abs() > original.size * 3. {
+            return;
+        }
+        style.tracking = Some(original.tracking + delta * 1000. / original.size);
+    }
+    shifted.runs = tmp.runs;
+}
+
 // Shift the evaluated glyphs, leaving the source text and layout bindings editable.
 fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option<LayerSpec> {
     if !effect.params.contains_key("fc_char_0_0") {
@@ -1202,6 +1243,7 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
     }
     let mut chars: Vec<_> = text.text.chars().collect();
     let n = chars.len();
+    let mut substitutions = false;
     let mut alpha = vec![1.; n];
     if n == 0 {
         return None;
@@ -1210,6 +1252,8 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
         let field = |j: usize| effect.params.get(&format!("fc_char_{i}_{j}"))?.value_at(t).as_f64().filter(|v| v.abs() <= 65535.);
         let Some(offset) = field(0) else { break };
         let opacity = field(6).unwrap_or(100.) / 100.;
+        let unrestricted = field(7) == Some(2.);
+        let smooth = field(8).unwrap_or(100.).clamp(0., 100.) / 100.;
         let (start, end, shift, amount) = (field(1)?, field(2)?, field(3)?, field(4)?);
         let a = (start.min(end) + shift) * n as f64 / 100.;
         let b = (start.max(end) + shift) * n as f64 / 100.;
@@ -1223,10 +1267,23 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
         }
         for (index, ch) in chars.iter_mut().enumerate() {
             let slot = order[index] as f64;
-            let weight = ((slot + 1.).min(b) - slot.max(a)).clamp(0., 1.);
+            let coverage = ((slot + 1.).min(b) - slot.max(a)).clamp(0., 1.);
+            // A hard selector switches at a character's midpoint. At full
+            // smoothness partially selected glyphs carry fractional opacity.
+            let weight = if smooth == 0. { coverage.round() } else { ((coverage - 0.5) / smooth + 0.5).clamp(0., 1.) };
             alpha[index] *= (1. + (opacity - 1.) * weight * amount / 100.).clamp(0., 1.) as f32;
             let delta = (weight * amount * offset / 100.).round() as i64;
-            if ch.is_ascii_alphanumeric() {
+            if unrestricted && delta != 0 && !ch.is_control() && !ch.is_whitespace() {
+                substitutions = true;
+                // Animate the display string only. Suppress nonprinting
+                // substitutions so generated controls cannot break lines
+                // or change the direction of the surrounding text.
+                *ch = u32::try_from(*ch as i64 + delta)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|c| !c.is_control() && !matches!(*c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+                    .unwrap_or(' ');
+            } else if ch.is_ascii_alphanumeric() {
                 let (lo, count) = if ch.is_ascii_digit() {
                     (48, 10)
                 } else if ch.is_ascii_uppercase() {
@@ -1238,9 +1295,38 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
             }
         }
     }
+    // During scrambling, a missing glyph in the selected face leaves
+    // its cell empty. Keep normal fallback for user text, missing fonts
+    // and styled runs whose effective face can differ from the layer.
+    if substitutions && n <= 128 && text.runs.is_empty() && !text.font.is_empty() && text.caps == 0 {
+        use filmcraft_text::fonts;
+        fonts::PrivateFonts::layout(|| {
+            let resolved = fonts::resolve(&text.font, &text.style);
+            if !resolved.missing {
+                let face = fonts::face(resolved.face);
+                for (ch, src) in chars.iter_mut().zip(text.text.chars()) {
+                    if *ch != src && !ch.is_whitespace() && face.has_char(src) && !face.has_char(*ch) {
+                        *ch = ' ';
+                    }
+                }
+            }
+        });
+    }
     let mut out = spec.clone();
     let LayerContent::Text(s) = &mut out.content else { return None };
     s.text = chars.into_iter().collect();
+    // Character styles use UTF-8 byte ranges. A shifted glyph may now
+    // occupy a different number of bytes than the editable original.
+    if !s.runs.is_empty() && s.text != text.text {
+        let mut offsets = vec![0; text.text.len() + 1];
+        for ((src, _), (dst, _)) in text.text.char_indices().zip(s.text.char_indices()) {
+            offsets[src] = dst;
+        }
+        offsets[text.text.len()] = s.text.len();
+        for (range, _) in &mut s.runs {
+            *range = *offsets.get(range.start)?..*offsets.get(range.end)?;
+        }
+    }
     if alpha.iter().all(|&v| v == alpha[0]) {
         out.transform.opacity *= alpha[0];
     } else if let Some(base) = out.appearance.fill
@@ -1256,6 +1342,7 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
             s.runs.push((at..at + ch.len_utf8(), filmcraft_project::graphic_design::CharStyle { fill: Some(color), ..Default::default() }));
         }
     }
+    hold_character_cells(text, s, n);
     Some(out)
 }
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {

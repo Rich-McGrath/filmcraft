@@ -652,8 +652,11 @@ solid fill colour.
 ## Native MOGRT previews
 
 Partial imports can animate the edited text with up to four character offset or opacity
-animators per layer. Supported selectors use percentage ranges. Offsets wrap within
-ASCII uppercase, lowercase and digit ranges. Random order is deterministic in FilmCraft
+animators per layer. Supported selectors use percentage ranges and smoothness.
+The default offsets wrap within ASCII uppercase, lowercase and digit ranges.
+An alternate range can shift Unicode code points. Short, plain, single-line
+text uses the original character advances where possible. Unavailable substitutions
+may leave a gap while the original text stays editable. Random order is deterministic in FilmCraft
 and can differ from the source. Per-character opacity needs a plain fill and up to 512
 characters when the selected opacity varies across the text.
 
@@ -661,6 +664,14 @@ For supported static linear, reflected and radial Gradient Overlay styles, use *
 adjust the layer overlay. At zero the underlying fill is visible. FilmCraft estimates
 the gradient across the raster bounds. Effects and typography can change these bounds.
 Unsupported style settings and animated stop records can leave the overlay absent.
+
+A contour preview can show just the closed path, its fill, stroke and color overlay.
+Animation starting before the clip is sampled at its trim boundary. Bounds for
+long diagonal paths account for how far each shape extends across a frame.
+Stored rectangle positions and opacity can stand in for unavailable expressions.
+The grid preview draws the lines alone, with controls for position, cell size,
+line width and color. An unresolved blend, effect or controller can change the
+result. Partial geometry and color controls supplement the published controls.
 
 Preview preparation can reuse adjacent frames on graphic-only timelines in memory.
 Reuse requires unchanged sampled parameters and mask geometry. Clip boundaries,
