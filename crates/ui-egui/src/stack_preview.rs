@@ -458,7 +458,9 @@ impl FilmcraftApp {
             let plan = self.frames.get_plan(&next);
             // Feed the workers in order. Two eight-layer 4K plans already
             // occupy almost the entire normal plan cache.
-            let ahead = lookahead(w);
+            // Fill the native frame pool during HD preparation. Keep the
+            // per-repaint submission limit and the disk queue unchanged.
+            let ahead = if hd_preroll { 6 } else { lookahead(w) };
             // The in-memory path appends held views directly.
             // Once the next plan is in hand its worker slot can already be
             // refilled, before submitting the GPU composition.
