@@ -852,7 +852,7 @@ fn clipped_grid_matches_separate_paint_mask_and_opacity_passes() {
         *a = (i % 7) as f32 / 6.;
     }
     let grid = filmcraft_project::graphic::GridPaint { cell: [8.1, 5.3], border: 1.25, anchor: [-4.1, 1.7] };
-    let sample = grid_sampler(&grid, [0.6, -0.8, 0.8, 0.6, 0., 0.], [-10., -2., 30., 20.], (-1, 3));
+    let sample = grid_sampler(&grid, [0.6, -0.8, 0.8, 0.6, 0., 0.], [-10., -2., 30., 20.], (-1, 3), (41, 23));
     let color = [0.7, 0.4, 0.3, 0.57];
     let actual = paint_grid(&cover, &clip, color, 0.63, &sample);
     for (i, c) in cover.a.iter_mut().enumerate() {
@@ -997,4 +997,17 @@ fn offset_preserves_edited_text_and_spaces() {
     set(&mut e, "text", ParamValue::Text("EDIT ME".into()));
     assert_eq!(sample(&e), "JINY RJ");
     assert_eq!(e.params["text"].value, ParamValue::Text("EDIT ME".into()));
+}
+
+#[test]
+fn grid_strips_match_individual_samples() {
+    let grid = filmcraft_project::graphic::GridPaint { cell: [7.1, 4.3], border: 1.3, anchor: [-1., 4.] };
+    let sample = |dims| grid_sampler(&grid, [-0.6, 0., 0., 0.9, 2., 0.], [-8., -4., 10., 11.], (-3, 4), dims);
+    let fast = sample((31, 25));
+    let scalar = sample((65537, 25));
+    for y in 0..25 {
+        for x in 0..31 {
+            assert_eq!(fast(x, y), scalar(x, y));
+        }
+    }
 }

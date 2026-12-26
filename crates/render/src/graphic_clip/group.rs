@@ -4,6 +4,43 @@ use super::{EffectInstance, LayerContent, LayerSpec, Tick, Vec2};
 use filmcraft_project::ParamValue;
 mod corners;
 
+// The two lines share a block origin but have independent horizontal
+// anchors. Measure the primary ink only: registering color copies must
+// not move the title when a selector activates or CA is switched off.
+fn fitted_anchor(rows: &[(usize, usize, &EffectInstance)], specs: &[LayerSpec], original: bool) -> Option<[Vec2; 2]> {
+    let mut center = [None; 2];
+    let (mut top, mut bottom) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(index, row, layer) in rows {
+        if layer.params.contains_key("fc_pass_shift") {
+            continue;
+        }
+        let spec = specs.get(index)?;
+        let LayerContent::Text(text) = &spec.content else { return None };
+        if spec.transform.rotation != 0. || text.vertical || !text.runs.is_empty() || text.text.len() > 1024 {
+            return None;
+        }
+        let [l, y, r, b] = if original {
+            let ParamValue::Text(source) = &layer.params.get("fc_fitted_source")?.value else { return None };
+            if source.len() > 1024 {
+                return None;
+            }
+            let mut stored = spec.clone();
+            let LayerContent::Text(t) = &mut stored.content else { return None };
+            t.text.clone_from(source);
+            super::text_ink_bounds(&stored)?
+        } else {
+            super::text_ink_bounds(spec)?
+        };
+        if center.get_mut(row)?.replace((l + r) * 0.5).is_some() {
+            return None;
+        }
+        top = top.min(y);
+        bottom = bottom.max(b);
+    }
+    let mid = (top + bottom) * 0.5;
+    Some([Vec2::new(center[0]?, mid), Vec2::new(center[1]?, mid)])
+}
+
 // On edited two-line titles, apply the same common-width constraint at
 // evaluation time. Never rewrite position, size, masks or animation keys.
 // Measure using the original point sizes so manual size edits survive.
@@ -49,6 +86,7 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
     // A width-linked row follows the edited leader in either direction.
     // Do not shrink the leader before the published group scale applies.
     let follower = rows.iter().find(|(_, _, e)| e.params.contains_key("fc_width_follower")).map(|x| x.1);
+    let original_anchor = follower.and_then(|_| fitted_anchor(&rows, specs, true));
     let (wide, ratio) = if let Some(i) = follower {
         let k = widths[1 - i] / widths[i];
         if !(0.5..=2.).contains(&k) {
@@ -73,7 +111,7 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
     }
     if follower.is_some() {
         // Enlargement can bring the upper row into the lower row. Reserve
-        // a third of the smaller ink height and keep the lower baseline.
+        // a third of the smaller ink height before anchoring the block.
         let mut extent = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
         for &(i, row, _) in &rows {
             let [_, top, _, bottom] = super::text_ink_bounds(&specs[i])?;
@@ -84,10 +122,18 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
         let gap = (base - top).min(end - next) / 3.;
         let lift = base + gap - next;
         if top < next && lift > 0. && lift <= (base - top).max(end - next) {
-            for (i, row, _) in rows {
+            for &(i, row, _) in &rows {
                 if row == 0 {
                     specs[i].transform.position.y -= lift;
                 }
+            }
+        }
+        if let Some(before) = original_anchor
+            && let Some(after) = fitted_anchor(&rows, specs, false)
+        {
+            for (i, row, _) in rows {
+                let delta = before[row] - after[row];
+                specs[i].transform.position = specs[i].transform.position + delta;
             }
         }
     }
@@ -107,6 +153,36 @@ fn width_reflow_limits() {
     assert_eq!(shrink([400., 300.]), Some((0, 0.75)));
     assert!(shrink([100., 500.]).is_none());
     assert!(shrink([0., 0.]).is_none());
+}
+
+#[test]
+fn fitted_edit_keeps_block_origin_and_color_pass_offsets() {
+    use filmcraft_project::Param;
+    let mut effects = Vec::new();
+    for (row, dx) in [(0, 0.), (1, 0.), (0, 4.)] {
+        let mut e = filmcraft_project::graphic::new_text_layer(if row == 0 { "WID" } else { "WIDE" }, Vec2::new(320. + dx, 160. + row as f64 * 45.), 60.);
+        e.params.insert("fc_fitted_width".into(), Param::new(ParamValue::Bool(true)));
+        e.params.insert("fc_fitted_row".into(), Param::new(ParamValue::Choice(row)));
+        e.params.insert("fc_fitted_source".into(), Param::new(ParamValue::Text("WIDE".into())));
+        if row == 0 {
+            e.params.insert("fc_width_follower".into(), Param::new(ParamValue::Bool(true)));
+        }
+        if dx != 0. {
+            e.params.insert("fc_pass_shift".into(), Param::new(ParamValue::Vec2(Vec2::new(-0.005, 0.))));
+        }
+        effects.push(e);
+    }
+    let mut specs: Vec<_> = effects.iter().map(|e| filmcraft_project::graphic::eval_layer(e, Tick::ZERO, (800, 600)).unwrap()).collect();
+    let rows = [(0, 0, &effects[0]), (1, 1, &effects[1]), (2, 0, &effects[2])];
+    let original = fitted_anchor(&rows, &specs, true).unwrap();
+    refit(&effects, &mut specs).unwrap();
+    let edited = fitted_anchor(&rows, &specs, false).unwrap();
+    for i in 0..2 {
+        let d = original[i] - edited[i];
+        assert!(d.x.hypot(d.y) < 0.1);
+    }
+    let offset = specs[2].transform.position - specs[0].transform.position;
+    assert!((offset.x - 4.).abs() < 0.1 && offset.y.abs() < 0.1);
 }
 
 // A local width response modifies the animated scale about the authored
