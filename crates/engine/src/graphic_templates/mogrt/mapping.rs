@@ -124,6 +124,11 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
         set(&mut l, "fc_glow_gain", V::Float(gain));
         set(&mut l, "fc_glow_threshold", V::Float(threshold));
     }
+    // Project blending settings do not identify the interpolation of
+    // every ramp effect. Offer encoded interpolation as an opt-in.
+    if radial.is_some() && encoded {
+        set(&mut l, "fc_encoded_gradient", V::Bool(false));
+    }
     if let Some((start, end, [x, y], radius)) = radial {
         set(&mut l, "fill_kind", V::Choice(1));
         set(&mut l, "gradient_start", V::Color(start));
@@ -529,6 +534,14 @@ fn apply_projection_flags(native: &mut EffectInstance, fill_id: Option<String>, 
 
 // Trace one published color to all affected instances. A text group can
 // contain several differently colored copies, each with its own source.
+fn link_ramp(plate: &mut EffectInstance, links: [Option<String>; 2]) {
+    for (link, key) in links.into_iter().zip(["fc_ramp_start_link", "fc_ramp_end_link"]) {
+        if let Some(id) = link {
+            set(plate, key, V::Text(id));
+        }
+    }
+}
+
 fn link_glow(layer: &mut EffectInstance, ids: [Option<String>; 2]) {
     for (id, k) in ids.into_iter().zip(["fc_glow_a", "fc_glow_b"]) {
         if let Some(id) = id
@@ -633,11 +646,101 @@ fn build_plate(input: Layer, clock: (u64, u64), duration: Tick, palette: Option<
     Some(plate)
 }
 
+// In a partial preview, matching stroked decorations can borrow the
+// shading of a repeated title. Require one unambiguous chromatic family.
+// This is an editable estimate, never a binding to a published control.
+fn accent_style(layer: &EffectInstance, layers: &[EffectInstance]) -> Option<(V, f64)> {
+    let p = &layer.params;
+    if !p.contains_key("fc_vector_outline")
+        || ["fc_path_stops", "fc_style_color", "fc_gradient_style", "fc_fill_link"].iter().any(|k| p.contains_key(*k))
+        || p.get("stroke")?.value != V::Bool(true)
+    {
+        return None;
+    }
+    let chroma = |rgba: [f32; 4]| {
+        let [r, g, b, a] = rgba;
+        let mean = (r + g + b) / 3.;
+        let v = [r - mean, g - mean, b - mean];
+        let len = v[0].hypot(v[1]).hypot(v[2]);
+        (a > 0. && len > 0.12).then(|| v.map(|x| x / len))
+    };
+    let color = chroma(p.get("fill_color")?.value.as_color()?)?;
+    let same = layers
+        .iter()
+        .filter(|other| {
+            other.params.contains_key("fc_vector_outline") && ["stroke", "stroke_color", "fill_color"].iter().all(|k| other.params.get(*k) == p.get(*k))
+        })
+        .count();
+    if same < 2 {
+        return None;
+    }
+    let mut matches = layers.iter().filter(|v| v.effect == graphic::TEXT_LAYER).filter_map(|v| {
+        let ink = chroma(v.params.get("fill_color")?.value.as_color()?)?;
+        let dot = ink.into_iter().zip(color).map(|(a, b)| a * b).sum::<f32>();
+        if dot < std::f32::consts::FRAC_1_SQRT_2 {
+            return None;
+        }
+        let ramp = &v.params.get("fc_gradient_style")?.value;
+        let amount = v.params.get("fc_gradient_amount")?.value.as_f64()?;
+        (amount > 0.).then_some((ramp, amount))
+    });
+    let (ramp, amount) = matches.next()?;
+    if matches.next()? != (ramp, amount) || matches.any(|m| m != (ramp, amount)) {
+        return None;
+    }
+    Some((ramp.clone(), amount.min(75.)))
+}
+
+fn accent_controls(t: &mut GraphicsTemplate, warnings: &mut Vec<String>) {
+    let mut count = 0;
+    for i in 0..t.layers.len() {
+        let Some((style, amount)) = accent_style(&t.layers[i], &t.layers) else { continue };
+        let layer = &mut t.layers[i];
+        set(layer, "fc_gradient_style", style);
+        set(layer, "fc_gradient_amount", V::Float(amount));
+        count += 1;
+        let uid = layer_uid(layer);
+        t.controls.push(TemplateControl {
+            id: format!("filmcraft.accent.{uid}"),
+            name: format!("Accent {count} · Estimated shading (%)"),
+            kind: ControlKind::Slider,
+            layer: uid,
+            param: "fc_gradient_amount".into(),
+            min: Some(0.),
+            max: Some(100.),
+        });
+    }
+    if count > 0 {
+        warnings.push("Matching outlines use the title gradient as an estimate. Set Estimated shading to zero for the original flat paint.".into());
+    }
+}
+
 fn artwork_controls(template: &mut GraphicsTemplate, rect_preview: bool, path_warnings: &mut Vec<String>) {
     if rect_preview {
         path_warnings.push("Some rectangle decorations use stored values. Their placement, opacity and timing may differ.".into());
     }
     grid_controls(template);
+    for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_radius")).enumerate() {
+        let uid = layer_uid(layer);
+        for (param, label, kind) in [
+            ("gradient_start", "Inner color", ControlKind::Color),
+            ("gradient_end", "Outer color", ControlKind::Color),
+            ("fc_gradient_center", "Center", ControlKind::Position),
+            ("fc_encoded_gradient", "Interpolate in sRGB", ControlKind::Checkbox),
+        ] {
+            if layer.params.contains_key(param) && !template.controls.iter().any(|c| c.layer == uid && c.param == param) {
+                template.controls.push(TemplateControl {
+                    id: format!("filmcraft.background.{uid}.{param}"),
+                    name: format!("Radial background {} · {label}", i + 1),
+                    kind,
+                    layer: uid,
+                    param: param.into(),
+                    min: None,
+                    max: None,
+                });
+            }
+        }
+    }
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_vector_outline") && !l.params.contains_key("fc_path_stops")).enumerate() {
         let uid = layer_uid(layer);
         for (param, label) in [("fill_color", "Fill"), ("stroke_color", "Stroke"), ("fc_style_color", "Overlay")] {
@@ -860,7 +963,9 @@ pub(super) fn partial_text(
         let fill_id = input.fill_source().and_then(lookup);
         let glow_ids = input.glow_sources().map(|s| s.and_then(lookup));
         if matches!(input.content, Content::Rectangle { .. }) {
+            let links = input.ramp_sources().map(|s| s.and_then(lookup));
             if let Some(mut plate) = build_plate(input, clock, duration, colors) {
+                link_ramp(&mut plate, links);
                 apply_projection_flags(&mut plate, fill_id, false, false, false);
                 template.layers.push(plate);
                 ensure_uids(&mut template.layers);
@@ -963,6 +1068,7 @@ pub(super) fn partial_text(
             path_warnings.push("A gradient overlay uses the current text bounds. Lower its opacity to reveal the editable text color.".into());
         }
     }
+    accent_controls(template, &mut path_warnings);
     keep_preview_behind_text(&mut template.layers);
     template.validate().ok()?;
     let count = order.len() - plates;

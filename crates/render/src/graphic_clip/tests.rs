@@ -353,7 +353,11 @@ fn radial_gradient_uses_source_coordinates() {
     shape.params.insert("fc_gradient_center".into(), filmcraft_project::Param::new(ParamValue::Vec2(Vec2::new(20.5, 20.5))));
     shape.params.insert("fc_gradient_radius".into(), filmcraft_project::Param::new(ParamValue::Float(15.)));
     let mut img = Image::new(200, 200);
-    render_graphic_layers(&[shape], Tick::ZERO, (200, 200), &Affine::IDENTITY, &mut img);
+    render_graphic_layers(std::slice::from_ref(&shape), Tick::ZERO, (200, 200), &Affine::IDENTITY, &mut img);
+    shape.params.insert("fc_encoded_gradient".into(), filmcraft_project::Param::new(ParamValue::Bool(true)));
+    let mut encoded = Image::new(200, 200);
+    render_graphic_layers(&[shape], Tick::ZERO, (200, 200), &Affine::IDENTITY, &mut encoded);
+    assert!((encoded.get(88, 100)[0] - premul_linear([8. / 15., 0., 0., 1.])[0]).abs() < 0.001);
     assert!(img.get(80, 100)[0] < 0.01);
     assert!(img.get(95, 100)[0] > 0.99);
     assert_eq!(img.get(88, 100), img.get(80, 108));

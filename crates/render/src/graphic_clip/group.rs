@@ -133,10 +133,42 @@ fn row_correction(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> Op
     Some((f64::from(canvas.0) / dimensions.x).min(f64::from(canvas.1) / dimensions.y))
 }
 
+// Keep an edited row within the original title block. Measure the
+// original at the current transform so keyframes, manual position and
+// scale edits survive. Recenter around the ink, not the font origin.
+fn fit_edited_row(layer: &EffectInstance, spec: &mut LayerSpec) -> Option<()> {
+    let ParamValue::Text(source) = &layer.params.get("fc_row_source")?.value else { return None };
+    let LayerContent::Text(text) = &spec.content else { return None };
+    let room = layer.params.get("fc_row_room")?.value.as_f64()?;
+    if text.text == *source || text.text.len() > 1024 || source.len() > 1024 || !(1.0..=128.).contains(&room) || spec.transform.rotation != 0. {
+        return None;
+    }
+    let mut stored = spec.clone();
+    let LayerContent::Text(original) = &mut stored.content else { return None };
+    original.text.clone_from(source);
+    let [l, t, r, b] = super::text_ink_bounds(&stored)?;
+    let mut edited = spec.clone();
+    let _ = respond(layer, &mut edited);
+    let [x, y, right, bottom] = super::text_ink_bounds(&edited)?;
+    let ratio = (((r - l) * room) / (right - x)).min(1.);
+    if !ratio.is_finite() || ratio <= 0. {
+        return None;
+    }
+    let tr = &mut edited.transform;
+    tr.position.x = (l + r) * 0.5 + (tr.position.x - (x + right) * 0.5) * ratio;
+    tr.position.y = (t + b) * 0.5 + (tr.position.y - (y + bottom) * 0.5) * ratio;
+    tr.scale.x *= ratio;
+    tr.scale.y *= ratio;
+    spec.transform = edited.transform;
+    Some(())
+}
+
 pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
     let rows = row_correction(effects, t, canvas);
     for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs.iter_mut()) {
-        let _ = respond(layer, spec);
+        if rows.is_none() || fit_edited_row(layer, spec).is_none() {
+            let _ = respond(layer, spec);
+        }
         if let Some(ParamValue::Vec2(v)) = layer.params.get("fc_pass_shift").map(|p| &p.value)
             && v.x.hypot(v.y) <= 0.025
             && settled(layer, t, spec)

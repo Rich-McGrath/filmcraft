@@ -333,7 +333,13 @@ fn mt_at_playhead(s: &Session, it: &TrackItem) -> Tick {
     it.source_time_at(s.playhead().clamp(it.start, it.end() - Tick(1)))
 }
 
-const COLOR_LINKS: [(&str, &str); 3] = [("fc_fill_link", "fill_color"), ("fc_glow_a_link", "fc_glow_a"), ("fc_glow_b_link", "fc_glow_b")];
+const COLOR_LINKS: [(&str, &str); 5] = [
+    ("fc_ramp_start_link", "gradient_start"),
+    ("fc_ramp_end_link", "gradient_end"),
+    ("fc_fill_link", "fill_color"),
+    ("fc_glow_a_link", "fc_glow_a"),
+    ("fc_glow_b_link", "fc_glow_b"),
+];
 
 fn control_targets<'a>(effects: &[EffectInstance], primary: usize, param: &'a str) -> Vec<(usize, &'a str)> {
     let link = |layer: &EffectInstance, key: &str| match &layer.params.get(key)?.value {
