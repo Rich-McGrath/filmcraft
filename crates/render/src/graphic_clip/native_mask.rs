@@ -44,7 +44,7 @@ pub(super) struct Sample {
     pub(super) outline: bool,
     mode: Mode,
     inverted: bool,
-    opacity: f32,
+    pub(super) opacity: f32,
     feather: f32,
     expansion: f32,
     vertices: Vec<[f32; 6]>,
@@ -176,7 +176,7 @@ pub(super) fn at(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec) -> Op
     }
     if matches!(layer.params.get("fc_vector_outline").map(|p| &p.value), Some(ParamValue::Bool(true))) {
         let first = samples.first_mut()?;
-        if !matches!(first.mode, Mode::Add) || first.inverted || first.feather != 0. || first.expansion != 0. || first.opacity != 1. {
+        if !matches!(first.mode, Mode::Add) || first.inverted || first.feather != 0. || first.expansion != 0. {
             return None;
         }
         first.outline = true;
@@ -247,21 +247,23 @@ fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w:
     // Charge distance tests before entering the per-pixel loop. The scanline
     // path tests edges only on rows within their expanded vertical span.
     let band = flat.expansion.abs() + 0.5 * flat.feather.max(1.) + 1.;
-    // mask_row rejects x outside each edge's expanded horizontal
-    // interval before measuring distance. Bound both loop and distance work.
+    // Charge the full expanded box even when mask_row can tighten the
+    // distance interval on individual rows of a diagonal.
     for (a, b) in flat.pts.iter().zip(flat.pts.iter().cycle().skip(1)) {
         let rows = (((a[1] - b[1]).abs() + 2. * band) / rise.abs() + 2.).ceil().min(h as f32) as usize;
         let cols = (((a[0] - b[0]).abs() + 2. * band) / step + 2.).ceil().min(w as f32) as usize;
         budget.comparisons = budget.comparisons.checked_sub(rows.checked_mul(w)?)?;
         budget.distances = budget.distances.checked_sub(rows.checked_mul(cols)?)?;
     }
-    if uniform {
-        return crate::mask::coverage(&[flat], w, h);
-    }
     let mut plane = vec![0.; w * h];
     plane.par_chunks_mut(w).enumerate().for_each(|(row, line)| {
         let y = row as f32 + 0.5;
         crate::mask::mask_row(&flat, y * rise, y * drift, step, line);
+        if uniform {
+            // A single additive mask starts at zero. Keep coverage's clamp
+            // without allocating and combining a temporary row.
+            line.iter_mut().for_each(|v| *v = v.clamp(0., 1.));
+        }
     });
     Some(plane)
 }
@@ -325,22 +327,35 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
     if area == 0 || area > 16 << 20 || area.checked_mul(samples.len())? > 128 << 20 {
         return None;
     }
-    // A lone unit-coverage add/intersection has no prior mask to combine.
-    // Keep the same edge budget and draw directly into the returned plane.
-    if samples.len() == 1
-        && matches!(first.mode, Mode::Add | Mode::Intersect)
-        && !first.inverted
-        && first.opacity == 1.
-        && first.feather == 0.
-        && first.expansion == 0.
-    {
+    // Keep the same edge budget and draw a lone mask into the returned
+    // plane. Combine against its constant initial value in place.
+    let mut distance_budget = EdgeBudget { comparisons: 2usize << 30, distances: 512usize << 20 };
+    if samples.len() == 1 {
+        use rayon::prelude::*;
         let path = first.path(m);
         let edges: usize = path.contours.iter().map(Vec::len).sum();
         if edges.checked_mul(h)? > 64usize << 20 {
             return None;
         }
-        let mut out = Mask::new(w, h);
-        fill_into(&path, &mut out, -(origin.0 as f32), -(origin.1 as f32));
+        let mut out = if first.feather != 0. || first.expansion != 0. {
+            Mask { w, h, a: edge_coverage(first, &path, m, origin, w, h, &mut distance_budget)? }
+        } else {
+            let mut out = Mask::new(w, h);
+            fill_into(&path, &mut out, -(origin.0 as f32), -(origin.1 as f32));
+            out
+        };
+        if first.opacity != 1. || first.inverted || matches!(first.mode, Mode::Subtract) {
+            out.a.par_chunks_mut(16384).for_each(|chunk| {
+                for v in chunk {
+                    let alpha = first.opacity * if first.inverted { 1. - *v } else { *v };
+                    *v = match first.mode {
+                        Mode::Add => 0. + alpha,
+                        Mode::Subtract => 1. - alpha,
+                        Mode::Intersect => alpha,
+                    };
+                }
+            });
+        }
         return Some(out);
     }
     let mut out = Mask::new(w, h);
@@ -348,7 +363,6 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
         out.a.fill(1.)
     }
     let mut scratch = Mask { w, h, a: Vec::new() };
-    let mut distance_budget = EdgeBudget { comparisons: 2usize << 30, distances: 512usize << 20 };
     let mut budget = 64usize << 20;
     for sample in samples {
         let path = sample.path(m);
@@ -388,6 +402,29 @@ pub(super) fn finish(px: &mut [f32], mask: &Mask, shadow: Option<(Mask, [f32; 4]
             let k = (1. - p[3]) * a;
             for i in 0..4 {
                 p[i] += c[i] * k
+            }
+        }
+    }
+}
+
+#[test]
+fn single_feathered_mask_matches_stack_with_neutral_layer() {
+    let sample = |mode, inverted, opacity| Sample {
+        outline: false,
+        mode,
+        inverted,
+        opacity,
+        feather: 3.5,
+        expansion: -0.5,
+        vertices: [[0., 0.], [30., 7.], [4., 16.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]).to_vec(),
+    };
+    for m in [[1., 0., 0., 1., 0., 0.], [1.2, -0.25, 0.1, 0.75, 0., 3.]] {
+        for mode in [Mode::Add, Mode::Subtract, Mode::Intersect] {
+            for inverted in [true, false] {
+                let stack = [sample(mode, inverted, 0.375), sample(Mode::Add, false, 0.)];
+                let single = coverage(&stack[..1], &m, (-2, -2), 40, 22).unwrap();
+                let combined = coverage(&stack, &m, (-2, -2), 40, 22).unwrap();
+                assert_eq!(single.a, combined.a);
             }
         }
     }
