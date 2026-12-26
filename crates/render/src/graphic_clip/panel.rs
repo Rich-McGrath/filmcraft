@@ -94,7 +94,7 @@ impl Panel {
         }
         ((0.035..0.062).contains(&side)
             && ((r - x) - (b - y)).abs() < 0.1 * (r - x)
-            && (0.63..0.86).contains(&(x / w as f32))
+            && (0.63..0.96).contains(&(x / w as f32))
             && (0.16..0.43).contains(&(y / h as f32)))
         .then_some(Self::Rail)
         .or_else(|| {
@@ -275,6 +275,14 @@ fn reverse_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
     if ink[3] <= 0. {
         return;
     }
+    // The lit side of the projected reverse extrusion picks up some
+    // white bounce. Preserve the premultiplied cap and neutral swatches.
+    let mut ink = ink;
+    let alpha = ink[3];
+    let bounce = (ink[0] - ink[1].max(ink[2]) * 3.).max(0.);
+    for (v, gain) in ink[..3].iter_mut().zip([0.46, 0.24, 0.13]) {
+        *v = (*v + bounce * gain).min(alpha);
+    }
     let depth = (x + w).min(y + h);
     let left = ((x - depth).floor() as i32).max(0).min(r.x);
     let top = ((y - depth).floor() as i32).max(0).min(r.y);
@@ -344,6 +352,7 @@ fn return_face(r: &mut LayerRaster, cw: usize, ch: usize) {
     let left = r.x < (cw / 2) as i32;
     let Some((axis, ink)) = projected_edge(r, left, h) else { return };
     let width = if left { 0.18 * h } else { 0.10 * h };
+    let join = (h * 0.014).round().max(1.) as i32;
     let start = if left { 0 } else { (0.75 * h) as i32 };
     let end = if left { r.y + r.img.h as i32 } else { ch as i32 };
     let x0 = r.x.min((start + axis - if left { 0 } else { width.ceil() as i32 }).max(0));
@@ -357,7 +366,7 @@ fn return_face(r: &mut LayerRaster, cw: usize, ch: usize) {
     for j in start..end {
         let edge = j + axis;
         let exposure = if left && (j as f32) < h * 0.15 { 0.36 + 1.35 * j as f32 / h } else { 1. };
-        let a = if left { edge } else { edge - width.ceil() as i32 };
+        let a = if left { edge - join } else { edge - width.ceil() as i32 };
         let b = if left { edge + width.ceil() as i32 } else { edge + (h * 0.008).ceil() as i32 };
         for i in a.max(x0)..b.min(x1) {
             let d = (i - edge).unsigned_abs() as f32;
@@ -383,6 +392,23 @@ fn return_face(r: &mut LayerRaster, cw: usize, ch: usize) {
             if count <= r.img.w {
                 let from = count.saturating_sub(width.ceil() as usize);
                 row[from * 4..count * 4].fill(0.);
+            }
+        }
+    }
+    // Suppress the old outer shadow where an adjoining side now
+    // covers it. Keep the original cap and the exposed perimeter.
+    for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
+        let y = r.y + j as i32;
+        if y < start || y >= end {
+            continue;
+        }
+        let edge = y + axis - r.x;
+        let (lo, hi) = if left { (edge + 1, edge + 2 * join) } else { (edge - 2 * join, edge) };
+        let lo = lo.clamp(0, r.img.w as i32) as usize;
+        let hi = hi.clamp(0, r.img.w as i32) as usize;
+        for v in row[lo * 4..hi * 4].as_chunks_mut::<4>().0 {
+            if v[3] < 0.95 && v[0] < 0.18 * v[3] {
+                *v = [0.; 4];
             }
         }
     }
@@ -514,9 +540,12 @@ fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
         return;
     }
     let ink = r.img.px.as_chunks::<4>().0[cy * r.img.w + cx];
-    if ink[3] <= 0. || ink[2] < ink[0] || ink[2] < 0.2 * ink[3] {
+    if ink[3] <= 0. || ink[2] <= ink[0] {
         return;
     }
+    // The recessed channel has a lip outside the square cap.
+    // Open that lip gradually along the receding faces.
+    let lip = if ink[2] < ink[3] * 0.2 { w * 0.11 } else { 0. };
     let len = (w * 12.).ceil() as usize;
     if (r.img.w + len).saturating_mul(r.img.h + len) > 4 << 20 {
         return;
@@ -527,8 +556,9 @@ fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
         if dy < 0. {
             continue;
         }
-        let start = (left + dy - h - 1.).max(0.) as usize;
-        let end = ((left + dy + w + 1.) as usize).min(img.w);
+        let flare = lip * (dy / h).clamp(0., 1.);
+        let start = (left + dy - h - flare - 1.).max(0.) as usize;
+        let end = ((left + dy + w + flare + 1.) as usize).min(img.w);
         if start >= end {
             continue;
         }
@@ -538,7 +568,7 @@ fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
             if depth <= 0. || dx < 0. {
                 continue;
             }
-            let a = (0.5 + (dy + w - dx).min(dx + h - dy)).clamp(0., 1.);
+            let a = (0.5 + flare + (dy + w - dx).min(dx + h - dy)).clamp(0., 1.);
             let shade = if dx - w > dy - h { 0.77 } else { 0.38 };
             *p = [ink[0] * shade * a, ink[1] * shade * a, ink[2] * shade * a, ink[3] * a];
         }
@@ -672,14 +702,16 @@ fn header_reflection(p: &mut [f32; 4], u: f32, v: f32, gain: f32) {
 // A soft key light in the upper third and a darker falloff along the top.
 // Work in premultiplied linear light and preserve the swatch and coverage.
 fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: f32) {
-    for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
-        let v = (j as f32 + r.y as f32 - y) / h;
+    use rayon::prelude::*;
+    let (rx, ry) = (r.x as f32, r.y as f32);
+    r.img.px.par_chunks_exact_mut(r.img.w * 4).with_min_len(16).enumerate().for_each(|(j, row)| {
+        let v = (j as f32 + ry - y) / h;
         let falloff = 1. - amount * 0.48 * (1. - v * 10.).clamp(0., 1.);
         let dy = (v - 0.17) * 5.;
         let upper = ((0.44 - v) / 0.14).clamp(0., 1.);
         let upper = upper * upper * (3. - 2. * upper);
         for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let u = (i as f32 + r.x as f32 - x) / w;
+            let u = (i as f32 + rx - x) / w;
             let warm_bias = ((p[0] - p[2]) / p[0].max(0.001) * 2.).clamp(0., 1.);
             let upper = upper * (1. - warm_bias * (1. - smooth(f64::from((v - 0.16) / 0.10)) as f32));
             let key = if upper > 0. && p[3] > 0. {
@@ -713,7 +745,7 @@ fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: 
                 header_reflection(p, u, v, amount * warm_bias * (1. - settle));
             }
         }
-    }
+    });
 }
 
 #[test]
@@ -982,7 +1014,11 @@ fn rail_offset([l, y, r, b]: [f32; 4], canvas: (u32, u32), clock: f64) -> f64 {
     }
     let cap = (0.03..0.125).contains(&(w / h)) && (w - dy).abs() < w * 0.12;
     let side = w.max(dy) > h * 0.15 && (w - dy).abs() < h * 0.15;
-    if (cap || side) && (0.14..0.66).contains(&(x / h)) && (-0.1..0.67).contains(&(top / h)) && (-0.37..0.34).contains(&((x - top) / h)) {
+    if (cap || side)
+        && (0.14..0.66).contains(&(x / h))
+        && (-0.1..0.67).contains(&(top / h))
+        && ((-0.37..0.34).contains(&((x - top) / h)) || (cap && w / h < 0.062 && (0.34..0.53).contains(&((x - top) / h))))
+    {
         return h * (0.118 - 0.024 * smooth((clock - 50.) / 40.));
     }
     0.
@@ -1541,6 +1577,7 @@ fn title_gate_tracks_speed_and_can_be_disabled() {
 fn foreground_faces_stay_together_and_clear_the_background() {
     let offset = |b| rail_offset(b, (1600, 900), 50.);
     let cap = offset([1100., 350., 1190., 440.]);
+    assert_eq!(offset([1336., 121., 1381., 166.]), cap);
     assert!(cap > 0.);
     assert_eq!(cap, offset([1190., 350., 1570., 820.]));
     assert_eq!(offset([0., 0., 1600., 900.]), 0.);

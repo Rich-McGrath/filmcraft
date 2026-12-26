@@ -36,7 +36,7 @@ impl Sweep {
             let y = r.y as f32 + j as f32 + 0.5;
             let start = apply(&m, r.x as f32 + 0.5, y);
             let end = apply(&m, (r.x as f32 + r.img.w as f32) - 0.5, y);
-            if start.1.max(end.1) < h * (edge - 0.09) || start.0.max(end.0) < 0.4 * w {
+            if start.1.max(end.1) < h * (edge - 0.16) || start.0.max(end.0) < 0.4 * w {
                 continue;
             }
             for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -46,7 +46,7 @@ impl Sweep {
                 let (x, v) = apply(&m, r.x as f32 + i as f32 + 0.5, y);
                 let u = x / w;
                 let dy = v / h - edge;
-                if !(0.4..=1.).contains(&u) || dy < -0.09 || v > h {
+                if !(0.4..=1.).contains(&u) || dy < -0.16 || v > h {
                     continue;
                 }
                 graze(p, u, dy, gain);
@@ -71,11 +71,11 @@ fn graze(p: &mut [f32; 4], u: f32, dy: f32, gain: f32) {
     // Distinguish saturated foreground accents from the amber backing.
     // A beam crossing the lower strip catches the light on its face too.
     let accent = ((p[0] - 5. * p[1].max(p[2])) * 3. / a).clamp(0., 1.);
-    let distance = dy.min(0.) / 0.09;
+    let warm = ((p[0] - p[2]) * 5. / a).clamp(0., 1.);
+    let distance = dy.min(0.) / (0.09 + 0.07 * warm);
     let shadow = 1. - (fade * 0.94).min(0.96) * (1. - pale.max(accent)) * (1. - lit) * (1. - distance * distance).clamp(0., 1.);
     let bounce = lit * fade / (1. + dy.max(0.) * 7.).powi(2);
     let cool = ((p[2] - p[0]) * 6. / a).clamp(0., 1.);
-    let warm = ((p[0] - p[2]) * 5. / a).clamp(0., 1.);
     let tint = [0.02 * cool + 0.43 * warm + 0.25 * accent, 0.24 * cool + 0.44 * warm, 0.56 * cool + 0.45 * warm];
     for (v, reflection) in p[..3].iter_mut().zip(tint) {
         *v = (*v * shadow + a * reflection * bounce).min(a);
@@ -106,6 +106,10 @@ fn reflection_respects_alpha_swatch_and_direction() {
     graze(&mut accent, 0.9, -0.025, 1.);
     assert_eq!(accent, original);
     let mut gold = [0.55, 0.3, 0.01, 1.];
+    let mut upper = gold;
+    graze(&mut upper, 0.9, -0.10, 1.);
+    assert!(upper[0] < gold[0]);
+    assert_eq!(sample(0.9, -0.10, 1.), source);
     graze(&mut gold, 0.9, -0.025, 1.);
     assert!(gold[0] < 0.15);
     let mut clear = [0.; 4];

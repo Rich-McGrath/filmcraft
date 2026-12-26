@@ -1011,3 +1011,50 @@ fn grid_strips_match_individual_samples() {
         }
     }
 }
+
+#[test]
+fn narrow_positive_mask_crops_storage_without_moving_the_gradient() {
+    let mut e = masked_shape(serde_json::json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-10,10)}]}]));
+    set(&mut e, "fill_kind", ParamValue::Choice(1));
+    let s = eval_layer(&e, Tick::ZERO, (800, 600)).unwrap();
+    let masks = native_mask::at(&e, Tick::ZERO, &s).unwrap();
+    let m = [5., 0., 0., 5., 400., 300.];
+    let full = raster_layer(&s, &m, 800, 600).unwrap();
+    let crop = raster_masked(&s, &m, 800, 600, &masks, None, GlyphMode::Normal).unwrap();
+    assert!(crop.img.w < full.img.w / 2);
+    for x in [351, 380, 430, 448] {
+        assert_eq!(crop.img.get((x - crop.x) as usize, (300 - crop.y) as usize), full.img.get((x - full.x) as usize, (300 - full.y) as usize));
+    }
+}
+
+#[test]
+fn cropped_shadow_matches_unbounded_mask() {
+    let mut e = masked_shape(serde_json::json!([{"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-10,10)}]}]));
+    set(&mut e, "shadow", ParamValue::Bool(true));
+    set(&mut e, "shadow_distance", ParamValue::Float(6.));
+    set(&mut e, "shadow_blur", ParamValue::Float(5.));
+    let s = eval_layer(&e, Tick::ZERO, (800, 600)).unwrap();
+    assert!(s.appearance.shadow.is_some());
+    let alt = masked_shape(serde_json::json!([
+        {"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-10,10)}]},
+        {"mode":"subtract","keys":[{"tick":0,"vertices":mask_rect(90,100)}]}
+    ]));
+    let render = |layer| {
+        let masks = native_mask::at(layer, Tick::ZERO, &s).unwrap();
+        raster_masked(&s, &[5., 0., 0., 5., 400., 300.], 800, 600, &masks, None, GlyphMode::Normal).unwrap()
+    };
+    let small = render(&e);
+    let large = render(&alt);
+    assert!(small.img.w < large.img.w);
+    let pixel = |r: &LayerRaster, x: i32, y: i32| {
+        let (i, j) = ((x - r.x) as usize, (y - r.y) as usize);
+        if i < r.img.w && j < r.img.h { r.img.get(i, j) } else { [0.; 4] }
+    };
+    for y in 0..600 {
+        for x in 0..800 {
+            for (a, b) in pixel(&small, x, y).into_iter().zip(pixel(&large, x, y)) {
+                assert!((a - b).abs() < 1e-5);
+            }
+        }
+    }
+}
