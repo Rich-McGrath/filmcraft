@@ -889,35 +889,61 @@ fn composite_region(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32, [left, t
     if ys.is_empty() || xs.is_empty() {
         return;
     }
-    let encoded = r.encoded_over.then(Transfer::shared);
-    let multiply = (r.blend == Blend::Multiply).then(Transfer::shared);
     let iw = img.w;
     img.px[ys.start as usize * iw * 4..ys.end as usize * iw * 4].par_chunks_mut(iw * 4).enumerate().for_each(|(row_i, row)| {
         let sy = (ys.start + row_i as i32 - ry) as usize;
-        for x in xs.clone() {
-            let si = (sy * r.img.w + (x - rx) as usize) * 4;
-            let s = &r.img.px[si..si + 4];
-            if s[3] <= 0.0 {
+        composite_row(row, r, sy, rx, xs.clone());
+    });
+}
+
+// Keep each destination scanline hot through the whole stack. Layer order
+// and pixel math stay identical to the single-raster path.
+fn compose_rows(img: &mut Image, layers: &[Arc<LayerRaster>], dx: i32, dy: i32, [left, top, right, bottom]: [i32; 4]) {
+    if img.px.is_empty() || left >= right || top >= bottom {
+        return;
+    }
+    let stride = img.w * 4;
+    img.px[top as usize * stride..bottom as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(i, row)| {
+        let y = top + i as i32;
+        for r in layers {
+            let sy = y - (r.y + dy);
+            if sy < 0 || sy >= r.img.h as i32 {
                 continue;
             }
-            let d = &mut row[x as usize * 4..x as usize * 4 + 4];
-            if (s[3] < 1. || r.blend != Blend::Normal) && encoded.is_some_and(|t| t.encoded_over(d, s, r.blend)) {
-                continue;
-            }
-            if r.blend != Blend::Normal && d[3] > 0. {
-                if let Some(table) = multiply {
-                    table.multiply(d, s)
-                } else {
-                    crate::blend::blend_pixel(d, s, r.blend);
-                }
-                continue;
-            }
-            let k = 1.0 - s[3];
-            for c in 0..4 {
-                d[c] = s[c] + d[c] * k;
+            let rx = r.x + dx;
+            let xs = rx.max(left)..(rx + r.img.w as i32).min(right);
+            if !xs.is_empty() {
+                composite_row(row, r, sy as usize, rx, xs);
             }
         }
     });
+}
+fn composite_row(row: &mut [f32], r: &LayerRaster, sy: usize, rx: i32, xs: std::ops::Range<i32>) {
+    let encoded = r.encoded_over.then(Transfer::shared);
+    let multiply = (r.blend == Blend::Multiply).then(Transfer::shared);
+    for x in xs {
+        let si = (sy * r.img.w + (x - rx) as usize) * 4;
+        let s = &r.img.px[si..si + 4];
+        if s[3] <= 0.0 {
+            continue;
+        }
+        let d = &mut row[x as usize * 4..x as usize * 4 + 4];
+        if (s[3] < 1. || r.blend != Blend::Normal) && encoded.is_some_and(|t| t.encoded_over(d, s, r.blend)) {
+            continue;
+        }
+        if r.blend != Blend::Normal && d[3] > 0. {
+            if let Some(table) = multiply {
+                table.multiply(d, s)
+            } else {
+                crate::blend::blend_pixel(d, s, r.blend);
+            }
+            continue;
+        }
+        let k = 1.0 - s[3];
+        for c in 0..4 {
+            d[c] = s[c] + d[c] * k;
+        }
+    }
 }
 
 /// Axis-aligned bounds `[x0, y0, x1, y1]` of a layer's content box in canvas pixels.
@@ -1422,9 +1448,7 @@ fn tight_bounds(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<[i32
 fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {
     let [x0, y0, x1, y1] = tight_bounds(rasters, w, h)?;
     let mut img = Image::new((x1 - x0) as usize, (y1 - y0) as usize);
-    for r in rasters {
-        composite_raster(&mut img, r, -x0, -y0);
-    }
+    compose_rows(&mut img, rasters, -x0, -y0, [0, 0, x1 - x0, y1 - y0]);
     Some((img, x0, y0))
 }
 

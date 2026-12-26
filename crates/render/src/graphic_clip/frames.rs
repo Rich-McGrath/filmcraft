@@ -1,7 +1,7 @@
 //! Share the exact finished RGBA frame between GPU plans for unchanged layers.
 //! Weak identities keep evicted source buffers out of the cache. A changed
 //! transform, face, animated property or layer order produces a different key.
-use super::{Arc, LayerRaster, compose_tight, composite_region, tight_bounds};
+use super::{Arc, LayerRaster, compose_rows, compose_tight, tight_bounds};
 use crate::Image;
 use filmcraft_frame::VideoFrame;
 use rayon::prelude::*;
@@ -74,9 +74,7 @@ impl Reuse {
                 dst.copy_from_slice(src);
             }
         });
-        for layer in layers {
-            composite_region(&mut img, layer, -x, -y, self.dirty);
-        }
+        compose_rows(&mut img, layers, -x, -y, self.dirty);
         (img, x, y)
     }
 }
@@ -141,6 +139,12 @@ mod tests {
         drop(first);
         let mut next = [bg, make(11, 8, 6, 4, [0.2, 0., 0.1, 0.3], Blend::Normal), top];
         let bounds = tight_bounds(&next, size.0, size.1).unwrap();
+        let [x, y, right, bottom] = bounds;
+        let mut original = Image::new((right - x) as usize, (bottom - y) as usize);
+        for layer in &next {
+            super::super::composite_raster(&mut original, layer, -x, -y);
+        }
+        assert_eq!(compose_tight(&next, size.0, size.1).unwrap().0, original);
         let reuse = entry.reuse(&next, size, bounds).unwrap();
         assert_eq!(reuse.dirty, [0, 3, 15, 9]);
         assert_eq!(reuse.compose(&next, bounds), compose_tight(&next, size.0, size.1).unwrap());
