@@ -28,6 +28,7 @@ mod embedded;
 mod group;
 mod native_glow;
 mod native_mask;
+mod nested;
 mod panel;
 mod raster_cache;
 pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
@@ -1238,10 +1239,7 @@ pub fn apply_pins(specs: &mut [LayerSpec], canvas: (u32, u32)) {
 /// resolved.
 pub fn graphic_specs(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> Vec<LayerSpec> {
     let t = group::animation_time(effects, t);
-    let mut v: Vec<LayerSpec> = effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).filter_map(|e| eval_layer(e, t, canvas)).collect();
-    apply_pins(&mut v, canvas);
-    group::translate(effects, t, canvas, &mut v);
-    v
+    indexed_specs(effects, t, canvas).1
 }
 
 /// The media time at which a graphic clip's layers are read at media time `mt` (Responsive Design
@@ -1291,8 +1289,17 @@ fn indexed_specs(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> (Ve
     let mut specs = Vec::new();
     for (i, e) in effects.iter().enumerate() {
         if filmcraft_project::graphic::is_layer(e)
-            && let Some(s) = eval_layer(e, t, canvas)
+            && let Some(mut s) = eval_layer(e, t, canvas)
         {
+            let path = nested_path(e, t);
+            // Estimated panel shading samples the backdrop between paint
+            // passes. Use pass-through groups while that preview is active,
+            // retaining the source hierarchy and independent animated fades.
+            if passthrough(e, t, &s) {
+                s.transform.opacity *= path.iter().map(|(_, a)| a).product::<f64>() as f32;
+            } else if path.iter().any(|(_, alpha)| *alpha == 0.) {
+                s.transform.opacity = 0.;
+            }
             idx.push(i);
             specs.push(s);
         }
@@ -1317,24 +1324,17 @@ pub fn apply_roll(meta: &GraphicMeta, specs: &mut [LayerSpec], u: Tick, d: Tick,
 /// Draw all layers of a graphic clip at media time `mt` onto `out`; `m` maps graphic canvas
 /// pixels to `out` pixels.
 pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
-    let t = graphic_time(item, mt).0;
-    let layers = item_layer_specs(item, mt, canvas);
-    let paint = GroupPaint::read(&item.effects, t, canvas, m, layers.iter().map(|(i, s)| (*i, s)));
-    for (index, spec) in layers {
-        if let Some(r) = layer_at(&item.effects[index], t, &spec, m, out.w, out.h, paint) {
-            composite_raster(out, &r, 0, 0);
-        }
+    for r in tight_rasters(item, mt, canvas, m, out.w, out.h) {
+        composite_raster(out, &r, 0, 0);
     }
 }
 
 /// Draw a graphic's layers (an effect list, without clip settings) at time `t` onto `out`.
 pub fn render_graphic_layers(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
     let (idx, specs) = indexed_specs(effects, t, canvas);
-    let paint = GroupPaint::read(effects, t, canvas, m, idx.iter().copied().zip(&specs));
-    for (i, spec) in idx.into_iter().zip(specs) {
-        if let Some(r) = layer_at(&effects[i], t, &spec, m, out.w, out.h, paint) {
-            composite_raster(out, &r, 0, 0);
-        }
+    let layers = idx.into_iter().zip(specs).collect::<Vec<_>>();
+    for r in paint_rasters(effects, t, canvas, m, out.w, out.h, &layers) {
+        composite_raster(out, &r, 0, 0);
     }
 }
 
@@ -1389,8 +1389,57 @@ pub fn unchanged_package_frame(item: &TrackItem, from: Tick, to: Tick, canvas: (
 fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
     let t = graphic_time(item, mt).0;
     let layers = item_layer_specs(item, mt, canvas);
-    let paint = GroupPaint::read(&item.effects, t, canvas, m, layers.iter().map(|(i, s)| (*i, s)));
-    layers.iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h, paint)).collect()
+    paint_rasters(&item.effects, t, canvas, m, w, h, &layers)
+}
+
+// The path distinguishes instances of a reused source. Read group keys at
+// the same responsive media time as their children, including after reopen.
+fn nested_path(effect: &EffectInstance, t: Tick) -> Vec<(u64, f64)> {
+    let Some(filmcraft_project::ParamValue::Text(path)) = effect.params.get("fc_nested_path").map(|p| &p.value) else { return Vec::new() };
+    if path.len() > 167 {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    for (i, id) in path.split('/').enumerate() {
+        if i >= 8 {
+            return Vec::new();
+        }
+        let Ok(instance) = id.parse::<u64>() else { return Vec::new() };
+        let Some(alpha) = effect.params.get(&format!("fc_nested_{i}")).and_then(|p| p.value_at(t).as_f64()).filter(|a| (0.0..=100.).contains(a)) else {
+            return Vec::new();
+        };
+        result.push((instance, alpha / 100.));
+    }
+    result
+}
+
+fn passthrough(e: &EffectInstance, t: Tick, spec: &LayerSpec) -> bool {
+    matches!(spec.content, LayerContent::Shape(_)) && panel::active(e, t)
+}
+
+fn paint_rasters(
+    effects: &[EffectInstance],
+    t: Tick,
+    canvas: (u32, u32),
+    m: &Affine,
+    w: usize,
+    h: usize,
+    layers: &[(usize, LayerSpec)],
+) -> Vec<Arc<LayerRaster>> {
+    let paint = GroupPaint::read(effects, t, canvas, m, layers.iter().map(|(i, s)| (*i, s)));
+    let rasters = layers
+        .iter()
+        .filter_map(|(i, spec)| {
+            let e = &effects[*i];
+            let path = nested_path(e, t);
+            if path.iter().any(|(_, a)| *a == 0.) {
+                return None;
+            }
+            let group = if passthrough(e, t, spec) { Vec::new() } else { path };
+            Some((group, layer_at(e, t, spec, m, w, h, paint)?))
+        })
+        .collect();
+    nested::compose(rasters, w, h)
 }
 
 #[derive(Clone, Copy)]
