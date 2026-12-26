@@ -1,22 +1,83 @@
 //! Share the exact finished RGBA frame between GPU plans for unchanged layers.
 //! Weak identities keep evicted source buffers out of the cache. A changed
 //! transform, face, animated property or layer order produces a different key.
-use super::{Arc, LayerRaster, compose_tight};
+use super::{Arc, LayerRaster, compose_tight, composite_region, tight_bounds};
+use crate::Image;
 use filmcraft_frame::VideoFrame;
+use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, Weak};
 
 type Output = (Arc<VideoFrame>, i32, i32);
 struct Entry {
     size: (usize, usize),
-    layers: Vec<Weak<LayerRaster>>,
+    layers: Vec<(Weak<LayerRaster>, [i32; 4])>,
     output: Output,
     bytes: usize,
 }
 
 impl Entry {
     fn matches(&self, layers: &[Arc<LayerRaster>], size: (usize, usize)) -> bool {
-        self.size == size && self.layers.len() == layers.len() && self.layers.iter().zip(layers).all(|(a, b)| std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)))
+        self.size == size && self.layers.len() == layers.len() && self.layers.iter().zip(layers).all(|((a, _), b)| std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)))
+    }
+
+    // Raster effects (including glow and blur) are baked before compositing.
+    // Each blend reads only the destination pixel, so a change cannot affect
+    // anything outside the union of its previous and current raster bounds.
+    fn reuse(&self, layers: &[Arc<LayerRaster>], size: (usize, usize), [x, y, right, bottom]: [i32; 4]) -> Option<Reuse> {
+        let (frame, ox, oy) = &self.output;
+        let (w, h) = (right - x, bottom - y);
+        if self.size != size || self.layers.len() != layers.len() || (*ox, *oy, frame.width as i32, frame.height as i32) != (x, y, w, h) {
+            return None;
+        }
+        let mut dirty = [right, bottom, x, y];
+        for ((old, bounds), new) in self.layers.iter().zip(layers) {
+            if !std::ptr::eq(old.as_ptr(), Arc::as_ptr(new)) {
+                for [l, t, r, b] in [*bounds, extent(new)] {
+                    dirty = [dirty[0].min(l), dirty[1].min(t), dirty[2].max(r), dirty[3].max(b)];
+                }
+            }
+        }
+        let [l, t, r, b] = dirty;
+        let (l, t, r, b) = (l.max(x) - x, t.max(y) - y, r.min(right) - x, b.min(bottom) - y);
+        // For widespread changes a fresh transparent buffer is cheaper.
+        if r <= l || b <= t || i64::from(r - l) * i64::from(b - t) > i64::from(w) * i64::from(h) / 2 {
+            return None;
+        }
+        let filmcraft_frame::PixelData::RgbaF32(px) = &frame.data else { return None };
+        Some(Reuse { pixels: px.clone(), dirty: [l, t, r, b] })
+    }
+}
+
+fn extent(r: &LayerRaster) -> [i32; 4] {
+    [r.x, r.y, r.x + r.img.w as i32, r.y + r.img.h as i32]
+}
+
+struct Reuse {
+    pixels: Arc<Vec<f32>>,
+    dirty: [i32; 4],
+}
+
+impl Reuse {
+    fn compose(self, layers: &[Arc<LayerRaster>], [x, y, right, bottom]: [i32; 4]) -> (Image, i32, i32) {
+        let [l, t, r, b] = self.dirty;
+        let mut img = Image::new((right - x) as usize, (bottom - y) as usize);
+        if img.px.is_empty() {
+            return (img, x, y);
+        }
+        let stride = 4 * img.w;
+        img.px.par_chunks_mut(stride).zip(self.pixels.par_chunks(stride)).enumerate().for_each(|(row, (dst, src))| {
+            if (t..b).contains(&(row as i32)) {
+                dst[..4 * l as usize].copy_from_slice(&src[..4 * l as usize]);
+                dst[4 * r as usize..].copy_from_slice(&src[4 * r as usize..]);
+            } else {
+                dst.copy_from_slice(src);
+            }
+        });
+        for layer in layers {
+            composite_region(&mut img, layer, -x, -y, self.dirty);
+        }
+        (img, x, y)
     }
 }
 
@@ -30,7 +91,8 @@ pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<O
     static CACHE: OnceLock<Mutex<VecDeque<Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let size = (w, h);
-    {
+    let bounds = tight_bounds(layers, w, h)?;
+    let reuse = {
         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = entries.iter().position(|entry| entry.matches(layers, size)) {
             let hit = entries.remove(i)?;
@@ -38,8 +100,12 @@ pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<O
             entries.push_front(hit);
             return Some(out);
         }
-    }
-    let (img, x, y) = compose_tight(layers, w, h)?;
+        entries.iter().find_map(|e| e.reuse(layers, size, bounds))
+    };
+    let (img, x, y) = match reuse {
+        Some(previous) => previous.compose(layers, bounds),
+        None => compose_tight(layers, w, h)?,
+    };
     let bytes = img.px.capacity().saturating_mul(size_of::<f32>());
     let output = (Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px)), x, y);
     if bytes <= MAX_BYTES && layers.len() <= 128 {
@@ -47,13 +113,13 @@ pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<O
         if let Some(e) = entries.iter().find(|e| e.matches(layers, size)) {
             return Some(e.output.clone());
         }
-        entries.retain(|e| e.layers.iter().all(|l| l.strong_count() > 0));
+        entries.retain(|e| e.layers.iter().all(|(l, _)| l.strong_count() > 0));
         let mut used = entries.iter().map(|e| e.bytes).sum::<usize>();
         while entries.len() >= MAX_ENTRIES || used + bytes > MAX_BYTES {
             let Some(old) = entries.pop_back() else { break };
             used -= old.bytes;
         }
-        entries.push_front(Entry { size, layers: layers.iter().map(Arc::downgrade).collect(), output: output.clone(), bytes });
+        entries.push_front(Entry { size, layers: layers.iter().map(|r| (Arc::downgrade(r), extent(r))).collect(), output: output.clone(), bytes });
     }
     Some(output)
 }
@@ -61,8 +127,27 @@ pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Image;
     use filmcraft_frame::PixelData;
+    #[test]
+    fn dirty_region_matches_full_composition_after_motion_and_eviction() {
+        use crate::blend::Blend;
+        let make = |x, y, w, h, color, blend| Arc::new(LayerRaster { x, y, blend, encoded_over: true, img: Image::filled(w, h, color) });
+        let bg = make(2, 3, 24, 15, [0.1, 0.3, 0.6, 0.8], Blend::Normal);
+        let top = make(3, 4, 20, 13, [0.3, 0.2, 0.1, 0.5], Blend::Multiply);
+        let first = [bg.clone(), make(2, 6, 4, 3, [0.7, 0.1, 0., 0.8], Blend::Screen), top.clone()];
+        let size = (22, 17);
+        let entry =
+            Entry { size, layers: first.iter().map(|r| (Arc::downgrade(r), extent(r))).collect(), output: frame(&first, size.0, size.1).unwrap(), bytes: 0 };
+        drop(first);
+        let mut next = [bg, make(11, 8, 6, 4, [0.2, 0., 0.1, 0.3], Blend::Normal), top];
+        let bounds = tight_bounds(&next, size.0, size.1).unwrap();
+        let reuse = entry.reuse(&next, size, bounds).unwrap();
+        assert_eq!(reuse.dirty, [0, 3, 15, 9]);
+        assert_eq!(reuse.compose(&next, bounds), compose_tight(&next, size.0, size.1).unwrap());
+        next.swap(0, 2);
+        assert!(entry.reuse(&next, size, bounds).is_none());
+    }
+
     #[test]
     fn overlay_preserves_transparent_and_partial_shape_edges() {
         let mut img = Image::filled(2, 1, [0., 0., 0.5, 0.5]);

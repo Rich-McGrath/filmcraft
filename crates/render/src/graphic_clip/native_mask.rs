@@ -210,8 +210,8 @@ impl Sample {
 /// existing scanline mask engine can work directly on the tight device raster.
 /// For stretched or skewed layers, map samples back to a uniformly scaled
 /// coordinate space instead, so horizontal and vertical radii remain correct.
-fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w: usize, h: usize, budget: &mut usize) -> Option<Vec<f32>> {
-    use crate::mask::{FlatMask, coverage_at};
+fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w: usize, h: usize, budget: &mut EdgeBudget) -> Option<Vec<f32>> {
+    use crate::mask::FlatMask;
     use rayon::prelude::*;
     let scale = filmcraft_text::raster::xform_scale(m);
     if !scale.is_finite() || scale <= 0. || scale > 1_000_000. || w > 32768 || h > 32768 {
@@ -222,12 +222,11 @@ fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w:
     let ylen = m[2].hypot(m[3]);
     let dot = m[0] * m[2] + m[1] * m[3];
     let uniform = (xlen - ylen).abs() <= scale * 1e-5 && dot.abs() <= scale * scale * 1e-5;
-    let inv = super::invert_xform(m)?;
-    let local = |x: f32, y: f32| {
-        let (u, v) = apply(&inv, x, y);
-        [u * scale, v * scale]
-    };
-    let mut pts: Vec<_> = path.contours.iter().flatten().map(|&(x, y)| if uniform { [x - ox, y - oy] } else { local(x, y) }).collect();
+    // Rotate inverse-mapped coordinates into a basis parallel to output
+    // scanlines. This preserves local distances and makes every pixel on
+    // a row share its y coordinate even under stretch and shear.
+    let [step, drift, rise] = if uniform { [1., 0., 1.] } else { row_axes(m, scale)? };
+    let mut pts: Vec<_> = path.contours.iter().flatten().map(|&(x, y)| [(x - ox) * step + (y - oy) * drift, (y - oy) * rise]).collect();
     if pts.first() == pts.last() {
         pts.pop();
     }
@@ -247,23 +246,75 @@ fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w:
     };
     // Charge distance tests before entering the per-pixel loop. The scanline
     // path tests edges only on rows within their expanded vertical span.
+    let band = flat.expansion.abs() + 0.5 * flat.feather.max(1.) + 1.;
+    // mask_row rejects x outside each edge's expanded horizontal
+    // interval before measuring distance. Bound both loop and distance work.
+    for (a, b) in flat.pts.iter().zip(flat.pts.iter().cycle().skip(1)) {
+        let rows = (((a[1] - b[1]).abs() + 2. * band) / rise.abs() + 2.).ceil().min(h as f32) as usize;
+        let cols = (((a[0] - b[0]).abs() + 2. * band) / step + 2.).ceil().min(w as f32) as usize;
+        budget.comparisons = budget.comparisons.checked_sub(rows.checked_mul(w)?)?;
+        budget.distances = budget.distances.checked_sub(rows.checked_mul(cols)?)?;
+    }
     if uniform {
-        let band = flat.expansion.abs() + 0.5 * flat.feather.max(1.) + 1.;
-        for (a, b) in flat.pts.iter().zip(flat.pts.iter().cycle().skip(1)) {
-            let rows = ((a[1] - b[1]).abs() + 2. * band + 2.).ceil().min(h as f32) as usize;
-            *budget = budget.checked_sub(rows.checked_mul(w)?)?;
-        }
         return crate::mask::coverage(&[flat], w, h);
     }
-    *budget = budget.checked_sub(flat.pts.len().checked_mul(w)?.checked_mul(h)?)?;
     let mut plane = vec![0.; w * h];
     plane.par_chunks_mut(w).enumerate().for_each(|(row, line)| {
-        for (col, alpha) in line.iter_mut().enumerate() {
-            let [x, y] = local(ox + col as f32 + 0.5, oy + row as f32 + 0.5);
-            *alpha = coverage_at(std::slice::from_ref(&flat), x, y).unwrap_or(0.);
-        }
+        let y = row as f32 + 0.5;
+        crate::mask::mask_row(&flat, y * rise, y * drift, step, line);
     });
     Some(plane)
+}
+
+// Shared by every mask on a layer. Bounding-box checks are cheaper
+// than distance samples, but still need a separate cumulative cap.
+struct EdgeBudget {
+    comparisons: usize,
+    distances: usize,
+}
+
+fn row_axes(m: &Xform, scale: f32) -> Option<[f32; 3]> {
+    let [a, b, c, d, _, _] = super::invert_xform(m)?;
+    let length = a.hypot(b);
+    let axes = [length * scale, (a * c + b * d) / length * scale, (a * d - b * c) / length * scale];
+    (axes.iter().all(|v| v.is_finite()) && axes[0] > 0. && axes[2] != 0.).then_some(axes)
+}
+
+#[test]
+fn transformed_mask_scanlines_match_point_samples() {
+    use crate::mask::{FlatMask, coverage_at, mask_row};
+    let mut flat = FlatMask {
+        pts: vec![[1., 2.], [12., 1.], [8., 7.], [3., 9.]],
+        feather: 3.,
+        expansion: 0.25,
+        opacity: 1.,
+        inverted: false,
+        mode: filmcraft_project::MaskMode::Add,
+    };
+    for m in [[2., 0.5, -0.25, 1., 3., 4.], [-1., 0.5, 0.25, 2., 14., 1.]] {
+        let [step, drift, rise] = row_axes(&m, 1.).unwrap();
+        let inv = super::invert_xform(&m).unwrap();
+        let orig = flat.pts.clone();
+        flat.pts = orig
+            .iter()
+            .map(|&[x, y]| {
+                let (u, v) = apply(&m, x, y);
+                [u * step + v * drift, v * rise]
+            })
+            .collect();
+        let rotated = flat.clone();
+        flat.pts = orig;
+        for row in 0..24 {
+            let y = row as f32 + 0.5;
+            let mut pixels = [0.; 32];
+            mask_row(&rotated, y * rise, y * drift, step, &mut pixels);
+            for (x, p) in pixels.iter().enumerate() {
+                let (u, v) = apply(&inv, x as f32 + 0.5, y);
+                let reference = coverage_at(std::slice::from_ref(&flat), u, v).unwrap();
+                assert!((p - reference).abs() < 0.0001);
+            }
+        }
+    }
 }
 
 /// Rasterize one path at a time into a reusable scratch plane. Never allocate
@@ -297,7 +348,7 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
         out.a.fill(1.)
     }
     let mut scratch = Mask { w, h, a: Vec::new() };
-    let mut distance_budget = 512usize << 20;
+    let mut distance_budget = EdgeBudget { comparisons: 2usize << 30, distances: 512usize << 20 };
     let mut budget = 64usize << 20;
     for sample in samples {
         let path = sample.path(m);

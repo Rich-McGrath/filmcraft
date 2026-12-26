@@ -89,9 +89,8 @@ fn seg_dist2(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// Coverage of one mask for row `y` into `out` (length = width). Reference per-row algorithm:
 /// winding from the row's sorted edge crossings, distance only against edges within the band.
-fn mask_row(m: &FlatMask, y: usize, out: &mut [f32]) {
+pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f32]) {
     let n = m.pts.len();
-    let py = y as f32 + 0.5;
     let b = band(m);
     let value = |sd: f32| {
         let c = falloff(sd + m.expansion, m.feather);
@@ -121,7 +120,7 @@ fn mask_row(m: &FlatMask, y: usize, out: &mut [f32]) {
     let mut wind = 0;
     let b2 = b * b;
     for (x, o) in out.iter_mut().enumerate() {
-        let px = x as f32 + 0.5;
+        let px = left + (x as f32 + 0.5) * step;
         while ci < cross.len() && cross[ci].0 < px {
             wind += cross[ci].1;
             ci += 1;
@@ -150,7 +149,7 @@ pub fn coverage(masks: &[FlatMask], w: usize, h: usize) -> Option<Vec<f32>> {
     acc.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let mut tmp = vec![0.0f32; w];
         for m in masks.iter().filter(|m| m.mode != MaskMode::None) {
-            mask_row(m, y, &mut tmp);
+            mask_row(m, y as f32 + 0.5, 0., 1., &mut tmp);
             for (a, v) in row.iter_mut().zip(&tmp) {
                 *a = m.mode.combine(*a, *v).clamp(0.0, 1.0);
             }
