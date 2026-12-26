@@ -306,7 +306,8 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     let rows = row_correction(effects, t, canvas);
     let spread = effects.iter().find_map(|l| l.params.get("fc_glitch_spread")).and_then(|p| p.value_at(t).as_f64()).filter(|v| v.is_finite());
     let switches = effects.iter().find(|e| e.params.keys().any(|k| k.starts_with("fc_switch_")));
-    for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs.iter_mut()) {
+    let mut registered = Vec::new();
+    for (index, (layer, spec)) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs.iter_mut()).enumerate() {
         if let Some(owner) = switches {
             for (key, p) in &owner.params {
                 if let Some(id) = key.strip_prefix("fc_switch_")
@@ -339,6 +340,9 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
             };
             spec.transform.position.x += v.x * width * registration;
             spec.transform.position.y += v.y * width * registration;
+            if spread.is_some_and(|p| p > 0.) && layer.params.contains_key("fc_fitted_width") && layer.params.contains_key("fc_char_0_0") && v.x != 0. {
+                registered.push((index, v.x.signum(), registration.clamp(0., 1.)));
+            }
         }
         if let Some(fit) = rows
             && let Some(ParamValue::Vec2(v)) = layer.params.get("fc_row_shift").map(|p| &p.value)
@@ -363,7 +367,7 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     estimated_transform(effects, t, canvas, specs);
     corners::place(effects, t, specs);
     if let Some(percent) = spread.filter(|v| *v > 0.) {
-        fitted_fringe(effects, specs, percent);
+        fitted_fringe(&registered, specs, percent);
     }
     super::panel::layout(effects, t, canvas, specs);
     let mut carriers = effects.iter().filter(|e| e.params.contains_key("fc_text_group_position") && filmcraft_project::graphic::is_layer(e));
@@ -392,25 +396,31 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
 }
 
 // Registration cancels the original pass displacement as the selector
-// releases. Preserve a thin chromatic edge independently of that motion.
+// releases. Crossfade to a thin chromatic edge as the passes register.
 // Apply it after fitting so the fringe cannot resize or recenter the title.
-fn fitted_fringe(effects: &[EffectInstance], specs: &mut [LayerSpec], percent: f64) {
+fn fitted_fringe(registered: &[(usize, f64, f64)], specs: &mut [LayerSpec], percent: f64) {
     if !percent.is_finite() || percent <= 0. {
         return;
     }
     let strength = percent.clamp(0., 200.) / 100.;
-    for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs) {
-        if !spec.enabled || !layer.params.contains_key("fc_fitted_width") || !layer.params.contains_key("fc_char_0_0") || spec.transform.rotation != 0. {
-            continue;
-        }
-        let Some(ParamValue::Vec2(v)) = layer.params.get("fc_pass_shift").map(|p| &p.value) else { continue };
-        if v.x == 0. || !(0.0..=0.025).contains(&v.x.hypot(v.y)) {
+    // A displacement in the fitted composition has the same pixel width
+    // on both rows, regardless of their individual font sizes.
+    let mut height = 0_f64;
+    let mut passes = Vec::new();
+    for &(index, direction, registration) in registered {
+        let spec = &specs[index];
+        if !spec.enabled || spec.transform.rotation != 0. {
             continue;
         }
         let Some([_, top, _, bottom]) = super::text_ink_bounds(spec) else { continue };
+        height = height.max(bottom - top);
+        passes.push((index, direction, registration));
+    }
+    let edge = height * 0.05 * strength;
+    for (index, direction, registration) in passes {
+        let spec = &mut specs[index];
         // The stored vector points toward registration, not toward the rim.
-        let edge = (bottom - top) * 0.048 * strength;
-        spec.transform.position.x -= v.x.signum() * edge;
+        spec.transform.position.x -= direction * edge * registration;
         if let Some(color) = &mut spec.appearance.fill {
             corners::soften_fringe(color);
             // Cap the secondary channel on bright two-channel rims
@@ -525,11 +535,9 @@ fn settled_fringe_is_symmetric_and_respects_visibility_and_spread() {
     let mut source = filmcraft_project::graphic::eval_layer(&layer, Tick::ZERO, (800, 600)).unwrap();
     source.appearance.fill = Some([1., 0., 0., 0.8]);
     let sample = |sign, enabled, spread| {
-        let mut e = layer.clone();
-        e.params.insert("fc_pass_shift".into(), Param::new(ParamValue::Vec2(Vec2::new(sign * 0.005, 0.))));
         let mut out = source.clone();
         out.enabled = enabled;
-        fitted_fringe(&[e], std::slice::from_mut(&mut out), spread);
+        fitted_fringe(&[(0, sign, 1.)], std::slice::from_mut(&mut out), spread);
         out
     };
     let left = sample(1., true, 35.);
@@ -541,6 +549,22 @@ fn settled_fringe_is_symmetric_and_respects_visibility_and_spread() {
     assert_eq!(sample(1., false, 35.).transform.position, source.transform.position);
     assert_eq!(sample(1., true, 0.).transform.position, source.transform.position);
     assert_eq!(sample(1., true, 0.).appearance.fill, source.appearance.fill);
+}
+
+#[test]
+fn fitted_rim_has_one_width_and_fades_as_passes_separate() {
+    let sample = |size| {
+        let layer = filmcraft_project::graphic::new_text_layer("HH", Vec2::new(0., 0.), size);
+        filmcraft_project::graphic::eval_layer(&layer, Tick::ZERO, (800, 600)).unwrap()
+    };
+    let mut specs = [sample(60.), sample(30.), sample(30.), sample(30.)];
+    let x = specs[0].transform.position.x;
+    fitted_fringe(&[(0, 1., 1.), (1, 1., 1.), (2, 1., 0.5), (3, 1., 0.)], &mut specs, 35.);
+    let [full, small, half, off] = specs.map(|s| x - s.transform.position.x);
+    assert!(full > 0.);
+    assert_eq!(full, small);
+    assert!((half * 2. - full).abs() < 1e-6);
+    assert_eq!(off, 0.);
 }
 
 fn ratio(layer: &EffectInstance, key: &str, base: &str, t: Tick) -> Option<f64> {

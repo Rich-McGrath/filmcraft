@@ -541,6 +541,12 @@ fn upper_light(ink: [f32; 4], u: f32, v: f32, settle: f32, amount: f32) -> [f32;
     let focus = (1. - ceiling * settle) / (1. + dx * dx + dy * dy).powi(2);
     let side = ((u - 0.30) * 2.5).clamp(0., 1.);
     let shadow = ceiling * (settle * (0.44 + 0.24 * side) + (1. - settle) * 0.30 * side);
+    // As the key descends, cool light spills over the left wall.
+    // Preserve the dark right wall behind the foreground extrusions.
+    let left = (1. - u * 2.4).clamp(0., 1.);
+    let right = ((u - 0.54) * 3.5).clamp(0., 1.);
+    let flag = 1. - 0.72 * right * (1. - settle * ceiling) - 0.34 * left * ceiling * (1. - settle);
+    let diffuse = a * settle * left * (1. - 0.8 * ceiling) / (1. + ((v - 0.26) * 7.).powi(2));
     let blue = [1., 0.64, 1.12];
     let key = [0.8, 3.6 - 2.45 * settle, 2.15 - 1.12 * settle];
     let amber = [1.65, 3.55 - 1.25 * settle, 0.];
@@ -548,11 +554,29 @@ fn upper_light(ink: [f32; 4], u: f32, v: f32, settle: f32, amount: f32) -> [f32;
     let specular = [0.015, 0.02, 0.20 - 0.16 * settle];
     let base = [r, g, b];
     std::array::from_fn(|i| {
-        let cold = base[i] * (blue[i] * (1. - shadow + key[i] * focus) - 1.);
+        let cold = base[i] * (blue[i] * flag * (1. - shadow + key[i] * focus) - 1.) + diffuse * [0.047, 0.25, 0.34][i];
         let reflected = a * (bounce[i] * (1. - settle) * ceiling * side + specular[i] * focus);
         let hot = base[i] * ((0.12 - 0.78 * settle) * ceiling + amber[i] * focus) + reflected;
         (base[i] + amount * (cool * cold + warm * hot)).clamp(0., a)
     })
+}
+
+// An amber backing catches a short specular reflection before the key
+// descends onto the trim. Restrict the reflection to the warm backing,
+// leaving the cool family and the dark strip beyond the light unchanged.
+fn header_reflection(p: &mut [f32; 4], u: f32, v: f32, gain: f32) {
+    let [r, g, b, a] = *p;
+    if gain <= 0. || a <= 0. || g <= b || r <= g {
+        return;
+    }
+    let dx = (u - 0.285) * 4.6;
+    let dy = (v - 0.145) * 7.;
+    let spot = (1. - dx * dx - dy * dy).max(0.);
+    let amber = ((g - b) * 4. / a).clamp(0., 1.);
+    let strength = (gain * amber * spot * spot).min(1.);
+    for (c, reflectance) in p[..3].iter_mut().zip([1., 0.88, 0.20]) {
+        *c += (a - *c) * reflectance * strength;
+    }
 }
 
 // A soft key light in the upper third and a darker falloff along the top.
@@ -595,8 +619,37 @@ fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: 
                 *c = ((base + a * (weight * (0.025 - 0.02 * cool) + rim * tint)) * falloff).min(a);
                 *c += (key[i] - *c) * upper;
             }
+            if warm_bias > 0. && settle < 1. && v < 0.29 {
+                header_reflection(p, u, v, amount * warm_bias * (1. - settle));
+            }
         }
     }
+}
+
+#[test]
+fn opening_reflection_is_local_and_preserves_premultiplied_color() {
+    let gold = [0.36, 0.19, 0.02, 0.5];
+    let sample = |mut p, u, gain| {
+        header_reflection(&mut p, u, 0.145, gain);
+        p
+    };
+    assert_eq!(sample(gold, 0.285, 0.), gold);
+    assert_eq!(sample(gold, 0.8, 1.), gold);
+    let blue = [0.02, 0.19, 0.36, 0.5];
+    assert_eq!(sample(blue, 0.285, 1.), blue);
+    let lit = sample(gold, 0.285, 1.5);
+    assert_eq!(lit[3], gold[3]);
+    assert!(lit[0] <= lit[3] && lit[1] > gold[1] && lit[2] > gold[2]);
+}
+
+#[test]
+fn cool_backdrop_keeps_the_opening_right_wall_in_shadow() {
+    let ink = [0.01, 0.08, 0.24, 0.5];
+    let right = upper_light(ink, 0.9, 0.22, 0., 1.);
+    let left = upper_light(ink, 0.1, 0.22, 1., 1.);
+    assert!(right[2] < ink[2] * 0.6);
+    assert!(left[1] > ink[1]);
+    assert_eq!(upper_light(ink, 0.9, 0.22, 0., 0.), ink[..3]);
 }
 
 #[test]
@@ -1067,7 +1120,7 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
         }
     }
     if let Some(clock) = value("fc_badge_clock") {
-        place_rails(specs, parts, canvas, alternate, height, clock);
+        place_rails(specs, parts, canvas, alternate, height, clock, value("fc_badge_open").unwrap_or_default());
     }
     if !alternate
         && let Some(index) = leading
@@ -1092,21 +1145,41 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
     }
 }
 
-fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (u32, u32), alternate: bool, height: f64, clock: f64) {
+fn reverse_entry(height: f64, clock: f64, duration: f64) -> f64 {
+    if duration <= 0. {
+        return 0.;
+    }
+    height * 1.1 * (1. - smooth((clock / duration - 0.33) / 0.56))
+}
+
+#[test]
+fn reverse_bank_enters_with_the_opening_control() {
+    assert!(reverse_entry(900., 10., 30.) > 600.);
+    assert!(reverse_entry(900., 20., 30.) < 350.);
+    assert_eq!(reverse_entry(900., 30., 30.), 0.);
+    assert_eq!(reverse_entry(900., 10., 0.), 0.);
+    assert_eq!(reverse_entry(1800., 20., 60.), 2. * reverse_entry(900., 10., 30.));
+}
+
+fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (u32, u32), alternate: bool, height: f64, clock: f64, duration: f64) {
     // Determine seam membership in original coordinates so individual
     // cap offsets cannot separate a surface from its attached sides.
     let left: Vec<_> = parts.iter().copied().filter(|(_, rect)| rect[0] < canvas.0 as f32 * 0.5).collect();
     let aligned = align_connected(&left, specs, alternate, height, clock);
+    // The reverse view brings the near bank in from the left as the
+    // plate opens. Pan all faces together to preserve their shared seams.
+    let pan = reverse_entry(height, clock, duration);
     if alternate {
         for (id, bounds) in parts {
             if aligned.contains(&id) {
+                specs[id].transform.position.x -= pan;
                 continue;
             }
             if reverse_cap(bounds, canvas.0 as usize, canvas.1 as usize) {
                 // Isolated near caps need the reverse inset before their
                 // missing faces are projected. Smaller caps sit farther up
                 // the diagonal than the large connected family.
-                specs[id].transform.position.x -= height * 0.126;
+                specs[id].transform.position.x -= height * 0.126 + pan;
                 specs[id].transform.position.y -= height * 0.111;
             } else if outer_diagonal(bounds, canvas) {
                 // Continue along the vertical axis so the end of the beam
