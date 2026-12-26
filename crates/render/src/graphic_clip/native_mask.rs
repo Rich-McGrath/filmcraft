@@ -547,3 +547,37 @@ fn reject_bad_geometry_before_sharing_tracks() {
         assert!(tracks(bad).is_none());
     }
 }
+
+// Only a single positive region followed by intersections can be
+// bounded this way. A subtraction may leave the whole host visible.
+pub(super) fn clip_bounds(masks: &[Sample], m: &Xform, mut bounds: [f32; 4]) -> Option<[f32; 4]> {
+    let mut clipped = false;
+    for mask in masks.iter().filter(|s| !s.outline) {
+        if mask.inverted || mask.expansion != 0. || mask.feather != 0. || !(mask.mode == Mode::Intersect || (!clipped && mask.mode == Mode::Add)) {
+            return None;
+        }
+        let (l, t, r, b) = mask.path(m).bounds()?;
+        bounds = [bounds[0].max(l), bounds[1].max(t), bounds[2].min(r), bounds[3].min(b)];
+        clipped = true;
+    }
+    (clipped && bounds[2] > bounds[0] && bounds[3] > bounds[1]).then_some(bounds)
+}
+
+#[test]
+fn backing_bounds_intersect_host_and_positive_masks_only() {
+    let rect = |mode, x| Sample {
+        mode,
+        outline: false,
+        inverted: false,
+        opacity: 1.,
+        feather: 0.,
+        expansion: 0.,
+        vertices: [[0., 0.], [12., 0.], [12., 8.], [0., 8.]].map(|[u, v]| [x + u, v, 0., 0., 0., 0.]).to_vec(),
+    };
+    let m = [1., 0., 0., 1., 2., 1.];
+    let host = [0., 2., 24., 12.];
+    let bounds = |mode| clip_bounds(&[rect(Mode::Add, 0.), rect(mode, 4.)], &m, host);
+    assert_eq!(bounds(Mode::Intersect), Some([6., 2., 14., 9.]));
+    assert_eq!(bounds(Mode::Add), None);
+    assert_eq!(bounds(Mode::Subtract), None);
+}
