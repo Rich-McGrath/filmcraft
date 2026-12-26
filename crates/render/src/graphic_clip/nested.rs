@@ -4,12 +4,15 @@ use super::{Arc, Blend, LayerRaster, Xform, compose_tight, native_mask};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, Weak};
+mod blur;
+pub(super) use blur::Blur;
 
 type Raster = Arc<LayerRaster>;
 #[derive(Clone, PartialEq)]
 pub(super) struct Clip {
     pub(super) masks: Vec<native_mask::Sample>,
     pub(super) matrix: Xform,
+    pub(super) blur: Option<Blur>,
 }
 
 type Group = (u64, f64, Option<Clip>);
@@ -102,7 +105,7 @@ fn isolate(children: &[Raster], alpha: f32, size: Option<(usize, usize)>, clip: 
         }
     }
 
-    let (mut img, x, y, blend, encoded_over) = if let Some((w, h)) = size {
+    let (mut img, mut x, mut y, blend, encoded_over) = if let Some((w, h)) = size {
         let (img, x, y) = compose_tight(children, w, h)?;
         (img, x, y, Blend::Normal, children.iter().all(|r| r.encoded_over))
     } else {
@@ -113,8 +116,15 @@ fn isolate(children: &[Raster], alpha: f32, size: Option<(usize, usize)>, clip: 
         if !clip.matrix.iter().all(|x| x.is_finite()) {
             return None;
         }
-        let mask = native_mask::coverage(&clip.masks, &clip.matrix, (x, y), img.w, img.h)?;
-        native_mask::finish(&mut img.px, &mask, None);
+        if !clip.masks.is_empty() {
+            let mask = native_mask::coverage(&clip.masks, &clip.matrix, (x, y), img.w, img.h)?;
+            native_mask::finish(&mut img.px, &mask, None);
+        }
+        if let Some(blur) = clip.blur
+            && let Some(result) = blur.apply(&img, x, y)
+        {
+            (img, x, y) = result;
+        }
     }
     if alpha != 1. {
         // Premultiplied RGB and coverage must receive the same factor.
@@ -151,7 +161,7 @@ mod tests {
     #[test]
     fn parent_mask_uses_output_coordinates_after_overlap_and_invalidates_cache() {
         let json = r#"[{"mode":"add","keys":[{"tick":0,"opacity":0.5,"vertices":[[-1,-1,0,0,0,0],[2,-1,0,0,0,0],[2,2,0,0,0,0],[-1,2,0,0,0,0]]}]}]"#;
-        let clip = super::Clip { masks: super::native_mask::group(json, filmcraft_time::Tick::ZERO).unwrap(), matrix: [1., 0., 0., 1., 2., 3.] };
+        let clip = super::Clip { masks: super::native_mask::group(json, filmcraft_time::Tick::ZERO).unwrap(), matrix: [1., 0., 0., 1., 2., 3.], blur: None };
         let red = pixel([1., 0., 0., 1.], Blend::Normal);
         let blue = pixel([0., 0., 1., 1.], Blend::Normal);
         let render = |clip| {
@@ -171,6 +181,20 @@ mod tests {
         let passthrough = super::clip_leaf(leaf, &[(1, 0.4, Some(clip))]).unwrap();
         assert_eq!(passthrough.img.px, [0.5, 0., 0., 0.5]);
         assert!(passthrough.encoded_over && passthrough.blend == Blend::Multiply);
+    }
+
+    #[test]
+    fn blur_only_group_has_separate_cache_identity_and_padded_origin() {
+        let red = pixel([1., 0., 0., 1.], Blend::Normal);
+        let render = |radius| {
+            let clip = super::Clip { masks: vec![], matrix: filmcraft_text::raster::IDENTITY, blur: super::Blur::new(radius, 0., 1, None) };
+            compose(vec![(vec![(1, 0.5, Some(clip))], red.clone())], 6, 6).remove(0)
+        };
+        let a = render(0.5);
+        assert_eq!((a.x, a.y, a.img.w), (1, 3, 3));
+        assert_eq!(a.img.get(1, 0), [0.25, 0., 0., 0.25]);
+        let b = render(1.);
+        assert_eq!(b.img.get(1, 0), [1. / 6., 0., 0., 1. / 6.]);
     }
 
     #[test]

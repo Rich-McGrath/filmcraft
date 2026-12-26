@@ -1,5 +1,5 @@
 //! Bounded approximation of a thresholded glow on a masked graphic.
-//! Composite a soft colored halo behind the visible pixels in linear space.
+//! Composite the halo in linear space, preserving the recorded source order.
 use super::{EffectInstance, Mask, Tick, mask, premul_linear};
 
 #[derive(Clone, Copy, Debug)]
@@ -7,6 +7,8 @@ pub(super) struct Glow {
     bright: [f32; 4],
     dim: [f32; 4],
     original: bool,
+    additive: bool,
+    alpha_only: bool,
     radius: f32,
     gain: f32,
     cutoff: f32,
@@ -32,8 +34,12 @@ impl Glow {
         let gain = scalar("fc_glow_gain", 100.)?;
         // The stored brightness threshold is in the display domain. The
         // masked raster already contains premultiplied linear pixels.
-        let cutoff = filmcraft_color::srgb_to_linear(scalar("fc_glow_threshold", 1.)?);
-        (radius > 0. && gain > 0.).then_some(Self { bright, dim, original, radius, gain, cutoff })
+        let flag = |name: &str| matches!(e.params.get(name).map(|p| p.value_at(t)), Some(filmcraft_project::ParamValue::Bool(true)));
+        let alpha_only = flag("fc_glow_alpha");
+        let additive = flag("fc_glow_add");
+        let threshold = scalar("fc_glow_threshold", 1.)?;
+        let cutoff = if alpha_only { threshold } else { filmcraft_color::srgb_to_linear(threshold) };
+        (radius > 0. && gain > 0.).then_some(Self { bright, dim, original, radius, gain, cutoff, additive, alpha_only })
     }
 
     pub(super) fn spread(self, scale: f32) -> f32 {
@@ -46,7 +52,8 @@ impl Glow {
         let mut varied = false;
         for (v, p) in emission.a.iter_mut().zip(px.as_chunks::<4>().0) {
             let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
-            if lum >= p[3] * self.cutoff && p[3] > 0. {
+            let emit = if self.alpha_only { p[3] >= self.cutoff } else { lum >= p[3] * self.cutoff };
+            if emit && p[3] > 0. {
                 *v = p[3];
                 // Compare premultiplied values so antialiasing on a flat
                 // fill does not trigger three extra color blurs.
@@ -71,7 +78,9 @@ impl Glow {
                 let color = mask::blur(&channel, sigma);
                 for ((p, &v), c) in px.as_chunks_mut::<4>().0.iter_mut().zip(&halo.a).zip(color.a) {
                     if v > 0. {
-                        p[i] += (1. - p[3]) * (v * self.gain).min(1.) * (c / v).clamp(0., 1.);
+                        let f = (v * self.gain).min(1.);
+                        let ink = f * (c / v).clamp(0., 1.);
+                        p[i] = self.combine(p[i], p[3], ink, f);
                     }
                 }
             }
@@ -89,11 +98,22 @@ impl Glow {
         };
         for (p, v) in px.as_chunks_mut::<4>().0.iter_mut().zip(halo.a) {
             let f = (v * self.gain).clamp(0., 1.);
-            let weight = f * (1. - p[3]);
-            for k in 0..4 {
-                p[k] += weight * (b[k] + (a[k] - b[k]) * f);
+            let halo_alpha = f * (b[3] + (a[3] - b[3]) * f);
+            for k in 0..3 {
+                let ink = f * (b[k] + (a[k] - b[k]) * f);
+                p[k] = self.combine(p[k], p[3], ink, halo_alpha);
             }
+            p[3] += (1. - p[3]) * halo_alpha;
         }
+    }
+
+    fn combine(self, source: f32, a: f32, ink: f32, b: f32) -> f32 {
+        if !self.additive {
+            return source + (1. - a) * ink;
+        }
+        // Only the overlapping region uses clamped addition. Outside it,
+        // preserve the original and halo contributions at their own alpha.
+        source * (1. - b) + ink * (1. - a) + (b * source + a * ink).min(a * b)
     }
 }
 
@@ -101,7 +121,7 @@ impl Glow {
 fn halo_uses_visible_luminance_and_preserves_opaque_source() {
     let mut px = vec![0.; 9 * 9 * 4];
     px[160..164].fill(1.);
-    let glow = Glow { bright: [1., 0., 0., 1.], dim: [1., 0., 0., 1.], original: false, radius: 4., gain: 1., cutoff: 0.5 };
+    let glow = Glow { bright: [1., 0., 0., 1.], dim: [1., 0., 0., 1.], original: false, additive: false, alpha_only: false, radius: 4., gain: 1., cutoff: 0.5 };
     glow.paint(&mut px, 9, 9, 1.);
     assert_eq!(&px[160..164], &[1.; 4]);
     assert!(px[164] > 0. && px[165] == 0. && px[164] == px[167]);
@@ -113,7 +133,7 @@ fn halo_uses_visible_luminance_and_preserves_opaque_source() {
 
 #[test]
 fn original_colors_preserve_local_hues_and_apply_opacity_once() {
-    let g = Glow { bright: [1.; 4], dim: [1.; 4], original: true, radius: 3., gain: 2., cutoff: 0. };
+    let g = Glow { bright: [1.; 4], dim: [1.; 4], original: true, additive: false, alpha_only: false, radius: 3., gain: 2., cutoff: 0. };
     let mut px = vec![0.; 31 * 11 * 4];
     let red = 4 * (5 * 31 + 5);
     let blue = 4 * (5 * 31 + 25);
@@ -149,4 +169,28 @@ fn unresolved_palette_switch_follows_fill_and_can_be_disabled() {
     assert!((g.cutoff - 0.214).abs() < 0.001);
     e.params.insert("fc_source_glow".into(), Param::new(V::Bool(false)));
     assert!(Glow::read(&e, Tick::ZERO).is_none());
+}
+
+#[test]
+fn additive_halo_uses_source_order_and_alpha_threshold() {
+    let mut glow =
+        Glow { bright: [1., 0., 0., 1.], dim: [1., 0., 0., 1.], original: false, additive: true, alpha_only: true, radius: 3., gain: 1., cutoff: 0.75 };
+    let mut dark = vec![0.; 9 * 9 * 4];
+    let i = 4 * (4 * 9 + 4);
+    dark[i + 3] = 1.;
+    let draw = |g: Glow| {
+        let mut v = dark.clone();
+        g.paint(&mut v, 9, 9, 1.);
+        v
+    };
+    let lit = draw(glow);
+    assert!(lit[i] > 0. && lit[i + 4] > 0.);
+    assert_eq!(lit[i + 3], 1.);
+    assert!((glow.combine(0.5, 0.5, 0.4, 0.4) - 0.7).abs() < 1e-6);
+    glow.additive = false;
+    let behind = draw(glow);
+    assert_eq!(behind[i], 0.);
+    assert_eq!(behind[i + 4], lit[i + 4]);
+    glow.alpha_only = false;
+    assert_eq!(draw(glow), dark);
 }
