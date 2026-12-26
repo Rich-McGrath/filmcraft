@@ -60,6 +60,8 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
     let encoded = !input.omitted_channels().contains(&"vector_linear_blend");
     let response = input.width_response();
     let glow = input.glow();
+    let glow_add = input.omitted_channels().contains(&"glow_add_over_source");
+    let glow_alpha = input.omitted_channels().contains(&"glow_use_alpha");
     let unknown_palette = input.omitted_channels().contains(&"glow_unknown_palette");
     let glow_end = input.glow_end();
     let ramp = input.solid_ramp();
@@ -142,6 +144,8 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
         if unknown_palette {
             set(&mut l, "fc_source_glow", V::Bool(true));
         }
+        set(&mut l, "fc_glow_add", V::Bool(glow_add));
+        set(&mut l, "fc_glow_alpha", V::Bool(glow_alpha));
         set(&mut l, "fc_glow_a", V::Color(rgb));
         if let Some(end) = glow_end {
             set(&mut l, "fc_glow_b", V::Color(end));
@@ -570,6 +574,7 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     "layerLossesTruncated":layers.len()>MAX_LAYER_REPORTS,
     "nestedLayers":nested.iter().filter(|&&active|active).count(),
     "nestedSpatialLayers":spatial.iter().filter(|&&yes|yes).count(),
+    "nestedBlurLayers":layers.iter().zip(&spatial).filter(|(l,yes)|**yes && l.nested_spaces().iter().any(|s|s.blur.is_some())).count(),
     "nestedMaskLayers":layers.iter().zip(&spatial).filter(|(l,yes)|**yes && l.nested_spaces().iter().any(|s|!s.masks.is_empty())).count(),
     "nestedSpatialFallbackLayers":nested.iter().zip(&spatial).filter(|(yes,ok)|**yes && !**ok).count(),
     "nestedFallbackLayers":layers.iter().zip(&nested).filter(|(l,active)| !**active && !l.nested_groups().is_empty()).count(),

@@ -63,6 +63,34 @@ pub(super) struct Space {
 fn bounded(m: &Affine) -> bool {
     [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite() && v.abs() <= 1e8)
 }
+// Box radius is authored in the child canvas. Swap axes for a quarter
+// turn. A rotated anisotropic kernel cannot be represented by row/column
+// passes, so do not silently point it in a different direction.
+fn box_filter(e: &EffectInstance, t: Tick, i: usize, m: Affine) -> Option<nested::Blur> {
+    let radius = e.params.get(&format!("fc_box_radius_{i}"))?.value_at(t).as_f64()?;
+    if !radius.is_finite() || radius <= 0. {
+        return None;
+    }
+    let ParamValue::Text(data) = &e.params.get(&format!("fc_box_config_{i}"))?.value else { return None };
+    if data.len() > 128 {
+        return None;
+    }
+    let (iterations, axes, repeat, [w, h]): (u8, u8, bool, [u16; 2]) = serde_json::from_str(data).ok()?;
+    let normal = m.b.abs() < 1e-7 && m.c.abs() < 1e-7;
+    let swapped = m.a.abs() < 1e-7 && m.d.abs() < 1e-7;
+    if !(normal || swapped) || !(1..=3).contains(&axes) || w == 0 || h == 0 {
+        return None;
+    }
+    let extent = |u, v| (if axes & 1 != 0 { u } else { 0. }) + (if axes & 2 != 0 { v } else { 0. });
+    let x = extent(m.a.abs(), m.c.abs()) * radius;
+    let y = extent(m.b.abs(), m.d.abs()) * radius;
+    let edge = repeat.then(|| {
+        let p = m.apply(Vec2::new(f64::from(w), f64::from(h)));
+        [m.e.min(p.x), m.f.min(p.y), m.e.max(p.x), m.f.max(p.y)].map(|v| v.round() as i32)
+    });
+    nested::Blur::new(x as f32, y as f32, iterations, edge)
+}
+
 impl Space {
     pub(super) fn read(e: &EffectInstance, t: Tick, spec: &LayerSpec, depth: usize, canvas: (u32, u32), view: &Affine) -> Option<Self> {
         if !(1..=8).contains(&depth) {
@@ -88,12 +116,14 @@ impl Space {
                 return None;
             }
             let mask_key = format!("fc_nested_mask_{i}");
-            let clip = if e.params.contains_key(&mask_key) {
-                let matrix = view.then_apply(&fit).then_apply(&parent);
+            let matrix = view.then_apply(&fit).then_apply(&parent);
+            let blur = box_filter(e, t, i, matrix);
+            let clip = if e.params.contains_key(&mask_key) || blur.is_some() {
                 if !bounded(&matrix) {
                     return None;
                 }
-                Some(nested::Clip { matrix: xform(&matrix), masks: native_mask::group(text(&mask_key)?, t)? })
+                let masks = if e.params.contains_key(&mask_key) { native_mask::group(text(&mask_key)?, t)? } else { Vec::new() };
+                Some(nested::Clip { matrix: xform(&matrix), masks, blur })
             } else {
                 None
             };
@@ -119,6 +149,7 @@ impl Space {
             || ap.shadow.is_some()
             || ap.background.is_some()
             || ap.gradient.is_some()
+            || self.clips.iter().flatten().any(|c| c.blur.is_some())
             || self.clips.iter().flatten().count() != 1
         {
             return None;
