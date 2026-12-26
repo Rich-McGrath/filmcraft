@@ -31,6 +31,7 @@ mod native_mask;
 mod nested;
 mod panel;
 mod raster_cache;
+mod spatial;
 pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
 use native_glow::Glow;
 
@@ -640,7 +641,7 @@ fn paint_mixed_gradient(input: MixedGradient<'_>) {
 
 /// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
 pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
-    raster_masked(spec, m, cw, ch, &[], None, GlyphMode::Normal)
+    raster_masked(spec, m, cw, ch, (&[], m), None, GlyphMode::Normal)
 }
 
 fn stroke_extent(spec: &LayerSpec) -> f32 {
@@ -771,7 +772,7 @@ fn raster_masked(
     m: &Xform,
     cw: usize,
     ch: usize,
-    masks: &[native_mask::Sample],
+    (masks, mask_matrix): (&[native_mask::Sample], &Xform),
     glow: Option<Glow>,
     glyph_mode: GlyphMode,
 ) -> Option<LayerRaster> {
@@ -809,7 +810,7 @@ fn raster_masked(
     // shape. Keep an antialias guard band and original gradient space.
     let uncut = bb;
     if shape.is_some() && glow.is_none() && ap.strokes.is_empty() {
-        bb = clipped_shape_window(bb, masks, m);
+        bb = clipped_shape_window(bb, masks, mask_matrix);
     }
     let mut shadow_dev = (0.0f32, 0.0f32);
     if let Some(sh) = &ap.shadow {
@@ -827,7 +828,7 @@ fn raster_masked(
     // clip to the canvas, keeping enough margin for blur to read content just outside it
     let margin = spread + ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
     let (x0, y0, w, h) = raster_window(bb, margin, cw, ch)?;
-    let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, m, (x0, y0), w, h)?) };
+    let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, mask_matrix, (x0, y0), w, h)?) };
     let mut under = None;
     // Fitted animated rows use their outline centers for reflow. The
     // ordinary glyph cache snaps baselines to whole pixels, which loses
@@ -984,7 +985,7 @@ fn finish_layer(
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None, None, GlyphMode::Normal, None))
+    cached(spec, m, cw, ch, (&[], m), None, (Blend::Normal, false, None, None, None, GlyphMode::Normal, None))
 }
 
 use panel::sweep::Sweep;
@@ -1048,7 +1049,7 @@ fn cached(
     m: &Xform,
     cw: usize,
     ch: usize,
-    masks: &[native_mask::Sample],
+    (masks, mask_matrix): (&[native_mask::Sample], &Xform),
     glow: Option<Glow>,
     (blend, encoded_over, overlay, style, panel, glyph_mode, sweep): PaintPass,
 ) -> Option<Arc<LayerRaster>> {
@@ -1063,6 +1064,9 @@ fn cached(
     }
     overlay.map(|o| (o.mode.index(), o.color.map(f32::to_bits))).hash(&mut hs);
     masks.hash(&mut hs);
+    if !masks.is_empty() {
+        mask_matrix.map(f32::to_bits).hash(&mut hs);
+    }
     if let Some(g) = glow {
         format!("{g:?}").hash(&mut hs);
     }
@@ -1081,7 +1085,7 @@ fn cached(
         384usize << 20
     };
     raster_cache::get_or_render(hs.finish(), budget, || {
-        let mut r = raster_masked(spec, m, cw, ch, masks, glow, glyph_mode).or_else(|| {
+        let mut r = raster_masked(spec, m, cw, ch, (masks, mask_matrix), glow, glyph_mode).or_else(|| {
             if !matches!(panel, Some(panel::Panel::BackRail(..))) {
                 return None;
             }
@@ -1435,8 +1439,15 @@ fn paint_rasters(
             if path.iter().any(|(_, a)| *a == 0.) {
                 return None;
             }
-            let group = if passthrough(e, t, spec) { Vec::new() } else { path };
-            Some((group, layer_at(e, t, spec, m, w, h, paint)?))
+            let view = if matches!(e.params.get("fc_nested_skip").map(|v|&v.value),Some(filmcraft_project::ParamValue::Text(s)) if !s.is_empty()) {
+                m.then_apply(&group::mask_view(effects, t, canvas, spec))
+            } else {
+                *m
+            };
+            let mut space = spatial::Space::read(e, t, spec, path.len(), canvas, &view);
+            let raster = layer_at(e, t, spec, m, (w, h), paint, space.as_mut())?;
+            let group = path.into_iter().enumerate().map(|(i, (id, alpha))| (id, alpha, space.as_mut().and_then(|s| s.clips[i].take()))).collect::<Vec<_>>();
+            if passthrough(e, t, spec) { Some((Vec::new(), nested::clip_leaf(raster, &group)?)) } else { Some((group, raster)) }
         })
         .collect();
     nested::compose(rasters, w, h)
@@ -1832,9 +1843,9 @@ fn layer_at(
     t: Tick,
     spec: &LayerSpec,
     m: &Affine,
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     GroupPaint { sweep, displaced, single_pass }: GroupPaint,
+    space: Option<&mut spatial::Space>,
 ) -> Option<Arc<LayerRaster>> {
     // Visibility and opacity are already evaluated by the group layout.
     // Skip mask decoding, shaping and cache work for hidden passes.
@@ -1850,7 +1861,7 @@ fn layer_at(
     {
         Vec::new()
     } else {
-        native_mask::at(effect, t, spec)?
+        native_mask::at_skipping(effect, t, spec, space.as_ref().map_or(&[], |s| s.skip.as_slice()))?
     };
     let rail = || panel::Panel::rail(effect, t, spec, &masks, w, h);
     let panel = match panel {
@@ -1886,13 +1897,20 @@ fn layer_at(
     } else {
         GlyphMode::Fitted
     };
+    let matrix = xform(&m.then_apply(&space.as_ref().map_or_else(|| layer_matrix(spec), |s| s.transform(spec))));
+    let glow = Glow::read(effect, t);
+    let clip = if masks.is_empty() && panel.is_none() && glow.is_none() { space.and_then(|s| s.grid_clip(effect, t, spec)) } else { None };
+    let mask_input = match &clip {
+        Some(c) => (c.masks.as_slice(), &c.matrix),
+        None => (masks.as_slice(), &matrix),
+    };
     cached(
         spec,
-        &xform(&m.then_apply(&layer_matrix(spec))),
+        &matrix,
         w,
         h,
-        &masks,
-        Glow::read(effect, t),
+        mask_input,
+        glow,
         (
             blend,
             encoded,

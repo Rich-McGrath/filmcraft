@@ -1,6 +1,7 @@
 //! Convert fully resolved AEP layers to editable project graphics. No sidecars.
 mod corners;
 mod nested;
+mod spaces;
 #[cfg(test)]
 mod tests;
 use super::{DefaultValue, GraphicsTemplate, NativeGraphic, Role, TICKS_PER_SECOND, Template, Tick};
@@ -220,6 +221,22 @@ fn attach_masks(layer: &mut EffectInstance, masks: Vec<craft_mogrt::composition:
     if masks.is_empty() {
         return Some(());
     }
+    let (encoded, animated) = mask_records(&masks, clock, duration)?;
+    set(layer, "fc_native_mask", V::Text(encoded));
+    if animated {
+        layer.params.insert("fc_native_mask_time".into(), animation_clock(duration));
+    }
+    Some(())
+}
+
+fn animation_clock(duration: Tick) -> Param {
+    let mut time = Param::new(V::Float(0.));
+    time.put_keyframe(Tick::ZERO, V::Float(0.));
+    time.put_keyframe(duration, V::Float(duration.seconds()));
+    time
+}
+
+fn mask_records(masks: &[craft_mogrt::composition::masks::Mask], clock: (u64, u64), duration: Tick) -> Option<(String, bool)> {
     if masks.len() > 16 || clock.0 == 0 || clock.1 == 0 || duration <= Tick::ZERO {
         return None;
     }
@@ -252,15 +269,7 @@ fn attach_masks(layer: &mut EffectInstance, masks: Vec<craft_mogrt::composition:
     if encoded.len() > 1 << 20 {
         return None;
     }
-    set(layer, "fc_native_mask", V::Text(encoded));
-    if animated {
-        // Include mask-only motion in FilmCraft's animation/cache eligibility.
-        let mut time = Param::new(V::Float(0.));
-        time.put_keyframe(Tick::ZERO, V::Float(0.));
-        time.put_keyframe(duration, V::Float(duration.seconds()));
-        layer.params.insert("fc_native_mask_time".into(), time);
-    }
-    Some(())
+    Some((encoded, animated))
 }
 
 /// A trimmed composition can start or end between keys. Sample its linear
@@ -519,6 +528,7 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
 
     let layers = &comp.layers;
     let nested = nested::enabled(layers);
+    let spatial = spaces::available(layers, &nested);
     // Ordinals refer only to this projection, before mapping and reordering.
     // Report reader-defined categories and counts, never source IDs or values.
     const MAX_LAYER_REPORTS: usize = 256;
@@ -559,6 +569,9 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     "layerLosses":layer_losses,
     "layerLossesTruncated":layers.len()>MAX_LAYER_REPORTS,
     "nestedLayers":nested.iter().filter(|&&active|active).count(),
+    "nestedSpatialLayers":spatial.iter().filter(|&&yes|yes).count(),
+    "nestedMaskLayers":layers.iter().zip(&spatial).filter(|(l,yes)|**yes && l.nested_spaces().iter().any(|s|!s.masks.is_empty())).count(),
+    "nestedSpatialFallbackLayers":nested.iter().zip(&spatial).filter(|(yes,ok)|**yes && !**ok).count(),
     "nestedFallbackLayers":layers.iter().zip(&nested).filter(|(l,active)| !**active && !l.nested_groups().is_empty()).count(),
     "nestedMaxDepth":layers.iter().zip(&nested).filter(|(_,active)|**active).map(|(l,_)|l.nested_groups().len()).max().unwrap_or(0),
     "nestedOpacityLayers":layers.iter().zip(&nested).filter(|(l,active)|**active && l.nested_groups().iter().any(|g|g.2!=100. || !g.3.is_empty())).count(),
@@ -1089,7 +1102,7 @@ pub(super) fn partial_text(
     let clock = comp.key_time_ratio();
     let mut plates = 0;
     let colors = palette(&comp.layers);
-    let passes = nested::passes(&comp.layers, clock, duration)?;
+    let passes = nested::passes(&comp.layers, clock, duration, template.canvas)?;
     for (input, pass) in comp.layers.into_iter().zip(passes).rev() {
         let lookup = |(comp_id, owner, slot, param)| {
             comp.controls

@@ -28,7 +28,7 @@ fn displaced_emission_tracks_coverage_independently_of_opacity() {
 fn fitted_ink_retains_fractional_baseline_motion() {
     let (_, spec) = selector("H", 0., 100., 100.);
     let centroid = |source: &LayerSpec, y| {
-        let r = raster_masked(source, &[1., 0., 0., 1., 200., y], 400, 400, &[], None, GlyphMode::Fitted).unwrap();
+        let r = raster_masked(source, &[1., 0., 0., 1., 200., y], 400, 400, (&[], &[1., 0., 0., 1., 200., y]), None, GlyphMode::Fitted).unwrap();
         let mut weighted = 0.;
         let mut total = 0.;
         for (i, pixel) in r.img.px.as_chunks::<4>().0.iter().enumerate() {
@@ -50,7 +50,9 @@ fn displaced_glyph_opacity_preserves_straight_color() {
     let paint = [0.7, 0.3, 0.9, 1.];
     spec.appearance.fill = Some(paint);
     spec.transform.opacity = 0.75;
-    let render = |s: &LayerSpec| raster_masked(s, &[1., 0., 0., 1., 200., 200.], 400, 400, &[], None, GlyphMode::Displaced).unwrap().img;
+    let render = |s: &LayerSpec| {
+        raster_masked(s, &[1., 0., 0., 1., 200., 200.], 400, 400, (&[], &[1., 0., 0., 1., 200., 200.]), None, GlyphMode::Displaced).unwrap().img
+    };
     let full = render(&spec);
     let faded = [paint[0], paint[1], paint[2], 0.5];
     let mut half = spec.clone();

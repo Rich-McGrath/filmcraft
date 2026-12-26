@@ -607,17 +607,29 @@ fn speed_edits_keep_both_transitions_on_the_clip() {
     assert!(edge_clock(Tick(80), 2., 1000.).0 > 80);
 }
 
-fn estimated_transform(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
-    let Some(owner) = effects
+fn art_transform(effects: &[EffectInstance], t: Tick) -> Option<(&EffectInstance, bool, bool, f64)> {
+    let owner = effects
         .iter()
-        .find(|e| ["fc_art_flip_x", "fc_art_flip_y", "fc_title_zoom", "fc_chromatic", "fc_motion_angle"].iter().any(|k| e.params.contains_key(*k)))
-    else {
-        return;
-    };
+        .find(|e| ["fc_art_flip_x", "fc_art_flip_y", "fc_title_zoom", "fc_chromatic", "fc_motion_angle"].iter().any(|k| e.params.contains_key(*k)))?;
     let on = |k: &str| matches!(owner.params.get(k).map(|p| p.value_at(t)), Some(ParamValue::Bool(true)));
     let fx = on("fc_art_flip_x") != on("fc_art_flip_x_base");
     let fy = on("fc_art_flip_y") != on("fc_art_flip_y_base");
     let zoom = ratio(owner, "fc_title_zoom", "fc_title_zoom_base", t).unwrap_or(1.);
+    Some((owner, fx, fy, zoom))
+}
+
+pub(super) fn mask_view(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), spec: &LayerSpec) -> super::Affine {
+    let Some((_, fx, fy, zoom)) = art_transform(effects, t) else { return super::Affine::IDENTITY };
+    let shape = matches!(spec.content, LayerContent::Shape(_));
+    let center = Vec2::new(f64::from(canvas.0) * 0.5, f64::from(canvas.1) * 0.5);
+    super::Affine::motion(center, Vec2::new(if shape && fx { -zoom } else { zoom }, if shape && fy { -zoom } else { zoom }), 0., center)
+}
+
+fn estimated_transform(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
+    let Some((owner, fx, fy, zoom)) = art_transform(effects, t) else {
+        return;
+    };
+    let on = |k: &str| matches!(owner.params.get(k).map(|p| p.value_at(t)), Some(ParamValue::Bool(true)));
     let angle = owner
         .params
         .get("fc_motion_angle")
