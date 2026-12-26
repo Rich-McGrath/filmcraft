@@ -1270,11 +1270,15 @@ impl TextRamp {
         });
     }
 }
+#[cfg(test)]
+#[path = "graphic_clip/character_tests.rs"]
+mod character_tests;
+
 // Keep each substituted glyph in the edited source character's cell.
 // Measuring the substituted string as one run per character matches the
 // way the output will be shaped after adding tracking overrides.
 fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: usize) {
-    if count > 128 || original.vertical || original.box_width > 0. || !original.runs.is_empty() || original.size < 0.1 || original.text == shifted.text {
+    if count > 128 || original.vertical || original.align == 3 || !original.runs.is_empty() || original.size < 0.1 || original.text == shifted.text {
         return;
     }
     let before = text_layout(original);
@@ -1300,6 +1304,10 @@ fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: us
             return;
         }
         style.tracking = Some(original.tracking + delta * 1000. / original.size);
+    }
+    // A paragraph must still fit on one line after spacing adjustments.
+    if original.box_width > 0. && text_layout(&tmp).lines.len() != 1 {
+        return;
     }
     shifted.runs = tmp.runs;
 }
@@ -1401,20 +1409,42 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
     }
     if alpha.iter().all(|&v| v == alpha[0]) {
         out.transform.opacity *= alpha[0];
-    } else if let Some(base) = out.appearance.fill
-        && s.runs.is_empty()
-        && n <= 512
-    {
-        for ((at, ch), v) in s.text.char_indices().zip(alpha) {
-            if v == 1. {
+    } else if n <= 512 && s.runs.len() <= 512 {
+        // Resolve style indices before splitting runs. Both the fill and the
+        // independently resolved outline must disappear in a selector gap.
+        let mut runs = Vec::with_capacity(n);
+        let mut sources = Vec::with_capacity(n);
+        for ((at, ch), &v) in s.text.char_indices().zip(&alpha) {
+            let prior = s.runs.iter().position(|(r, _)| r.contains(&at));
+            if prior.is_none() && v == 1. && out.appearance.strokes.is_empty() {
                 continue;
             }
-            let mut color = base;
-            color[3] *= v;
-            s.runs.push((at..at + ch.len_utf8(), filmcraft_project::graphic_design::CharStyle { fill: Some(color), ..Default::default() }));
+            let mut style = prior.map(|i| s.runs[i].1.clone()).unwrap_or_default();
+            if v != 1.
+                && let Some(mut color) = style.fill.or(out.appearance.fill)
+            {
+                color[3] *= v;
+                style.fill = Some(color);
+            }
+            runs.push((at..at + ch.len_utf8(), style));
+            sources.push(prior);
         }
+        for stroke in &mut out.appearance.strokes {
+            stroke.runs = sources
+                .iter()
+                .zip(&alpha)
+                .map(|(&prior, &v)| {
+                    let mut style = prior.and_then(|i| stroke.runs.get(i)).copied().unwrap_or(stroke.style);
+                    style.color[3] *= v;
+                    style
+                })
+                .collect();
+        }
+        s.runs = runs;
     }
-    hold_character_cells(text, s, n);
+    if !matches!(effect.params.get("fc_hold_cells").map(|v| v.value_at(t)), Some(filmcraft_project::ParamValue::Bool(false))) {
+        hold_character_cells(text, s, n);
+    }
     Some(out)
 }
 fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {

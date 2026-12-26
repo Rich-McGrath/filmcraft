@@ -70,7 +70,9 @@ impl Hash for Sample {
 }
 
 impl Track {
-    fn sample(&self, tick: i64) -> Option<Sample> {
+    // A decoded track is immutable. Check every vertex once when admitting
+    // it to the cache instead of rescanning every key for every frame.
+    fn validate(&self) -> Option<()> {
         let n = self.keys.first()?.vertices.len();
         if !(2..=512).contains(&n)
             || self.keys.len() > 512
@@ -85,6 +87,9 @@ impl Track {
         {
             return None;
         }
+        Some(())
+    }
+    fn sample(&self, tick: i64) -> Option<Sample> {
         let i = self.keys.partition_point(|k| k.tick <= tick);
         let a = self.keys.get(i.saturating_sub(1))?;
         let b = self.keys.get(i).unwrap_or(a);
@@ -156,9 +161,13 @@ fn tracks(json: &str) -> Option<std::sync::Arc<Vec<Track>>> {
     if !(1..=16).contains(&data.len()) {
         return None;
     }
+    for track in &data {
+        track.validate()?;
+    }
     let data = Arc::new(data);
     let mut c = cache.lock().ok()?;
-    while c.len() >= 64 || c.iter().map(|(s, _)| s.len()).sum::<usize>() + json.len() > 4 << 20 {
+    let mib = if option_env!("FILMCRAFT_STACK_CACHE_MIB").and_then(|s| s.parse::<usize>().ok()).is_some_and(|n| n >= 4096) { 16 } else { 4 };
+    while c.len() >= 64 || c.iter().map(|(s, _)| s.len()).sum::<usize>() + json.len() > mib << 20 {
         c.pop_front()?;
     }
     c.push_back((json.to_owned(), data.clone()));
@@ -525,4 +534,11 @@ fn fitted_text_matte_preserves_hidden_start_and_encloses_wider_text() {
     let end = fitted(10);
     assert!(end[0][0] < -20. && end[1][0] > 120. && end[0][1] < -8.);
     assert!((fitted(5)[1][0] - (end[0][0] + end[1][0]) * 0.5).abs() < 0.001);
+}
+
+#[test]
+fn reject_bad_geometry_before_sharing_tracks() {
+    for bad in [r#"[{"mode":"add","keys":[]}]"#, r#"[{"mode":"add","keys":[{"tick":0,"vertices":[[0,0,0,0,0,0]]}]}]"#] {
+        assert!(tracks(bad).is_none());
+    }
 }

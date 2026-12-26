@@ -197,6 +197,7 @@ fn fit_edited_row(layer: &EffectInstance, spec: &mut LayerSpec) -> Option<()> {
 
 pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
     let rows = row_correction(effects, t, canvas);
+    let spread = effects.iter().find_map(|l| l.params.get("fc_glitch_spread")).and_then(|p| p.value_at(t).as_f64()).filter(|v| v.is_finite());
     let switches = effects.iter().find(|e| e.params.keys().any(|k| k.starts_with("fc_switch_")));
     for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs.iter_mut()) {
         if let Some(owner) = switches {
@@ -219,7 +220,7 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
         }
         if let Some(ParamValue::Vec2(v)) = layer.params.get("fc_pass_shift").map(|p| &p.value)
             && v.x.hypot(v.y) <= 0.025
-            && settled(layer, t, spec)
+            && let Some(registration) = registration(layer, t, spec, spread)
         {
             // Template instantiation scales both axes uniformly to fit.
             // Older projects stored only a width-normalized delta.
@@ -229,8 +230,8 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
                 }
                 _ => f64::from(canvas.0),
             };
-            spec.transform.position.x += v.x * width;
-            spec.transform.position.y += v.y * width;
+            spec.transform.position.x += v.x * width * registration;
+            spec.transform.position.y += v.y * width * registration;
         }
         if let Some(fit) = rows
             && let Some(ParamValue::Vec2(v)) = layer.params.get("fc_row_shift").map(|p| &p.value)
@@ -278,6 +279,33 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
             p.y += delta.y;
         }
     }
+}
+
+// Attenuate the estimated color separation as the selector releases
+// characters. Older projects retain their binary pass registration.
+fn registration(layer: &EffectInstance, t: Tick, spec: &LayerSpec, spread: Option<f64>) -> Option<f64> {
+    let Some(percent) = spread else {
+        return settled(layer, t, spec).then_some(1.);
+    };
+    let LayerContent::Text(src) = &spec.content else {
+        return None;
+    };
+    if src.text.len() > 2048 || src.text.is_empty() {
+        return None;
+    }
+    let frame = super::character_frame(layer, t, spec)?;
+    let LayerContent::Text(result) = &frame.content else {
+        return None;
+    };
+    let (mut count, mut changed) = (0, 0);
+    for (a, b) in src.text.chars().zip(result.text.chars()) {
+        if !a.is_whitespace() {
+            count += 1;
+            changed += i32::from(a != b);
+        }
+    }
+    let fraction = f64::from(changed) / f64::from(count.max(1));
+    Some(1. - fraction * percent.clamp(0., 200.) / 100.)
 }
 
 // Use the evaluated glyphs and style runs. Overlapping selectors can
@@ -328,6 +356,10 @@ fn fitted_pass_cancels_offsets_on_a_wide_canvas_only_after_scrambling() {
     assert_eq!(x(&e), 96.);
     e.params.insert("fc_char_1_0".into(), Param::new(ParamValue::Float(-2.)));
     assert_eq!(x(&e), 100.);
+    e.params.insert("fc_glitch_spread".into(), Param::new(ParamValue::Float(50.)));
+    assert_eq!(x(&e), 98.);
+    e.params.insert("fc_glitch_spread".into(), Param::new(ParamValue::Float(0.)));
+    assert_eq!(x(&e), 96.);
 }
 
 fn ratio(layer: &EffectInstance, key: &str, base: &str, t: Tick) -> Option<f64> {

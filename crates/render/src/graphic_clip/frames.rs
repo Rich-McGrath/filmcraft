@@ -59,7 +59,7 @@ struct Reuse {
 }
 
 impl Reuse {
-    fn compose(self, layers: &[Arc<LayerRaster>], [x, y, right, bottom]: [i32; 4]) -> (Image, i32, i32) {
+    fn compose(&self, layers: &[Arc<LayerRaster>], [x, y, right, bottom]: [i32; 4], base: Option<&[f32]>) -> (Image, i32, i32) {
         let [l, t, r, b] = self.dirty;
         let mut img = Image::new((right - x) as usize, (bottom - y) as usize);
         if img.px.is_empty() {
@@ -70,6 +70,11 @@ impl Reuse {
             if (t..b).contains(&(row as i32)) {
                 dst[..4 * l as usize].copy_from_slice(&src[..4 * l as usize]);
                 dst[4 * r as usize..].copy_from_slice(&src[4 * r as usize..]);
+                if let Some(base) = base {
+                    let range = 4 * l as usize..4 * r as usize;
+                    let offset = row * stride;
+                    dst[range.clone()].copy_from_slice(&base[offset + range.start..offset + range.end]);
+                }
             } else {
                 dst.copy_from_slice(src);
             }
@@ -84,36 +89,61 @@ impl Reuse {
 struct Backdrop {
     layers: Vec<Weak<LayerRaster>>,
     bounds: [i32; 4],
-    pixels: Arc<Vec<f32>>,
+    pixels: OnceLock<Option<Vec<f32>>>,
 }
 
-fn backdrop(layers: &[Arc<LayerRaster>], count: usize, bounds: [i32; 4]) -> Option<(Image, i32, i32)> {
-    static LAST: OnceLock<Mutex<Option<Backdrop>>> = OnceLock::new();
+fn backdrop(layers: &[Arc<LayerRaster>], count: usize, bounds: [i32; 4], reuse: Option<&Reuse>) -> Option<(Image, i32, i32)> {
+    static LAST: OnceLock<Mutex<Option<Arc<Backdrop>>>> = OnceLock::new();
     let [x, y, right, bottom] = bounds;
     let (w, h) = ((right - x) as usize, (bottom - y) as usize);
-    if !(3..=128).contains(&count) || count >= layers.len() || w * h > 1920 * 1080 || w * h < 256 * 256 {
+    if layers.len() < 3 || w * h > 1920 * 1080 || w * h < 256 * 256 {
         return None;
     }
     let cache = LAST.get_or_init(Default::default);
-    let hit = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|b| b.bounds == bounds && b.layers.len() == count && b.layers.iter().zip(layers).all(|(old, r)| std::ptr::eq(old.as_ptr(), Arc::as_ptr(r))))
-        .map(|b| b.pixels.clone());
-    let region = [0, 0, w as i32, h as i32];
-    let mut img = if let Some(pixels) = hit {
-        Image { w, h, px: (*pixels).clone() }
-    } else {
-        let mut img = Image::new(w, h);
-        if img.px.is_empty() {
-            return None;
+    let job = {
+        let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+        // A cached prefix can survive a different preview being the most
+        // recent frame, or more foreground layers settling momentarily.
+        if let Some(b) = slot.as_ref().filter(|b| {
+            b.bounds == bounds && b.layers.len() <= layers.len() && b.layers.iter().zip(layers).all(|(old, r)| std::ptr::eq(old.as_ptr(), Arc::as_ptr(r)))
+        }) {
+            b.clone()
+        } else {
+            if !(3..=128).contains(&count) || count >= layers.len() {
+                return None;
+            }
+            // Avoid painting an entire new backdrop just for a small edit.
+            if let Some(Reuse { dirty: [l, t, r, b], .. }) = reuse
+                && (r - l) as usize * ((b - t) as usize) < w * h / 8
+            {
+                return None;
+            }
+            let b = Arc::new(Backdrop { layers: layers[..count].iter().map(Arc::downgrade).collect(), bounds, pixels: OnceLock::new() });
+            *slot = Some(b.clone());
+            b
         }
-        compose_rows(&mut img, &layers[..count], -x, -y, region);
-        *cache.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Backdrop { layers: layers[..count].iter().map(Arc::downgrade).collect(), bounds, pixels: Arc::new(img.px.clone()) });
-        img
     };
+    let count = job.layers.len();
+    let region = [0, 0, w as i32, h as i32];
+    // A Rayon worker must not wait for another render that needs its pool.
+    if job.pixels.get().is_none() && rayon::current_thread_index().is_some() {
+        return None;
+    }
+    let pixels = job
+        .pixels
+        .get_or_init(|| {
+            let mut img = Image::new(w, h);
+            if img.px.is_empty() {
+                return None;
+            }
+            compose_rows(&mut img, &layers[..count], -x, -y, region);
+            Some(img.px)
+        })
+        .as_ref()?;
+    if let Some(previous) = reuse {
+        return Some(previous.compose(&layers[count..], bounds, Some(pixels)));
+    }
+    let mut img = Image { w, h, px: pixels.clone() };
     compose_rows(&mut img, &layers[count..], -x, -y, region);
     Some((img, x, y))
 }
@@ -143,10 +173,9 @@ pub(super) fn frame(layers: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<O
             .map_or(0, |e| e.layers.iter().zip(layers).take_while(|((a, _), b)| std::ptr::eq(a.as_ptr(), Arc::as_ptr(b))).count());
         (entries.iter().find_map(|e| e.reuse(layers, size, bounds)), prefix)
     };
-    let (img, x, y) = match reuse {
-        Some(previous) => previous.compose(layers, bounds),
-        None => backdrop(layers, prefix, bounds).or_else(|| compose_tight(layers, w, h))?,
-    };
+    let (img, x, y) = backdrop(layers, prefix, bounds, reuse.as_ref())
+        .or_else(|| reuse.map(|previous| previous.compose(layers, bounds, None)))
+        .or_else(|| compose_tight(layers, w, h))?;
     let bytes = img.px.capacity().saturating_mul(size_of::<f32>());
     let output = (Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px)), x, y);
     if bytes <= MAX_BYTES && layers.len() <= 128 {
@@ -176,11 +205,29 @@ mod tests {
         let mut layers = [make(0, Blend::Normal), make(4, Blend::Multiply), make(8, Blend::Screen), make(30, Blend::Normal)];
         for i in [3, 3, 1] {
             layers[i] = make(-3, Blend::Multiply);
-            let cached = backdrop(&layers, 3, [0, 0, 256, 256]).unwrap();
+            let cached = backdrop(&layers, 3, [0, 0, 256, 256], None).unwrap();
             let reference = compose_tight(&layers, 256, 256).unwrap();
             assert!(cached.0.px == reference.0.px);
         }
     }
+    #[test]
+    fn dirty_foreground_restarts_from_stationary_blended_pixels() {
+        use crate::blend::Blend;
+        let make = |x, y, w, h, blend| Arc::new(LayerRaster { x, y, blend, encoded_over: true, img: Image::filled(w, h, [0.24, 0.17, 0.11, 0.55]) });
+        let mut layers = [
+            make(4, 5, 256, 256, Blend::Normal),
+            make(4, 5, 256, 256, Blend::Multiply),
+            make(4, 5, 256, 256, Blend::Screen),
+            make(30, 25, 120, 100, Blend::Normal),
+        ];
+        let bounds = [4, 5, 260, 261];
+        let old = compose_tight(&layers, 260, 261).unwrap().0;
+        layers[3] = make(50, 45, 120, 100, Blend::Multiply);
+        let previous = Reuse { pixels: Arc::new(old.px), dirty: [26, 20, 166, 140] };
+        let new = backdrop(&layers, 3, bounds, Some(&previous)).unwrap();
+        assert!(new.0 == compose_tight(&layers, 260, 261).unwrap().0);
+    }
+
     #[test]
     fn dirty_region_matches_full_composition_after_motion_and_eviction() {
         use crate::blend::Blend;
@@ -202,7 +249,7 @@ mod tests {
         assert_eq!(compose_tight(&next, size.0, size.1).unwrap().0, original);
         let reuse = entry.reuse(&next, size, bounds).unwrap();
         assert_eq!(reuse.dirty, [0, 3, 15, 9]);
-        assert_eq!(reuse.compose(&next, bounds), compose_tight(&next, size.0, size.1).unwrap());
+        assert_eq!(reuse.compose(&next, bounds, None), compose_tight(&next, size.0, size.1).unwrap());
         next.swap(0, 2);
         assert!(entry.reuse(&next, size, bounds).is_none());
     }

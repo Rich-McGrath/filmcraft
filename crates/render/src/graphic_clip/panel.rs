@@ -101,9 +101,17 @@ fn relight(ink: &mut [f32; 4], [base, current]: [[f32; 4]; 2]) {
     }
 }
 
-fn backdrop(s: &mut LayerSpec, palette: Option<[[f32; 4]; 2]>) {
+fn backdrop(s: &mut LayerSpec, palette: Option<[[f32; 4]; 2]>, light: f32) {
     let Some(colors) = palette else {
         return;
+    };
+    let lift = |ink: &mut [f32; 4]| {
+        relight(ink, colors);
+        let peak = ink[..3].iter().copied().fold(0f32, f32::max);
+        let gain = 1. + light * 0.48 * (1. - peak).max(0.);
+        for channel in &mut ink[..3] {
+            *channel = (*channel * gain).min(1.);
+        }
     };
     if let Some(g) = &mut s.appearance.gradient {
         if g.radial.is_some() {
@@ -114,22 +122,37 @@ fn backdrop(s: &mut LayerSpec, palette: Option<[[f32; 4]; 2]>) {
             for c in &mut g.start[..3] {
                 *c = (*c * gain).min(1.);
             }
-            relight(&mut g.end, colors);
+            lift(&mut g.end);
+            if let Some([_, _, radius]) = &mut g.radial {
+                *radius *= 1. + light * 0.32;
+            }
             return;
         }
         if let Some(vector) = &mut g.vector {
             for (_, ink) in &mut vector.stops {
-                relight(ink, colors);
+                lift(ink);
             }
         }
-        relight(&mut g.start, colors);
-        relight(&mut g.end, colors);
+        lift(&mut g.start);
+        lift(&mut g.end);
     } else if let Some(fill) = &mut s.appearance.fill {
-        relight(fill, colors);
+        lift(fill);
     }
 }
 
-fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64) {
+fn smooth(x: f64) -> f64 {
+    let u = x.clamp(0., 1.);
+    u * u * (3. - 2. * u)
+}
+
+fn opening(time: f64, duration: f64) -> f64 {
+    if duration <= 0. {
+        return 1.;
+    }
+    smooth((time / duration - 0.33) / 0.67)
+}
+
+fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, open: f64) {
     let [x, y, r, b] = rect;
     let center = filmcraft_geom::Vec2::new(f64::from(x + r) * 0.5, f64::from(y + b) * 0.5);
     let scale = (height * 0.31 / f64::from(b - y).max(1.)).clamp(0.65, 1.);
@@ -139,12 +162,19 @@ fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64) {
     tr.scale.y *= scale;
     tr.position.y += (height * 0.51 - center.y).clamp(-height * 0.06, height * 0.06);
     tr.position.x += (width * 0.5 - center.x).clamp(-height * 0.03, height * 0.03);
+    let span = f64::from(r - x) * scale;
+    tr.position.x += (center.x - tr.position.x + span * 0.35) * (1. - open);
+    tr.scale.x *= open.max(0.001);
+    tr.opacity *= smooth(open * 8.) as f32;
 }
 
 pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
-    if !effects.iter().any(|e| e.params.contains_key("fc_badge_face")) {
+    let Some(face) = effects.iter().find(|e| e.params.contains_key("fc_badge_face") && active(e, t)) else {
         return;
-    }
+    };
+    let value = |key: &str| face.params.get(key)?.value_at(t).as_f64().filter(|v| v.is_finite());
+    let light = (value("fc_badge_light").unwrap_or_default() / 100.).clamp(0., 1.5) as f32;
+    let open = opening(value("fc_badge_clock").unwrap_or(50.), value("fc_badge_open").unwrap_or_default());
     let height = f64::from(canvas.1);
     let layers = || effects.iter().filter(|e| is_layer(e));
     let alternate = layers().zip(specs.iter()).any(|(e, s)| s.enabled && matches!(Panel::read(e, t), Some(Panel::Face)));
@@ -154,6 +184,9 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             continue;
         }
         if let LayerContent::Text(text) = &s.content {
+            if alternate {
+                s.transform.opacity *= smooth((open - 0.52) / 0.43) as f32;
+            }
             if s.appearance.shadow.is_none() {
                 let unit = (text.size * 0.06).clamp(1., 32.);
                 s.appearance.shadow = Some(Shadow { only: false, color: [0., 0., 0., 0.93], offset: (unit * 0.8, unit), size: unit * 0.18, blur: unit * 0.8 });
@@ -166,12 +199,15 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
                 s.enabled = false;
             } else {
                 s.transform.position.y += height * 0.09;
+                if face.params.contains_key("fc_badge_clock") {
+                    s.transform.position.x += height * 0.08;
+                }
             }
             continue;
         }
         if !e.params.contains_key("fc_vector_outline") {
             if !e.params.contains_key("fc_fill_link") {
-                backdrop(s, colors);
+                backdrop(s, colors, light);
             }
             continue;
         }
@@ -180,7 +216,7 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
         };
         let rect = outline(s, &xform(&layer_matrix(s)), &masks);
         if matches!(kind, Some(Panel::Face)) {
-            adjust_face(s, rect, height, f64::from(canvas.0));
+            adjust_face(s, rect, height, f64::from(canvas.0), open);
         } else {
             let [x, y, r, b] = rect.map(f64::from);
             if !alternate
@@ -190,8 +226,11 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
                 && ((y + b) * 0.5 / height - 0.42).abs() < 0.055
             {
                 s.transform.position.y += height * 0.09;
+                if face.params.contains_key("fc_badge_clock") {
+                    s.transform.position.x += height * 0.08;
+                }
             } else if !e.params.contains_key("fc_fill_link") && !e.params.contains_key("fc_mid_link") {
-                backdrop(s, colors);
+                backdrop(s, colors, light);
             }
         }
     }
@@ -206,4 +245,13 @@ fn tint_keeps_alpha_and_leaves_unrelated_paints_alone() {
     let mut red = [0.7, 0., 0., 1.];
     relight(&mut red, colors);
     assert_eq!(red, [0.7, 0., 0., 1.]);
+}
+
+#[test]
+fn opening_is_bounded_and_can_be_disabled() {
+    assert_eq!(opening(0., 0.), 1.);
+    assert_eq!(opening(0., 30.), 0.);
+    assert_eq!(opening(50., 30.), 1.);
+    let samples = (0..=50).map(|i| opening(f64::from(i), 30.)).collect::<Vec<_>>();
+    assert!(samples.windows(2).all(|p| p[0] <= p[1]));
 }

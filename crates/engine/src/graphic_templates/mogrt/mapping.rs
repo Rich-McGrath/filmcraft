@@ -1522,6 +1522,29 @@ fn mark_badge(template: &mut GraphicsTemplate, source: &Template, key: &str) {
             set(layer, "fc_panel_preview", V::Bool(true));
         }
     }
+    if let Some(l) = template.layers.iter_mut().find(|l| l.params.contains_key("fc_badge_face")) {
+        // Carry the source clock as a regular animated parameter so frame
+        // sharing cannot treat a moving entrance as a held image.
+        let mut clock = Param::new(V::Float(0.));
+        clock.put_keyframe(Tick::ZERO, V::Float(0.));
+        clock.put_keyframe(Tick((template.duration.0 / 2).max(1)), V::Float(50.));
+        l.params.insert("fc_badge_clock".into(), clock);
+        let uid = layer_uid(l);
+        for (param, name, value, max) in
+            [("fc_badge_open", "Estimated plate opening (%)", 30., 50.), ("fc_badge_light", "Estimated backdrop light (%)", 100., 150.)]
+        {
+            set(l, param, V::Float(value));
+            template.controls.push(TemplateControl {
+                id: format!("filmcraft.panel.{uid}.{param}"),
+                name: name.into(),
+                layer: uid,
+                param: param.into(),
+                kind: ControlKind::Slider,
+                min: Some(0.),
+                max: Some(max),
+            });
+        }
+    }
     let mut colors = source.items.iter().filter(|i| !i.hidden && i.label.trim().eq_ignore_ascii_case("Main Color"));
     if let Some(item) = colors.next()
         && colors.next().is_none()
@@ -1535,6 +1558,47 @@ fn mark_badge(template: &mut GraphicsTemplate, source: &Template, key: &str) {
             }
         }
     }
+}
+
+// A recovered visibility switch may already own CA. Add the adjustment
+// independently of whether the fallback checkbox had to be created.
+fn install_character_controls(template: &mut GraphicsTemplate, source: &Template) -> bool {
+    let mut targets = template.layers.iter_mut().filter(|l| l.effect == graphic::TEXT_LAYER && l.params.contains_key("fc_char_0_0")).peekable();
+    let Some(first) = targets.peek() else {
+        return false;
+    };
+    let uid = layer_uid(first);
+    let chromatic = source
+        .items
+        .iter()
+        .any(|i| !i.hidden && i.label.trim().eq_ignore_ascii_case("CA on/off") && matches!(i.role, Role::Editable { default: DefaultValue::Checkbox(_), .. }));
+    if !chromatic {
+        return false;
+    }
+    for l in targets {
+        set(l, "fc_hold_cells", V::Bool(true));
+        if layer_uid(l) == uid {
+            set(l, "fc_glitch_spread", V::Float(35.));
+        }
+    }
+    template.controls.push(TemplateControl {
+        id: format!("filmcraft.glitch.spread.{uid}"),
+        name: "Estimated glitch separation (%)".into(),
+        layer: uid,
+        param: "fc_glitch_spread".into(),
+        kind: ControlKind::Slider,
+        min: Some(0.),
+        max: Some(200.),
+    });
+    template.controls.push(TemplateControl {
+        id: format!("filmcraft.glitch.spacing.{uid}"),
+        name: "Keep character spacing during scramble".into(),
+        layer: uid,
+        param: "fc_hold_cells".into(),
+        kind: ControlKind::Checkbox,
+        ..Default::default()
+    });
+    true
 }
 
 fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_preview: bool) -> Option<(bool, Vec<String>)> {
@@ -1567,9 +1631,12 @@ fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_pre
     // Publish one color field per controller after generating the fallback
     // controls. Otherwise a second alias can overwrite edits on reapply.
     if alternate_plate(template, source) {
-        path_warnings.push("Alternate colors, end caps, shadows and backdrop lighting are estimated. Turn off the end cap preview to keep the recovered geometry and lighting.".into());
+        path_warnings.push("Plate opening, alternate colors, end caps, shadows and backdrop lighting are estimated. Turn off the end cap preview to keep the recovered geometry and lighting.".into());
     }
     bind_fills(source, template);
+    if install_character_controls(template, source) {
+        path_warnings.push("Character spacing and chromatic separation are native approximations during substitution.".into());
+    }
     if corners::install(template, source) {
         path_warnings.push("Corner squares are estimated from the visible title bounds. Turn off the square preview to see only recovered artwork.".into());
     }

@@ -1,0 +1,46 @@
+use super::*;
+use filmcraft_project::{Param, ParamValue, graphic_design::CharStyle};
+
+fn selector(text: &str, offset: f64, end: f64, opacity: f64) -> (EffectInstance, LayerSpec) {
+    let mut e = filmcraft_project::graphic::new_text_layer(text, Vec2::new(0., 0.), 60.);
+    for (j, value) in [(0, offset), (1, 0.), (2, end), (3, 0.), (4, 100.), (6, opacity)] {
+        e.params.insert(format!("fc_char_0_{j}"), Param::new(ParamValue::Float(value)));
+    }
+    let spec = graphic_specs(std::slice::from_ref(&e), Tick::ZERO, (1920, 1080)).remove(0);
+    (e, spec)
+}
+
+#[test]
+fn selector_scales_styled_fill_and_outline_without_changing_original() {
+    let (e, mut spec) = selector("ÉA", 0., 50., 50.);
+    let LayerContent::Text(text) = &mut spec.content else { unreachable!() };
+    text.runs.push((0..3, CharStyle { fill: Some([1., 0., 0., 0.6]), baseline_shift: Some(4.), ..Default::default() }));
+    let style = StrokeStyle { enabled: true, color: [0., 1., 0., 1.], width: 1., kind: 0 };
+    spec.appearance.strokes = vec![Stroke { style, runs: vec![StrokeStyle { color: [0., 0., 1., 0.8], ..style }] }];
+    let result = character_frame(&e, Tick::ZERO, &spec).unwrap();
+    let LayerContent::Text(s) = result.content else { unreachable!() };
+    assert_eq!(s.runs[0].0, 0..2);
+    assert_eq!(s.runs[1].0, 2..3);
+    assert_eq!(s.runs[0].1.fill, Some([1., 0., 0., 0.3]));
+    assert_eq!(s.runs[1].1.fill, Some([1., 0., 0., 0.6]));
+    assert!(s.runs.iter().all(|(_, c)| c.baseline_shift == Some(4.)));
+    let outline = &result.appearance.strokes[0].runs;
+    assert_eq!(outline[0].color, [0., 0., 1., 0.4]);
+    assert_eq!(outline[1].color, [0., 0., 1., 0.8]);
+    assert_eq!(spec.appearance.strokes[0].runs.len(), 1);
+}
+
+#[test]
+fn scrambling_keeps_single_line_paragraph_cell_advances() {
+    let (e, mut spec) = selector("WIDE", 12., 100., 100.);
+    let LayerContent::Text(text) = &mut spec.content else { unreachable!() };
+    text.box_width = 1000.;
+    text.align = 1;
+    let before = text_layout(text);
+    let LayerContent::Text(s) = character_frame(&e, Tick::ZERO, &spec).unwrap().content else { unreachable!() };
+    let after = text_layout(&s);
+    assert_eq!(s.text, "IUPQ");
+    for at in 0..=4 {
+        assert!((before.caret(at).0 - after.caret(at).0).abs() < 0.1);
+    }
+}
