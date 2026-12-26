@@ -12,6 +12,8 @@ enum Mode {
     Subtract,
     // Subtract a child only where its immediately following matte lets it through.
     SubtractPair,
+    PairAdd,
+    PairMatte,
     Intersect,
 }
 
@@ -333,7 +335,7 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
     // plane. Combine against its constant initial value in place.
     let mut distance_budget = EdgeBudget { comparisons: 2usize << 30, distances: 512usize << 20 };
     if samples.len() == 1 {
-        if first.mode == Mode::SubtractPair {
+        if matches!(first.mode, Mode::SubtractPair | Mode::PairAdd | Mode::PairMatte) {
             return None;
         }
         use rayon::prelude::*;
@@ -355,7 +357,7 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
                     let alpha = first.opacity * if first.inverted { 1. - *v } else { *v };
                     *v = match first.mode {
                         Mode::Add => 0. + alpha,
-                        Mode::Subtract | Mode::SubtractPair => 1. - alpha,
+                        Mode::Subtract | Mode::SubtractPair | Mode::PairAdd | Mode::PairMatte => 1. - alpha,
                         Mode::Intersect => alpha,
                     };
                 }
@@ -368,7 +370,7 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
         out.a.fill(1.)
     }
     let mut scratch = Mask { w, h, a: Vec::new() };
-    let mut child: Option<Vec<f32>> = None;
+    let mut child = None;
     let mut budget = 64usize << 20;
     for sample in samples {
         let path = sample.path(m);
@@ -387,21 +389,40 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
     child.is_none().then_some(out)
 }
 
-fn combine(out: &mut [f32], scratch: &mut Vec<f32>, sample: &Sample, child: &mut Option<Vec<f32>>) -> Option<()> {
+struct Pair {
+    child: Vec<f32>,
+    matte: Option<Vec<f32>>,
+}
+
+fn combine(out: &mut [f32], scratch: &mut Vec<f32>, sample: &Sample, child: &mut Option<Pair>) -> Option<()> {
     let alpha = |b: f32| sample.opacity * if sample.inverted { 1. - b } else { b };
-    if let Some(coverage) = child.take() {
-        if !matches!(sample.mode, Mode::Subtract | Mode::Intersect) {
-            return None;
+    if let Some(mut pair) = child.take() {
+        // Union the individual shapes before applying an inverse. Repeating
+        // the outer subtraction would darken overlapping partial coverage.
+        let union = |dst: &mut [f32], src: &[f32]| {
+            for (d, b) in dst.iter_mut().zip(src) {
+                *d += (1. - *d) * alpha(*b);
+            }
+        };
+        match sample.mode {
+            Mode::PairAdd if pair.matte.is_none() => union(&mut pair.child, scratch),
+            Mode::PairMatte => union(pair.matte.get_or_insert_with(|| vec![0.; out.len()]), scratch),
+            Mode::Intersect | Mode::Subtract => {
+                for (i, ((a, b), c)) in out.iter_mut().zip(scratch.iter()).zip(pair.child).enumerate() {
+                    let prior = pair.matte.as_ref().map_or(0., |v| v[i]);
+                    let k = prior + (1. - prior) * alpha(*b);
+                    *a *= 1. - c * if sample.mode == Mode::Subtract { 1. - k } else { k };
+                }
+                return Some(());
+            }
+            _ => return None,
         }
-        for ((a, b), c) in out.iter_mut().zip(scratch.iter()).zip(coverage) {
-            let k = alpha(*b);
-            *a *= 1. - c * if sample.mode == Mode::Subtract { 1. - k } else { k };
-        }
+        *child = Some(pair);
     } else if sample.mode == Mode::SubtractPair {
         for b in scratch.iter_mut() {
             *b = alpha(*b);
         }
-        *child = Some(std::mem::take(scratch));
+        *child = Some(Pair { child: std::mem::take(scratch), matte: None });
     } else {
         for (a, &b) in out.iter_mut().zip(scratch.iter()) {
             let k = alpha(b);
@@ -409,7 +430,7 @@ fn combine(out: &mut [f32], scratch: &mut Vec<f32>, sample: &Sample, child: &mut
                 Mode::Add => *a + (1. - *a) * k,
                 Mode::Subtract => *a * (1. - k),
                 Mode::Intersect => *a * k,
-                Mode::SubtractPair => return None,
+                Mode::SubtractPair | Mode::PairAdd | Mode::PairMatte => return None,
             };
         }
     }
@@ -447,6 +468,9 @@ fn inverse_child_preserves_the_hole_and_prior_coverage() {
         vertices: [[0., 0.], [8., 0.], [8., 8.], [0., 8.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]).to_vec(),
     };
     let m = [1., 0., 0., 1., 0., 0.];
+    let group = [sample(Mode::SubtractPair, 0.5), sample(Mode::PairAdd, 0.5), sample(Mode::PairMatte, 0.5), sample(Mode::Subtract, 0.5)];
+    assert_eq!(coverage(&group, &m, (0, 0), 8, 8).unwrap().a[36], 1. - 0.75 * 0.25);
+    assert!(coverage(&group[1..], &m, (0, 0), 8, 8).is_none());
     for (mode, expected) in [(Mode::Intersect, 0.4375), (Mode::Subtract, 0.3125)] {
         let stack = [sample(Mode::Intersect, 0.5), sample(Mode::SubtractPair, 0.5), sample(mode, 0.25)];
         assert!(coverage(&stack[..2], &m, (0, 0), 8, 8).is_none());
