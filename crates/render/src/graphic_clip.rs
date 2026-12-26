@@ -550,7 +550,7 @@ fn paint_mixed_gradient(input: MixedGradient<'_>) {
 
 /// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
 pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
-    raster_masked(spec, m, cw, ch, &[], None)
+    raster_masked(spec, m, cw, ch, &[], None, false)
 }
 
 fn stroke_extent(spec: &LayerSpec) -> f32 {
@@ -676,7 +676,7 @@ fn layer_cover(text: Option<&Layout>, shape: Option<&filmcraft_text::Path>, m: &
     cover
 }
 
-fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>) -> Option<LayerRaster> {
+fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>, subpixel: bool) -> Option<LayerRaster> {
     // The first outline supplies geometry. Its group alpha belongs on
     // the completed shape, including strokes outside the filled path.
     let group_alpha = masks.first().filter(|s| s.outline && matches!(spec.content, LayerContent::Shape(_))).map_or(1., |s| s.opacity);
@@ -720,7 +720,15 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     let (x0, y0, w, h) = raster_window(bb, margin, cw, ch)?;
     let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, m, (x0, y0), w, h)?) };
     let mut under = None;
-    let mut cover = layer_cover(text.as_deref(), shape.as_ref(), m, (x0, y0), (w, h));
+    // Fitted animated rows use their outline centers for reflow. The
+    // ordinary glyph cache snaps baselines to whole pixels, which loses
+    // the fractional displacement each time a substitution changes.
+    let mut cover = if subpixel && let Some(l) = text.as_deref().filter(|l| l.glyphs.len() <= 128 && l.lines.len() == 1) {
+        let path = render::layout_path(l, m);
+        layer_cover(None, Some(&path), m, (x0, y0), (w, h))
+    } else {
+        layer_cover(text.as_deref(), shape.as_ref(), m, (x0, y0), (w, h))
+    };
     if let Some(grid) = &ap.grid {
         let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
         if let (Some(alpha), Some(color)) = (&clip, ap.fill)
@@ -835,10 +843,10 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None, None))
+    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None, None, false))
 }
 
-type PaintPass = (Blend, bool, Option<Overlay>, Option<TextRamp>, Option<panel::Panel>);
+type PaintPass = (Blend, bool, Option<Overlay>, Option<TextRamp>, Option<panel::Panel>, bool);
 fn cached(
     spec: &LayerSpec,
     m: &Xform,
@@ -846,11 +854,12 @@ fn cached(
     ch: usize,
     masks: &[native_mask::Sample],
     glow: Option<Glow>,
-    (blend, encoded_over, overlay, style, panel): PaintPass,
+    (blend, encoded_over, overlay, style, panel, subpixel): PaintPass,
 ) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     blend.index().hash(&mut hs);
     encoded_over.hash(&mut hs);
+    subpixel.hash(&mut hs);
     panel.hash(&mut hs);
     if let Some(g) = &style {
         format!("{g:?}").hash(&mut hs);
@@ -875,7 +884,7 @@ fn cached(
         384usize << 20
     };
     raster_cache::get_or_render(hs.finish(), budget, || {
-        let mut r = raster_masked(spec, m, cw, ch, masks, glow).or_else(|| {
+        let mut r = raster_masked(spec, m, cw, ch, masks, glow, subpixel).or_else(|| {
             if !matches!(panel, Some(panel::Panel::BackRail(..))) {
                 return None;
             }
@@ -1537,6 +1546,10 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
         _ => Blend::Normal,
     };
     let encoded = matches!(effect.params.get("fc_encoded_over").map(|p| &p.value), Some(filmcraft_project::ParamValue::Bool(true)));
+    let subpixel = ["fc_fitted_width", "fc_char_0_0", "fc_hold_cells"].iter().all(|key| effect.params.contains_key(*key))
+        && spec.appearance.strokes.is_empty()
+        && spec.appearance.gradient.is_none()
+        && matches!(&spec.content, LayerContent::Text(s) if s.runs.iter().all(|(_, style)| style.fill.is_none()));
     cached(
         spec,
         &xform(&m.then_apply(&layer_matrix(spec))),
@@ -1544,7 +1557,7 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
         h,
         &masks,
         Glow::read(effect, t),
-        (blend, encoded, Overlay::read(effect, t), TextRamp::read(effect, t), panel),
+        (blend, encoded, Overlay::read(effect, t), TextRamp::read(effect, t), panel, subpixel),
     )
 }
 

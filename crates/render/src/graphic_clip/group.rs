@@ -41,6 +41,34 @@ fn fitted_anchor(rows: &[(usize, usize, &EffectInstance)], specs: &[LayerSpec], 
     Some([Vec2::new(center[0]?, mid), Vec2::new(center[1]?, mid)])
 }
 
+// The initial width fit estimates the gutter as half the smaller
+// height. Where the title has matching corner decoration, use its side
+// as the spacing unit. Adjust only near the original estimated gap.
+fn fit_corner_gap(rows: &[(usize, usize, &EffectInstance)], specs: &mut [LayerSpec]) -> Option<()> {
+    let mut primary = [None; 2];
+    for &(i, row, layer) in rows {
+        if layer.params.contains_key("fc_pass_shift") {
+            continue;
+        }
+        if specs[i].transform.rotation != 0. || primary[row].replace(super::text_ink_bounds(&specs[i])?).is_some() {
+            return None;
+        }
+    }
+    let [l, top, r, base] = primary[0]?;
+    let [x, next, right, bottom] = primary[1]?;
+    let (a, b) = (base - top, bottom - next);
+    let estimated = a.min(b) * 0.5;
+    let side = corners::side((r - l).max(right - x), a.max(b));
+    if (next - base - estimated).abs() > estimated * 0.1 || (side - estimated).abs() > estimated * 0.2 {
+        return None;
+    }
+    let half = (side - estimated) * 0.5;
+    for &(i, row, _) in rows {
+        specs[i].transform.position.y += if row == 0 { -half } else { half };
+    }
+    Some(())
+}
+
 // On edited two-line titles, apply the same common-width constraint at
 // evaluation time. Never rewrite position, size, masks or animation keys.
 // Measure using the original point sizes so manual size edits survive.
@@ -70,6 +98,9 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
         rows.push((i, row as usize, layer));
     }
     if !changed {
+        if effects.iter().any(|e| e.params.contains_key("fc_corner_preview")) && rows.iter().any(|(_, _, e)| e.params.contains_key("fc_width_follower")) {
+            return fit_corner_gap(&rows, specs);
+        }
         return None;
     }
     for &(i, row, layer) in &rows {
