@@ -20,6 +20,7 @@ pub(crate) struct Stack {
     end: i64,
     epoch: u64,
     views: Vec<wgpu::TextureView>,
+    holds: HoldWindow,
     // Only when every visible input is invariant for the entire cached span.
     still: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -131,6 +132,29 @@ fn held_title_frame(project: &filmcraft_project::Project, q: &filmcraft_project:
     found
 }
 
+// Scoped to one Stack (document epoch, render revision and preview range).
+// Repaints while waiting for a plan should not repeatedly sample its masks.
+#[derive(Default)]
+struct HoldWindow(std::collections::VecDeque<(i64, bool)>);
+
+impl HoldWindow {
+    fn held(&mut self, frame: i64, check: impl FnOnce() -> bool) -> bool {
+        if let Some((_, held)) = self.0.iter().find(|(f, _)| *f == frame) {
+            return *held;
+        }
+        let held = check();
+        if self.0.len() == 16 {
+            self.0.pop_front();
+        }
+        self.0.push_back((frame, held));
+        held
+    }
+
+    fn needs_plan(&mut self, first: i64, frame: i64, still: bool, check: impl FnOnce() -> bool) -> bool {
+        frame == first || (!still && !self.held(frame, check))
+    }
+}
+
 fn lookahead(width: u32) -> i64 {
     if width == 1920 { 4 } else { 2 }
 }
@@ -216,11 +240,14 @@ impl Stack {
         }
         true
     }
+    fn request_plan(&mut self, preroll: bool, first: i64, frame: i64, check: impl FnOnce() -> bool) -> bool {
+        !preroll || self.on_disk() || self.holds.needs_plan(first, frame, self.still, check)
+    }
     fn reuse_held(&mut self, preroll: bool, first: i64, end: i64, project: &filmcraft_project::Project, q: &filmcraft_project::Sequence) {
         if preroll && !self.still && !self.on_disk() && !self.views.is_empty() {
             for _ in 0..12 {
                 let frame = first + self.views.len() as i64;
-                if frame >= end || !held_title_frame(project, q, frame) {
+                if frame >= end || !self.holds.held(frame, || held_title_frame(project, q, frame)) {
                     break;
                 }
                 let Some(view) = self.views.last().cloned() else { break };
@@ -411,7 +438,9 @@ impl FilmcraftApp {
             // Feed the workers in order. Two eight-layer 4K plans already
             // occupy almost the entire normal plan cache.
             let ahead = lookahead(w);
-            for f in next.frame..(next.frame + ahead).min(end) {
+            // The in-memory path appends held views directly.
+            let upcoming = next.frame..(next.frame + ahead).min(end);
+            for f in upcoming.filter(|&f| c.request_plan(preroll, first.frame, f, || held_title_frame(&self.session.project, q, f))) {
                 self.frames.request(FrameKey { frame: f, ..next }, rate.tick_of(f), 1.0, &self.session.project, 1);
             }
             c.preparing = preroll;
@@ -526,6 +555,22 @@ impl FilmcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lookahead_skips_holds_but_always_requests_the_first_picture() {
+        let mut holds = HoldWindow::default();
+        assert!(holds.needs_plan(12, 12, true, || panic!("no prior frame")));
+        assert!(!holds.needs_plan(12, 13, true, || panic!("fixed stack")));
+        assert!(!holds.needs_plan(12, 13, false, || true));
+        assert!(holds.needs_plan(12, 14, false, || false));
+        assert!(holds.held(13, || panic!("already sampled")));
+        assert!(!holds.held(14, || panic!("already sampled")));
+        for f in 15..40 {
+            assert!(!holds.held(f, || false));
+        }
+        assert_eq!(holds.0.len(), 16);
+        assert!(!holds.held(13, || false));
+    }
+
     #[test]
     fn returning_to_normal_lag_resets_the_extended_window() {
         let now = Instant::now();

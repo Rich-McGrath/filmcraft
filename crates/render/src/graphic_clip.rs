@@ -1120,7 +1120,10 @@ struct Overlay {
 }
 impl Overlay {
     fn read(effect: &EffectInstance, t: Tick) -> Option<Self> {
-        let color = effect.params.get("fc_style_color")?.value_at(t).as_color()?;
+        let mut color = effect.params.get("fc_style_color")?.value_at(t).as_color()?;
+        if let Some(opacity) = effect.params.get("fc_overlay_opacity") {
+            color[3] = opacity.value_at(t).as_f64()? as f32;
+        }
         let filmcraft_project::ParamValue::Text(mode) = &effect.params.get("fc_style_mode")?.value else { return None };
         let mode = match mode.as_str() {
             "normal" => Blend::Normal,

@@ -454,6 +454,23 @@ fn bb(e: &EffectInstance, id: &str, t: Tick) -> bool {
 fn cc(e: &EffectInstance, id: &str, t: Tick) -> [f32; 4] {
     val(e, id, t).as_color().unwrap_or([1.0, 1.0, 1.0, 1.0])
 }
+// A tritone is piecewise linear in its palette. Change only the
+// midtone contribution, retaining source alpha and the other two colors.
+fn paint_color(e: &EffectInstance, id: &str, t: Tick) -> [f32; 4] {
+    let mut paint = cc(e, id, t);
+    if e.params.contains_key("fc_mid_weights") && matches!(id, "fill_color" | "stroke_color") {
+        let weights = vv(e, "fc_mid_weights", t);
+        let weight = if id == "fill_color" { weights.x } else { weights.y } as f32;
+        let old = cc(e, "fc_mid_original", t);
+        let new = cc(e, "fc_mid_color", t);
+        if (0.0..=1.).contains(&weight) && new != old {
+            for i in 0..3 {
+                paint[i] = (paint[i] + (new[i] - old[i]) * weight).clamp(0., 1.);
+            }
+        }
+    }
+    paint
+}
 fn ch(e: &EffectInstance, id: &str, t: Tick) -> u32 {
     match val(e, id, t) {
         ParamValue::Choice(c) => c,
@@ -516,7 +533,7 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
     };
     let mut strokes = Vec::new();
     for (on, c, w, k) in [("stroke", "stroke_color", "stroke_width", "stroke_type"), ("stroke2", "stroke2_color", "stroke2_width", "stroke2_type")] {
-        let style = StrokeStyle { enabled: bb(e, on, t), color: cc(e, c, t), width: ff(e, w, t).clamp(0.0, 1000.0), kind: ch(e, k, t) };
+        let style = StrokeStyle { enabled: bb(e, on, t), color: paint_color(e, c, t), width: ff(e, w, t).clamp(0.0, 1000.0), kind: ch(e, k, t) };
         let runs: Vec<_> = match &content {
             LayerContent::Text(text) => text.runs.iter().map(|(_, s)| style.with_char_style(s, on == "stroke2")).collect(),
             LayerContent::Shape(_) => Vec::new(),
@@ -575,7 +592,7 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
         content,
         appearance: Appearance {
             grid,
-            fill: bb(e, "fill", t).then(|| cc(e, "fill_color", t)),
+            fill: bb(e, "fill", t).then(|| paint_color(e, "fill_color", t)),
             gradient: show_gradient.then(|| LinearGradient {
                 vector,
                 start: cc(e, "gradient_start", t),

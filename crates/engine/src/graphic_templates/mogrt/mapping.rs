@@ -534,6 +534,21 @@ fn apply_projection_flags(native: &mut EffectInstance, fill_id: Option<String>, 
 
 // Trace one published color to all affected instances. A text group can
 // contain several differently colored copies, each with its own source.
+fn link_plate_colors(plate: &mut EffectInstance, mid: Option<(String, [f32; 4], [f32; 2])>, overlay: Option<String>) {
+    if let Some((id, color, [fill, stroke])) = mid {
+        set(plate, "fc_mid_link", V::Text(id));
+        set(plate, "fc_mid_color", V::Color(color));
+        set(plate, "fc_mid_original", V::Color(color));
+        set(plate, "fc_mid_weights", V::Vec2(Vec2::new(fill.into(), stroke.into())));
+    }
+    if let Some(id) = overlay
+        && let Some(color) = plate.params.get("fc_style_color").and_then(|p| p.value.as_color())
+    {
+        set(plate, "fc_overlay_opacity", V::Float(color[3].into()));
+        set(plate, "fc_overlay_link", V::Text(id));
+    }
+}
+
 fn link_ramp(plate: &mut EffectInstance, links: [Option<String>; 2]) {
     for (link, key) in links.into_iter().zip(["fc_ramp_start_link", "fc_ramp_end_link"]) {
         if let Some(id) = link {
@@ -912,7 +927,7 @@ fn bind_fills(source: &Template, template: &mut GraphicsTemplate) {
                 continue;
             };
             let uid = layer_uid(layer);
-            template.controls.retain(|c| c.layer != uid || c.param != param);
+            template.controls.retain(|c| c.layer != uid || c.param != param || c.kind != ControlKind::Color);
             if bound.insert(id) {
                 template.controls.push(TemplateControl {
                     id: id.clone(),
@@ -963,9 +978,12 @@ pub(super) fn partial_text(
         let fill_id = input.fill_source().and_then(lookup);
         let glow_ids = input.glow_sources().map(|s| s.and_then(lookup));
         if matches!(input.content, Content::Rectangle { .. }) {
+            let mid = input.midtone().and_then(|(src, c, w)| Some((lookup(src)?, c, w)));
+            let overlay = input.overlay_source().and_then(lookup);
             let links = input.ramp_sources().map(|s| s.and_then(lookup));
             if let Some(mut plate) = build_plate(input, clock, duration, colors) {
                 link_ramp(&mut plate, links);
+                link_plate_colors(&mut plate, mid, overlay);
                 apply_projection_flags(&mut plate, fill_id, false, false, false);
                 template.layers.push(plate);
                 ensure_uids(&mut template.layers);
@@ -1047,12 +1065,14 @@ pub(super) fn partial_text(
         return None;
     }
     template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
-    bind_fills(source, template);
     let source_glow = bind_glow_preview(template);
     let mut path_warnings = Vec::new();
     artwork_controls(template, rect_preview, &mut path_warnings);
     shape_preview(template, &mut path_warnings);
     path_controls(template, &mut path_warnings);
+    // Publish one color field per controller after generating the fallback
+    // controls. Otherwise a second alias can overwrite edits on reapply.
+    bind_fills(source, template);
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {
         let uid = layer_uid(layer);
         template.controls.push(TemplateControl {

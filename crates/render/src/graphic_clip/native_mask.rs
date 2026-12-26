@@ -10,6 +10,8 @@ use serde::Deserialize;
 enum Mode {
     Add,
     Subtract,
+    // Subtract a child only where its immediately following matte lets it through.
+    SubtractPair,
     Intersect,
 }
 
@@ -331,6 +333,9 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
     // plane. Combine against its constant initial value in place.
     let mut distance_budget = EdgeBudget { comparisons: 2usize << 30, distances: 512usize << 20 };
     if samples.len() == 1 {
+        if first.mode == Mode::SubtractPair {
+            return None;
+        }
         use rayon::prelude::*;
         let path = first.path(m);
         let edges: usize = path.contours.iter().map(Vec::len).sum();
@@ -350,7 +355,7 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
                     let alpha = first.opacity * if first.inverted { 1. - *v } else { *v };
                     *v = match first.mode {
                         Mode::Add => 0. + alpha,
-                        Mode::Subtract => 1. - alpha,
+                        Mode::Subtract | Mode::SubtractPair => 1. - alpha,
                         Mode::Intersect => alpha,
                     };
                 }
@@ -359,10 +364,11 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
         return Some(out);
     }
     let mut out = Mask::new(w, h);
-    if matches!(first.mode, Mode::Subtract | Mode::Intersect) {
+    if matches!(first.mode, Mode::Subtract | Mode::SubtractPair | Mode::Intersect) {
         out.a.fill(1.)
     }
     let mut scratch = Mask { w, h, a: Vec::new() };
+    let mut child: Option<Vec<f32>> = None;
     let mut budget = 64usize << 20;
     for sample in samples {
         let path = sample.path(m);
@@ -376,16 +382,38 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
             drop(std::mem::take(&mut scratch.a));
             scratch.a = edge_coverage(sample, &path, m, origin, w, h, &mut distance_budget)?;
         }
-        for (a, &b) in out.a.iter_mut().zip(&scratch.a) {
-            let alpha = sample.opacity * if sample.inverted { 1. - b } else { b };
+        combine(&mut out.a, &mut scratch.a, sample, &mut child)?;
+    }
+    child.is_none().then_some(out)
+}
+
+fn combine(out: &mut [f32], scratch: &mut Vec<f32>, sample: &Sample, child: &mut Option<Vec<f32>>) -> Option<()> {
+    let alpha = |b: f32| sample.opacity * if sample.inverted { 1. - b } else { b };
+    if let Some(coverage) = child.take() {
+        if !matches!(sample.mode, Mode::Subtract | Mode::Intersect) {
+            return None;
+        }
+        for ((a, b), c) in out.iter_mut().zip(scratch.iter()).zip(coverage) {
+            let k = alpha(*b);
+            *a *= 1. - c * if sample.mode == Mode::Subtract { 1. - k } else { k };
+        }
+    } else if sample.mode == Mode::SubtractPair {
+        for b in scratch.iter_mut() {
+            *b = alpha(*b);
+        }
+        *child = Some(std::mem::take(scratch));
+    } else {
+        for (a, &b) in out.iter_mut().zip(scratch.iter()) {
+            let k = alpha(b);
             *a = match sample.mode {
-                Mode::Add => *a + (1. - *a) * alpha,
-                Mode::Subtract => *a * (1. - alpha),
-                Mode::Intersect => *a * alpha,
+                Mode::Add => *a + (1. - *a) * k,
+                Mode::Subtract => *a * (1. - k),
+                Mode::Intersect => *a * k,
+                Mode::SubtractPair => return None,
             };
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// Apply alpha once to premultiplied artwork. A drop shadow, computed from
@@ -407,6 +435,25 @@ pub(super) fn finish(px: &mut [f32], mask: &Mask, shadow: Option<(Mask, [f32; 4]
     }
 }
 
+#[test]
+fn inverse_child_preserves_the_hole_and_prior_coverage() {
+    let sample = |mode, opacity| Sample {
+        outline: false,
+        mode,
+        inverted: false,
+        opacity,
+        feather: 0.,
+        expansion: 0.,
+        vertices: [[0., 0.], [8., 0.], [8., 8.], [0., 8.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]).to_vec(),
+    };
+    let m = [1., 0., 0., 1., 0., 0.];
+    for (mode, expected) in [(Mode::Intersect, 0.4375), (Mode::Subtract, 0.3125)] {
+        let stack = [sample(Mode::Intersect, 0.5), sample(Mode::SubtractPair, 0.5), sample(mode, 0.25)];
+        assert!(coverage(&stack[..2], &m, (0, 0), 8, 8).is_none());
+        let mask = coverage(&stack, &m, (0, 0), 8, 8).unwrap();
+        assert_eq!(mask.a[36], expected);
+    }
+}
 #[test]
 fn single_feathered_mask_matches_stack_with_neutral_layer() {
     let sample = |mode, inverted, opacity| Sample {

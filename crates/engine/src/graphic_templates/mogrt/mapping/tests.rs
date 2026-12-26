@@ -518,6 +518,15 @@ fn estimated_shading_requires_matching_pairs_and_unpainted_contours() {
 }
 
 #[test]
+fn tritone_edits_preserve_alpha_and_unlinked_paint() {
+    let mut shape = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(30., 60.), vec![]);
+    set(&mut shape, "fill_color", V::Color([0.5, 0., 0., 0.25]));
+    link_plate_colors(&mut shape, Some(("mid".into(), [1., 0., 0., 1.], [0.5, 0.])), None);
+    set(&mut shape, "fc_mid_color", V::Color([0., 1., 0., 1.]));
+    let spec = graphic::eval_layer(&shape, Tick::ZERO, (100, 100)).unwrap();
+    assert_eq!(spec.appearance.fill, Some([0., 0.5, 0., 0.25]));
+}
+#[test]
 fn ramp_colors_follow_proven_links_only() {
     let mut shape = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(30., 60.), vec![]);
     set(&mut shape, "gradient_start", V::Color([1., 0., 0., 1.]));
