@@ -46,6 +46,7 @@ pub(super) struct Pass {
     path: String,
     parents: Vec<Param>,
     local: Param,
+    spatial: Option<super::spaces::Placement>,
 }
 
 impl Pass {
@@ -57,7 +58,7 @@ impl Pass {
         };
         let path = groups.iter().map(|g| id(g).to_string()).collect::<Vec<_>>().join("/");
         let parents = groups.iter().map(|g| opacity(g.2, &g.3)).collect::<Option<_>>()?;
-        Some(Self { path, parents, local: opacity(local.0, local.1)? })
+        Some(Self { path, parents, local: opacity(local.0, local.1)?, spatial: None })
     }
 
     fn install(self, layer: &mut EffectInstance) {
@@ -67,6 +68,9 @@ impl Pass {
         }
         // Replace the flattened opacity so the group is applied only once.
         layer.params.insert("opacity".into(), self.local);
+        if let Some(spatial) = self.spatial {
+            spatial.install(layer);
+        }
     }
 }
 
@@ -76,11 +80,23 @@ pub(super) fn install(pass: Option<Pass>, layer: &mut EffectInstance) {
     }
 }
 
-pub(super) fn passes(layers: &[Layer], clock: (u64, u64), duration: Tick) -> Option<Vec<Option<Pass>>> {
+pub(super) fn passes(layers: &[Layer], clock: (u64, u64), duration: Tick, canvas: [u32; 2]) -> Option<Vec<Option<Pass>>> {
+    let active = enabled(layers);
+    let spatial = super::spaces::available(layers, &active);
     layers
         .iter()
-        .zip(enabled(layers))
-        .map(|(layer, active)| if active { Pass::new(layer.nested_groups(), layer.local_opacity(), clock, duration).map(Some) } else { Some(None) })
+        .zip(active)
+        .zip(spatial)
+        .map(|((layer, active), spatial)| {
+            if !active {
+                return Some(None);
+            }
+            let mut pass = Pass::new(layer.nested_groups(), layer.local_opacity(), clock, duration)?;
+            if spatial {
+                pass.spatial = super::spaces::Placement::new(layer, clock, duration, canvas);
+            }
+            Some(Some(pass))
+        })
         .collect()
 }
 

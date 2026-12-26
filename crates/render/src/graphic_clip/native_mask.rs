@@ -43,7 +43,7 @@ fn opaque() -> f32 {
     1.
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Sample {
     pub(super) outline: bool,
     mode: Mode,
@@ -179,20 +179,36 @@ fn tracks(json: &str) -> Option<std::sync::Arc<Vec<Track>>> {
     Some(data)
 }
 pub(super) fn at(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec) -> Option<Vec<Sample>> {
-    let Some(p) = layer.params.get("fc_native_mask") else { return Some(Vec::new()) };
+    at_skipping(layer, t, spec, &[])
+}
+
+/// Group paths use composition pixels. Neither text fitting nor the
+/// shape-outline convention applies to their first path.
+pub(super) fn group(json: &str, t: Tick) -> Option<Vec<Sample>> {
+    if json.len() > 1 << 20 {
+        return None;
+    }
+    tracks(json)?.iter().map(|track| track.sample(t.0)).collect()
+}
+
+pub(super) fn at_skipping(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec, skip: &[usize]) -> Option<Vec<Sample>> {
+    let Some(p) = layer.params.get("fc_native_mask") else { return skip.is_empty().then(Vec::new) };
     let ParamValue::Text(json) = &p.value else { return None };
     if json.len() > 1 << 20 {
         return None;
     }
     let tracks = tracks(json)?;
-    if !(1..=16).contains(&tracks.len()) {
+    if skip.len() > tracks.len() || skip.iter().enumerate().any(|(i, &k)| k >= tracks.len() || skip[..i].contains(&k)) {
         return None;
     }
-    let mut samples: Vec<_> = tracks.iter().map(|track| track.sample(t.0)).collect::<Option<_>>()?;
-    if tracks.len() == 1 && matches!(layer.params.get("fc_fit_text_matte").map(|p| &p.value), Some(ParamValue::Bool(true))) {
+    let mut samples: Vec<_> = tracks.iter().enumerate().filter(|(i, _)| !skip.contains(i)).map(|(_, track)| track.sample(t.0)).collect::<Option<_>>()?;
+    if tracks.len() == 1 && !samples.is_empty() && matches!(layer.params.get("fc_fit_text_matte").map(|p| &p.value), Some(ParamValue::Bool(true))) {
         fit_text(&tracks[0], &mut samples[0], super::layer_local_bounds(spec));
     }
     if matches!(layer.params.get("fc_vector_outline").map(|p| &p.value), Some(ParamValue::Bool(true))) {
+        if skip.contains(&0) {
+            return None;
+        }
         let first = samples.first_mut()?;
         if !matches!(first.mode, Mode::Add) || first.inverted || first.feather != 0. || first.expansion != 0. {
             return None;
@@ -203,6 +219,10 @@ pub(super) fn at(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec) -> Op
 }
 
 impl Sample {
+    pub(super) fn storage_bytes(&self) -> usize {
+        size_of::<Self>() + self.vertices.len() * size_of::<[f32; 6]>()
+    }
+
     pub(super) fn path(&self, m: &Xform) -> Path {
         let mut path = Path::new();
         let mut prev = self.vertices[self.vertices.len() - 1];
@@ -539,6 +559,23 @@ fn fitted_text_matte_preserves_hidden_start_and_encloses_wider_text() {
     let end = fitted(10);
     assert!(end[0][0] < -20. && end[1][0] > 120. && end[0][1] < -8.);
     assert!((fitted(5)[1][0] - (end[0][0] + end[1][0]) * 0.5).abs() < 0.001);
+}
+
+#[test]
+fn projected_mask_is_removed_once_without_stripping_the_leaf_outline() {
+    use filmcraft_geom::Vec2;
+    use filmcraft_project::{Param, graphic::new_shape_layer};
+    let mut leaf = new_shape_layer(0, Vec2::new(10., 10.), Vec2::new(20., 20.), vec![]);
+    let keys = r#"[{"tick":0,"vertices":[[0,0,0,0,0,0],[10,0,0,0,0,0],[5,5,0,0,0,0]]}]"#;
+    let json = format!(r#"[{{"mode":"add","keys":{keys}}},{{"mode":"intersect","keys":{keys}}}]"#);
+    leaf.params.insert("fc_native_mask".into(), Param::new(ParamValue::Text(json)));
+    leaf.params.insert("fc_vector_outline".into(), Param::new(ParamValue::Bool(true)));
+    let spec = super::eval_layer(&leaf, Tick::ZERO, (20, 20)).unwrap();
+    let read = |skip: &[usize]| at_skipping(&leaf, Tick::ZERO, &spec, skip);
+    assert_eq!(read(&[]).unwrap().len(), 2);
+    let kept = read(&[1]).unwrap();
+    assert!(kept.len() == 1 && kept[0].outline);
+    assert!(read(&[0]).is_none() && read(&[2]).is_none() && read(&[1, 1]).is_none());
 }
 
 #[test]

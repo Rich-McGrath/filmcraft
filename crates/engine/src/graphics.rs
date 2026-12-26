@@ -434,22 +434,29 @@ fn nested_summary(effects: &[EffectInstance]) -> Value {
     let mut groups = std::collections::HashSet::new();
     let mut animated = std::collections::HashSet::new();
     let (mut layers, mut depth) = (0, 0);
+    let (mut spatial, mut masks) = (0, 0);
+    let mut masked = std::collections::HashSet::new();
     for e in effects {
         let Some(ParamValue::Text(path)) = e.params.get("fc_nested_path").map(|p| &p.value) else { continue };
         if path.len() > 167 || path.is_empty() {
             continue;
         }
         layers += 1;
+        spatial += usize::from(e.params.contains_key("fc_nested_local"));
+        masks += usize::from(matches!(e.params.get("fc_nested_skip").map(|v|&v.value),Some(ParamValue::Text(s)) if !s.is_empty()));
         for (i, end) in path.match_indices('/').map(|(index, _)| index).chain(std::iter::once(path.len())).take(8).enumerate() {
             let prefix = &path[..end];
             groups.insert(prefix);
+            if e.params.contains_key(&format!("fc_nested_mask_{i}")) {
+                masked.insert(prefix);
+            }
             depth = depth.max(i + 1);
             if e.params.get(&format!("fc_nested_{i}")).is_some_and(Param::is_animated) {
                 animated.insert(prefix);
             }
         }
     }
-    json!({"layers":layers,"groups":groups.len(),"maxDepth":depth,"animatedGroups":animated.len()})
+    json!({"layers":layers,"groups":groups.len(),"maxDepth":depth,"animatedGroups":animated.len(),"spatialLayers":spatial,"maskLayers":masks,"maskedGroups":masked.len()})
 }
 
 fn list_layers(s: &Session, clip: ClipId) -> Result<Value> {

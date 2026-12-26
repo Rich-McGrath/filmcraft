@@ -1094,7 +1094,7 @@ fn narrow_positive_mask_crops_storage_without_moving_the_gradient() {
     let masks = native_mask::at(&e, Tick::ZERO, &s).unwrap();
     let m = [5., 0., 0., 5., 400., 300.];
     let full = raster_layer(&s, &m, 800, 600).unwrap();
-    let crop = raster_masked(&s, &m, 800, 600, &masks, None, GlyphMode::Normal).unwrap();
+    let crop = raster_masked(&s, &m, 800, 600, (&masks, &m), None, GlyphMode::Normal).unwrap();
     assert!(crop.img.w < full.img.w / 2);
     for x in [351, 380, 430, 448] {
         assert_eq!(crop.img.get((x - crop.x) as usize, (300 - crop.y) as usize), full.img.get((x - full.x) as usize, (300 - full.y) as usize));
@@ -1115,7 +1115,7 @@ fn cropped_shadow_matches_unbounded_mask() {
     ]));
     let render = |layer| {
         let masks = native_mask::at(layer, Tick::ZERO, &s).unwrap();
-        raster_masked(&s, &[5., 0., 0., 5., 400., 300.], 800, 600, &masks, None, GlyphMode::Normal).unwrap()
+        raster_masked(&s, &[5., 0., 0., 5., 400., 300.], 800, 600, (&masks, &[5., 0., 0., 5., 400., 300.]), None, GlyphMode::Normal).unwrap()
     };
     let small = render(&e);
     let large = render(&alt);
@@ -1131,4 +1131,70 @@ fn cropped_shadow_matches_unbounded_mask() {
             }
         }
     }
+}
+
+#[test]
+fn nested_mask_stays_on_its_canvas_when_a_child_moves() {
+    use filmcraft_project::Param;
+    let mut layer = new_shape_layer(0, Vec2::new(50., 50.), Vec2::new(60., 60.), vec![]);
+    let mut add = |key: &str, value: ParamValue| {
+        layer.params.insert(key.to_owned(), Param::new(value));
+    };
+    add("fc_nested_canvas", ParamValue::Vec2(Vec2::new(100., 100.)));
+    add("fc_nested_0", ParamValue::Float(100.));
+    for (key, text) in [
+        ("fc_nested_path", "42"),
+        ("fc_nested_base", "[[0,[50,50,0,0,100,100,0]]]"),
+        ("fc_nested_motion_0", "[[0,[50,50,20,20,100,100,0]]]"),
+        ("fc_nested_local", "[[0,[20,20,0,0,100,100,0]]]"),
+        ("fc_nested_skip", "0"),
+        ("fc_nested_mask_0", r#"[{"mode":"add","keys":[{"tick":0,"vertices":[[5,5,0,0,0,0],[35,5,0,0,0,0],[35,35,0,0,0,0],[5,35,0,0,0,0]]}]}]"#),
+        ("fc_native_mask", r#"[{"mode":"add","keys":[{"tick":0,"vertices":[[-15,-15,0,0,0,0],[15,-15,0,0,0,0],[15,15,0,0,0,0],[-15,15,0,0,0,0]]}]}]"#),
+    ] {
+        add(key, ParamValue::Text(text.into()));
+    }
+    let draw = |layer: &EffectInstance| {
+        let mut out = Image::new(100, 100);
+        render_graphic_layers(std::slice::from_ref(layer), Tick::ZERO, (100, 100), &Affine::IDENTITY, &mut out);
+        ink_box(&out)
+    };
+    let rect = draw(&layer).unwrap();
+    assert_eq!(rect, [35, 35, 64, 64]);
+    set(&mut layer, "position", ParamValue::Vec2(Vec2::new(60., 50.)));
+    assert_eq!(draw(&layer), Some(rect));
+    set(&mut layer, "position", ParamValue::Vec2(Vec2::new(75., 50.)));
+    assert_eq!(draw(&layer), Some([45, 35, 64, 64]));
+    layer.params.insert("fc_title_zoom".into(), Param::new(ParamValue::Float(200.)));
+    layer.params.insert("fc_title_zoom_base".into(), Param::new(ParamValue::Float(100.)));
+    assert_eq!(draw(&layer), Some([40, 20, 79, 79]));
+    for key in ["fc_grid_anchor", "fc_grid_cell"] {
+        layer.params.insert(key.into(), Param::new(ParamValue::Vec2(Vec2::new(10., 10.))));
+    }
+    layer.params.insert("fc_grid_border".into(), Param::new(ParamValue::Float(10.)));
+    for enabled in [true, false] {
+        layer.params.insert("fc_panel_preview".into(), Param::new(ParamValue::Bool(enabled)));
+        assert_eq!(draw(&layer), Some([40, 20, 79, 79]));
+    }
+}
+
+#[test]
+fn nested_rotation_follows_the_parent_arc_and_keeps_edit_offset() {
+    use filmcraft_project::Param;
+    let mut layer = new_shape_layer(0, Vec2::new(55., 60.), Vec2::new(8., 8.), vec![]);
+    layer.params.insert("fc_nested_canvas".into(), Param::new(ParamValue::Vec2(Vec2::new(100., 100.))));
+    for (key, text) in [
+        ("fc_nested_base", "[[0,[50,60,0,0,100,100,90]]]"),
+        ("fc_nested_motion_0", "[[0,[50,60,0,0,100,100,0]],[20,[50,60,0,0,100,100,180]]]"),
+        ("fc_nested_local", "[[0,[20,0,0,0,100,100,0]]]"),
+        ("fc_nested_skip", ""),
+    ] {
+        layer.params.insert(key.into(), Param::new(ParamValue::Text(text.into())));
+    }
+    set(&mut layer, "rotation", ParamValue::Float(90.));
+    let spec = eval_layer(&layer, Tick(10), (100, 100)).unwrap();
+    let read = |layer: &EffectInstance| spatial::Space::read(layer, Tick(10), &spec, 1, (100, 100), &Affine::IDENTITY);
+    let transform = read(&layer).unwrap().transform(&spec);
+    assert!((transform.apply(Vec2::new(0., 0.)) - Vec2::new(55., 80.)).length() < 1e-6);
+    set(&mut layer, "fc_nested_motion_0", ParamValue::Text("[[0,[0,0,0,0,100,100,0]],[0,[0,0,0,0,100,100,0]]]".into()));
+    assert!(read(&layer).is_none());
 }
