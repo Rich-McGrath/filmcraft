@@ -10,7 +10,8 @@ pub(super) enum Panel {
     Face,
     End,
     Reveal(u16),
-    Light(u16),
+    Light(u16, u8),
+    Shade(usize, [u32; 3]),
 }
 
 fn active(e: &EffectInstance, t: Tick) -> bool {
@@ -35,16 +36,40 @@ impl Panel {
             let reveal = title_progress(clock, value("fc_badge_open")?);
             (reveal < 1.).then_some(Self::Reveal((reveal * 1000.) as u16))
         } else if e.params.contains_key("fc_gradient_radius") {
-            Some(Self::Light(value("fc_badge_light")?.clamp(0., 150.) as u16))
+            let settle = value("fc_light_clock").map_or(0., |time| smooth((time - 11.) / 9.));
+            Some(Self::Light(value("fc_badge_light")?.clamp(0., 150.) as u16, (settle * 255.).round() as u8))
         } else if e.params.contains_key("fc_badge_face") {
             Some(Self::Face)
         } else if e.params.contains_key("fc_badge_end") {
             Some(Self::End)
         } else {
-            None
+            let base = e.params.get("fc_shade_base")?.value.as_color()?;
+            let ink = e.params.get("fc_shade_color")?.value_at(t).as_color()?;
+            let peak = |c: [f32; 4]| (0..3).max_by(|&i, &j| c[i].total_cmp(&c[j])).unwrap_or(0);
+            let channel = peak(base);
+            if peak(ink) == channel || base[channel] < 0.08 {
+                return None;
+            }
+            let linear = premul_linear([ink[0], ink[1], ink[2], 1.]);
+            let scale = linear[peak(ink)].max(0.01);
+            Some(Self::Shade(channel, std::array::from_fn(|i| (linear[i] / scale).to_bits())))
         }
     }
     pub(super) fn paint(self, r: &mut LayerRaster, spec: &LayerSpec, m: &Xform, masks: &[native_mask::Sample]) {
+        if let Self::Shade(channel, tint) = self {
+            // Recolor only a residual, saturated dark shade after overlays.
+            // Preserve luminance variation and the premultiplied alpha.
+            let tint = tint.map(f32::from_bits);
+            for pixel in r.img.px.as_chunks_mut::<4>().0 {
+                let peak = pixel[channel];
+                if peak > 0. && peak < 0.32 * pixel[3] && pixel[(channel + 1) % 3] < peak * 0.55 && pixel[(channel + 2) % 3] < peak * 0.55 {
+                    for i in 0..3 {
+                        pixel[i] = tint[i] * peak;
+                    }
+                }
+            }
+            return;
+        }
         let [x, y, right, b] = outline(spec, m, masks);
         let (w, h) = (right - x, b - y);
         if w < 1. || h < 1. {
@@ -65,9 +90,9 @@ impl Panel {
             r.img.px[..rows * r.img.w * 4].fill(0.);
             return;
         }
-        if let Self::Light(light) = self {
+        if let Self::Light(light, settle) = self {
             if light != 0 && spec.appearance.gradient.as_ref().is_some_and(|g| g.radial.is_some()) {
-                illuminate(r, [x, y, w, h], f32::from(light) / 100.);
+                illuminate(r, [x, y, w, h], f32::from(light) / 100., f32::from(settle) / 255.);
             }
             return;
         }
@@ -122,7 +147,13 @@ fn relight(ink: &mut [f32; 4], [base, current]: [[f32; 4]; 2]) {
     }
     let error = (0..3).map(|i| (ink[i] / value - base[i] / old).abs()).fold(0_f32, f32::max);
     if error > 0.43 {
-        return;
+        // Deep shades of the same hue lose their secondary channels.
+        // Keep unrelated artwork intact when changing the primary swatch.
+        let dominant = |c: [f32; 4]| (0..3).max_by(|&i, &j| c[i].total_cmp(&c[j])).unwrap_or(0);
+        let channel = dominant(base);
+        if current == base || dominant(*ink) != channel || value > old || ink[..3].iter().filter(|&&c| c > 0.65 * value).count() != 1 {
+            return;
+        }
     }
     let factor = (value / old).min(1.25);
     for i in 0..3 {
@@ -171,17 +202,23 @@ fn backdrop(s: &mut LayerSpec, palette: Option<[[f32; 4]; 2]>, light: f32) {
 
 // A soft key light in the upper third and a darker falloff along the top.
 // Work in premultiplied linear light and preserve the swatch and coverage.
-fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32) {
+fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: f32) {
     for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
         let v = (j as f32 + r.y as f32 - y) / h;
         let falloff = 1. - amount * 0.48 * (1. - v * 10.).clamp(0., 1.);
         let dy = (v - 0.17) * 5.;
         for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let dx = ((i as f32 + r.x as f32 - x) / w - 0.20) * 6.;
+            let u = (i as f32 + r.x as f32 - x) / w;
+            let dx = (u - 0.20) * 6.;
             let weight = amount / (1. + dx * dx + dy * dy).powi(2);
             let a = p[3];
-            for c in &mut p[..3] {
-                *c = ((*c * (1. + weight * 1.6) + weight * a * 0.025) * falloff).min(a);
+            // Model the opposing rim light in the tonal range of the
+            // radial paint. Suppress flat gain in the opposite corner.
+            let cool = ((p[2] - p[0]) * 8.).clamp(0., 1.);
+            let rim = amount * cool * settle * ((u + v * 0.55 - 1.) * 2.).clamp(0., 1.);
+            let shade = amount * cool * (1. - u).clamp(0., 1.) * v.clamp(0., 1.) * 0.56;
+            for (c, tint) in p[..3].iter_mut().zip([0.09, 0.21, 0.34]) {
+                *c = ((*c * (1. + weight * (1.6 - 1.1 * cool * settle) - shade).max(0.) + a * (weight * (0.025 - 0.02 * cool) + rim * tint)) * falloff).min(a);
             }
         }
     }
@@ -244,7 +281,7 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(index, _)| index);
-    for (index, (e, s)) in layers().zip(specs).enumerate() {
+    for (index, (e, s)) in layers().zip(specs.iter_mut()).enumerate() {
         if !s.enabled || !active(e, t) {
             continue;
         }
@@ -252,11 +289,16 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             if alternate {
                 s.transform.opacity *= smooth((open - 0.52) / 0.43) as f32;
             } else if let Some(clock) = value("fc_badge_clock") {
-                let progress = title_progress(clock, value("fc_badge_open").unwrap_or_default());
+                let duration = value("fc_badge_open").unwrap_or_default();
+                let progress = title_progress(clock, duration);
                 // Recover the leading line before the delayed matte opens.
                 // Ease back to the authored transform before the plate settles.
                 if Some(index) != leading {
-                    s.transform.opacity *= smooth((progress - 0.75) / 0.24) as f32;
+                    if duration > 0. {
+                        // The smaller line enters once the moving lower matte
+                        // clears the baseline, even if its own opacity starts early.
+                        s.transform.opacity *= smooth((clock / duration - 0.527) / 0.085) as f32;
+                    }
                 } else if progress > 0. && progress < 1. && clock > 0. && t.0 > 0 {
                     let lead = (t.0 as f64 / clock) * 4. * (1. - smooth((progress - 0.25) / 0.75));
                     if let Some(ahead) = super::eval_layer(e, Tick(t.0.saturating_add(lead as i64)), canvas)
@@ -306,6 +348,12 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             }
             continue;
         }
+        if alternate && !matches!(kind, Some(Panel::Face)) {
+            if !e.params.contains_key("fc_fill_link") && !e.params.contains_key("fc_mid_link") {
+                backdrop(s, colors, light);
+            }
+            continue;
+        }
         let Some(masks) = native_mask::at(e, t, s) else {
             continue;
         };
@@ -329,6 +377,42 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             }
         }
     }
+    if !alternate
+        && let Some(index) = leading
+        && let (Some(clock), Some(duration)) = (value("fc_badge_clock"), value("fc_badge_open"))
+        && duration > 0.
+        && (0.45..0.9).contains(&(clock / duration))
+        && let Some(lower) = super::text_ink_bounds(&specs[index])
+    {
+        let influence = 1. - smooth((clock / duration - 0.68) / 0.22);
+        for (i, s) in specs.iter_mut().enumerate() {
+            if i != index
+                && s.enabled
+                && s.transform.opacity > 0.
+                && let Some(upper) = super::text_ink_bounds(s)
+            {
+                s.transform.position.y -= clearance(upper, lower, height) * influence;
+            }
+        }
+    }
+}
+
+// Lift a smaller upper line only when its ink occupies the leading line's
+// horizontal range. Avoid moving a duplicate pass or a separate caption.
+fn clearance([l, y, r, b]: [f64; 4], [left, top, right, bottom]: [f64; 4], height: f64) -> f64 {
+    if l >= right || r <= left || y >= top || b - y >= (bottom - top) * 0.85 {
+        return 0.;
+    }
+    (b - top + height * 0.012).clamp(0., height * 0.055)
+}
+
+#[test]
+fn upper_line_clearance_respects_disjoint_and_duplicate_rows() {
+    let row = [100., 100., 500., 200.];
+    assert_eq!(clearance([150., 75., 300., 115.], row, 1000.), 27.);
+    assert_eq!(clearance([510., 75., 610., 115.], row, 1000.), 0.);
+    assert_eq!(clearance(row, row, 1000.), 0.);
+    assert_eq!(clearance([100., 10., 300., 65.], row, 1000.), 0.);
 }
 
 #[test]

@@ -1277,7 +1277,7 @@ mod character_tests;
 // Keep each substituted glyph in the edited source character's cell.
 // Measuring the substituted string as one run per character matches the
 // way the output will be shaped after adding tracking overrides.
-fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: usize) {
+fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: usize, center: bool) {
     if count > 128 || original.vertical || original.align == 3 || !original.runs.is_empty() || original.size < 0.1 || original.text == shifted.text {
         return;
     }
@@ -1298,12 +1298,18 @@ fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: us
     if b.carets.len() != count + 1 || b.runs.iter().any(|(_, rtl)| *rtl) {
         return;
     }
-    for (((_, style), src), dst) in tmp.runs.iter_mut().zip(a.carets.windows(2)).zip(b.carets.windows(2)) {
-        let delta = (src[1].1 - src[0].1) - (dst[1].1 - dst[0].1);
+    let residual = |i: usize| (a.carets[i + 1].1 - a.carets[i].1) - (b.carets[i + 1].1 - b.carets[i].1);
+    for (i, (_, style)) in tmp.runs.iter_mut().enumerate() {
+        let delta = residual(i);
         if !delta.is_finite() || delta.abs() > original.size * 3. {
             return;
         }
-        style.tracking = Some(original.tracking + delta * 1000. / original.size);
+        // Fitted rows recenter the whole line after substitution. Split
+        // spare space equally across each glyph's left and right sides:
+        // the gap following i takes half its residual and half its
+        // neighbor's. Closing the loop preserves the total line advance.
+        let spacing = if center { (delta + residual((i + 1) % count)) * 0.5 } else { delta };
+        style.tracking = Some(original.tracking + spacing * 1000. / original.size);
     }
     // A paragraph must still fit on one line after spacing adjustments.
     if original.box_width > 0. && text_layout(&tmp).lines.len() != 1 {
@@ -1443,7 +1449,8 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
         s.runs = runs;
     }
     if !matches!(effect.params.get("fc_hold_cells").map(|v| v.value_at(t)), Some(filmcraft_project::ParamValue::Bool(false))) {
-        hold_character_cells(text, s, n);
+        let center = substitutions && effect.params.contains_key("fc_fitted_row") && spec.transform.rotation == 0.;
+        hold_character_cells(text, s, n, center);
     }
     // Width-linked rows were fitted around their ink center. Reapply this
     // constraint after scrambling: blank substitutions still reserve their

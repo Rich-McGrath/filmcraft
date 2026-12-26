@@ -8,7 +8,8 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
     let mut height = 0_f64;
     let mut opacity = 0_f32;
     let mut fringe = [None; 2];
-    let mut shifting = false;
+    let spread = effects.iter().find_map(|e| e.params.get("fc_glitch_spread")).and_then(|v| v.value_at(t).as_f64()).filter(|v| v.is_finite());
+    let mut separation = 0_f64;
     if enabled {
         for (e, s) in effects.iter().filter(|e| is_layer(e)).zip(specs.iter()) {
             if !s.enabled || s.transform.opacity <= 0. || !matches!(s.content, LayerContent::Text(_)) || !e.params.contains_key("fc_text_instance") {
@@ -22,8 +23,12 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
                 && v.x.abs() > 0.
                 && let Some(color) = s.appearance.fill
             {
-                fringe[usize::from(v.x > 0.)] = Some(color);
-                shifting |= e.params.contains_key("fc_char_0_0") && !super::settled(e, t, s);
+                // The registration vector points back to the base text,
+                // opposite the side occupied by the original color pass.
+                fringe[usize::from(v.x < 0.)] = Some(color);
+                if let Some(registered) = super::registration(e, t, s, spread) {
+                    separation = separation.max(1. - registered);
+                }
             }
         }
     }
@@ -43,8 +48,11 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         s.transform.position = center(bounds, side, *index);
         if let [Some(left), Some(right)] = fringe
             && let Some(fill) = s.appearance.fill
+            && spread != Some(0.)
         {
-            let edge = if shifting { 0.12 } else { 0.07 };
+            // Thin estimated rim, with the transient widening following
+            // the same selector and spread control as the text passes.
+            let edge = 0.05 + 0.05 * separation.min(2.) as f32;
             let width = side as f32 / (1. - 2. * edge);
             shape.size.0 = width;
             s.appearance.gradient = Some(split_ink(width, edge, [left, fill, right]));
@@ -52,7 +60,10 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
     }
 }
 
-fn split_ink(width: f32, edge: f32, [left, fill, right]: [[f32; 4]; 3]) -> LinearGradient {
+fn split_ink(width: f32, edge: f32, [mut left, fill, mut right]: [[f32; 4]; 3]) -> LinearGradient {
+    for c in left[..3].iter_mut().chain(&mut right[..3]) {
+        *c *= 0.5;
+    }
     let stops = vec![(0., left), (edge, left), (edge, fill), (1. - edge, fill), (1. - edge, right), (1., right)];
     let alpha_stops = stops.iter().map(|(t, c)| (*t, c[3])).collect();
     LinearGradient {
@@ -74,4 +85,14 @@ fn corner_centers_leave_seven_tenths_of_a_side_clear() {
     let ink = [10., 30., 100., 70.];
     assert_eq!(center(ink, 10., 0), Vec2::new(105., 18.));
     assert_eq!(center(ink, 10., 1), Vec2::new(5., 82.));
+}
+
+#[test]
+fn estimated_rim_preserves_fill_and_alpha() {
+    let fill = [0.4, 0.7, 0.1, 0.9];
+    let ramp = split_ink(30., 0.05, [[1., 0., 0., 0.6], fill, [0., 1., 1., 0.7]]);
+    let vector = ramp.vector.unwrap();
+    assert_eq!(vector.stops[0].1, [0.5, 0., 0., 0.6]);
+    assert_eq!(vector.stops[2].1, fill);
+    assert_eq!(vector.stops[5].1, [0., 0.5, 0.5, 0.7]);
 }
