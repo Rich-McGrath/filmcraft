@@ -855,11 +855,65 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None, None, false, None))
+    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None, None, GlyphMode::Normal, None))
 }
 
 use panel::sweep::Sweep;
-type PaintPass = (Blend, bool, Option<Overlay>, Option<TextRamp>, Option<panel::Panel>, bool, Option<Sweep>);
+#[derive(Clone, Copy, PartialEq, Hash)]
+enum GlyphMode {
+    Normal,
+    Fitted,
+    Displaced,
+}
+
+// Integrate the bilinear reconstruction of a displaced color plane
+// across one destination pixel. Keep RGBA premultiplied and leave the
+// primary glyphs sharp. The integrated tent has weights 1/8, 6/8, 1/8.
+fn filter_displaced_plane(image: &mut Image) {
+    let (w, h) = (image.w, image.h);
+    if w < 2 || h < 2 {
+        return;
+    }
+    let taps = |prev: f32, value: f32, next: f32| (prev + 6. * value + next) * 0.125;
+    let stride = w * 4;
+    for row in image.px.chunks_exact_mut(stride) {
+        let pixels = row.as_chunks_mut::<4>().0;
+        let mut prev = pixels[0];
+        for i in 0..w {
+            let current = pixels[i];
+            let next = pixels[(i + 1).min(w - 1)];
+            pixels[i] = std::array::from_fn(|c| taps(prev[c], current[c], next[c]));
+            prev = current;
+        }
+    }
+    let mut prev = image.px[..stride].to_vec();
+    for y in 0..h {
+        let (row, rest) = image.px[y * stride..].split_at_mut(stride);
+        for x in 0..stride {
+            let current = row[x];
+            row[x] = taps(prev[x], current, rest.get(x).copied().unwrap_or(current));
+            prev[x] = current;
+        }
+    }
+}
+
+// A displaced pass is an emissive edge behind the primary ink. Weight
+// emission by local coverage, independently of the clip opacity, so
+// partially covered edge pixels do not carry full chroma into the halo.
+fn attenuate_fringe(image: &mut Image, opacity: f32) {
+    if opacity <= 0. {
+        return;
+    }
+    for p in image.px.as_chunks_mut::<4>().0 {
+        let coverage = (p[3] / opacity).clamp(0., 1.);
+        let gain = coverage * coverage * (3. - 2. * coverage);
+        for v in &mut p[..3] {
+            *v *= gain;
+        }
+    }
+}
+
+type PaintPass = (Blend, bool, Option<Overlay>, Option<TextRamp>, Option<panel::Panel>, GlyphMode, Option<Sweep>);
 fn cached(
     spec: &LayerSpec,
     m: &Xform,
@@ -867,12 +921,12 @@ fn cached(
     ch: usize,
     masks: &[native_mask::Sample],
     glow: Option<Glow>,
-    (blend, encoded_over, overlay, style, panel, subpixel, sweep): PaintPass,
+    (blend, encoded_over, overlay, style, panel, glyph_mode, sweep): PaintPass,
 ) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     blend.index().hash(&mut hs);
     encoded_over.hash(&mut hs);
-    subpixel.hash(&mut hs);
+    glyph_mode.hash(&mut hs);
     sweep.hash(&mut hs);
     panel.hash(&mut hs);
     if let Some(g) = &style {
@@ -898,7 +952,7 @@ fn cached(
         384usize << 20
     };
     raster_cache::get_or_render(hs.finish(), budget, || {
-        let mut r = raster_masked(spec, m, cw, ch, masks, glow, subpixel).or_else(|| {
+        let mut r = raster_masked(spec, m, cw, ch, masks, glow, glyph_mode != GlyphMode::Normal).or_else(|| {
             if !matches!(panel, Some(panel::Panel::BackRail(..))) {
                 return None;
             }
@@ -906,6 +960,10 @@ fn cached(
         })?;
         r.blend = blend;
         r.encoded_over = encoded_over;
+        if glyph_mode == GlyphMode::Displaced {
+            filter_displaced_plane(&mut r.img);
+            attenuate_fringe(&mut r.img, spec.transform.opacity);
+        }
         if let Some(g) = style {
             let bounds = masks
                 .first()
@@ -1136,9 +1194,9 @@ pub fn apply_roll(meta: &GraphicMeta, specs: &mut [LayerSpec], u: Tick, d: Tick,
 /// pixels to `out` pixels.
 pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
     let t = graphic_time(item, mt).0;
-    let sweep = Sweep::read(&item.effects, t, canvas, m);
+    let paint = GroupPaint::read(&item.effects, t, canvas, m);
     for (index, spec) in item_layer_specs(item, mt, canvas) {
-        if let Some(r) = layer_at(&item.effects[index], t, &spec, m, out.w, out.h, sweep) {
+        if let Some(r) = layer_at(&item.effects[index], t, &spec, m, out.w, out.h, paint) {
             composite_raster(out, &r, 0, 0);
         }
     }
@@ -1147,9 +1205,9 @@ pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine
 /// Draw a graphic's layers (an effect list, without clip settings) at time `t` onto `out`.
 pub fn render_graphic_layers(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
     let (idx, specs) = indexed_specs(effects, t, canvas);
-    let sweep = Sweep::read(effects, t, canvas, m);
+    let paint = GroupPaint::read(effects, t, canvas, m);
     for (i, spec) in idx.into_iter().zip(specs) {
-        if let Some(r) = layer_at(&effects[i], t, &spec, m, out.w, out.h, sweep) {
+        if let Some(r) = layer_at(&effects[i], t, &spec, m, out.w, out.h, paint) {
             composite_raster(out, &r, 0, 0);
         }
     }
@@ -1205,8 +1263,8 @@ pub fn unchanged_package_frame(item: &TrackItem, from: Tick, to: Tick, canvas: (
 
 fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
     let t = graphic_time(item, mt).0;
-    let sweep = Sweep::read(&item.effects, t, canvas, m);
-    item_layer_specs(item, mt, canvas).iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h, sweep)).collect()
+    let paint = GroupPaint::read(&item.effects, t, canvas, m);
+    item_layer_specs(item, mt, canvas).iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h, paint)).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1341,7 +1399,13 @@ mod character_tests;
 // Measuring the substituted string as one run per character matches the
 // way the output will be shaped after adding tracking overrides.
 fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: usize, center: bool) {
-    if count > 128 || original.vertical || original.align == 3 || !original.runs.is_empty() || original.size < 0.1 || original.text == shifted.text {
+    if count > 128
+        || original.vertical
+        || original.align == 3
+        || !original.runs.is_empty()
+        || original.size < 0.1
+        || (original.text == shifted.text && shifted.runs.is_empty())
+    {
         return;
     }
     let before = text_layout(original);
@@ -1362,16 +1426,20 @@ fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: us
         return;
     }
     let residual = |i: usize| (a.carets[i + 1].1 - a.carets[i].1) - (b.carets[i + 1].1 - b.carets[i].1);
+    // Fading a single glyph breaks the shaping run. Preserve kerning for
+    // unchanged glyphs and center only actual substitute characters.
+    let offset: Vec<_> =
+        original.text.chars().zip(shifted.text.chars()).enumerate().map(|(i, (a, b))| if center && a != b { residual(i) * 0.5 } else { 0. }).collect();
+    if offset.len() != count || count == 0 {
+        return;
+    }
     for (i, (_, style)) in tmp.runs.iter_mut().enumerate() {
         let delta = residual(i);
         if !delta.is_finite() || delta.abs() > original.size * 3. {
             return;
         }
-        // Fitted rows recenter the whole line after substitution. Split
-        // spare space equally across each glyph's left and right sides:
-        // the gap following i takes half its residual and half its
-        // neighbor's. Closing the loop preserves the total line advance.
-        let spacing = if center { (delta + residual((i + 1) % count)) * 0.5 } else { delta };
+        // Closing the loop preserves total line advance.
+        let spacing = delta + offset[(i + 1) % count] - offset[i];
         style.tracking = Some(original.tracking + spacing * 1000. / original.size);
     }
     // A paragraph must still fit on one line after spacing adjustments.
@@ -1511,7 +1579,9 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
         }
         s.runs = runs;
     }
-    if !matches!(effect.params.get("fc_hold_cells").map(|v| v.value_at(t)), Some(filmcraft_project::ParamValue::Bool(false))) {
+    if (text.text != s.text || effect.params.contains_key("fc_fitted_row"))
+        && !matches!(effect.params.get("fc_hold_cells").map(|v| v.value_at(t)), Some(filmcraft_project::ParamValue::Bool(false)))
+    {
         let center = substitutions && effect.params.contains_key("fc_fitted_row") && spec.transform.rotation == 0.;
         hold_character_cells(text, s, n, center);
     }
@@ -1534,7 +1604,28 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
     }
     Some(out)
 }
-fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize, sweep: Option<Sweep>) -> Option<Arc<LayerRaster>> {
+#[derive(Clone, Copy)]
+struct GroupPaint {
+    sweep: Option<Sweep>,
+    displaced: bool,
+}
+
+impl GroupPaint {
+    fn read(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), m: &Affine) -> Self {
+        let spread = effects.iter().find_map(|e| e.params.get("fc_glitch_spread")).and_then(|p| p.value_at(t).as_f64());
+        Self { sweep: Sweep::read(effects, t, canvas, m), displaced: spread.is_some_and(|v| v.is_finite() && v > 0.) }
+    }
+}
+
+fn layer_at(
+    effect: &EffectInstance,
+    t: Tick,
+    spec: &LayerSpec,
+    m: &Affine,
+    w: usize,
+    h: usize,
+    GroupPaint { sweep, displaced }: GroupPaint,
+) -> Option<Arc<LayerRaster>> {
     // Visibility and opacity are already evaluated by the group layout.
     // Skip mask decoding, shaping and cache work for hidden passes.
     if !spec.enabled || spec.transform.opacity <= 0. {
@@ -1551,7 +1642,11 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
     } else {
         native_mask::at(effect, t, spec)?
     };
-    let panel = panel.or_else(|| panel::Panel::rail(effect, t, spec, &masks, w, h));
+    let rail = || panel::Panel::rail(effect, t, spec, &masks, w, h);
+    let panel = match panel {
+        Some(panel::Panel::Shade(..)) => rail().filter(|v| matches!(v, panel::Panel::ReverseRail(..))).or(panel),
+        _ => panel.or_else(rail),
+    };
     let animated = character_frame(effect, t, spec);
     let spec = animated.as_ref().unwrap_or(spec);
     let blend = match effect.params.get("fc_vector_blend").map(|p| &p.value) {
@@ -1570,6 +1665,15 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
         && spec.appearance.strokes.is_empty()
         && spec.appearance.gradient.is_none()
         && matches!(&spec.content, LayerContent::Text(s) if s.runs.len() <= 128);
+    let glyph_mode = if !subpixel {
+        GlyphMode::Normal
+    } else if displaced
+        && matches!(effect.params.get("fc_pass_shift").map(|p| &p.value), Some(filmcraft_project::ParamValue::Vec2(v)) if v.x.abs() > 0. && v.x.hypot(v.y) <= 0.025)
+    {
+        GlyphMode::Displaced
+    } else {
+        GlyphMode::Fitted
+    };
     cached(
         spec,
         &xform(&m.then_apply(&layer_matrix(spec))),
@@ -1583,7 +1687,7 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
             Overlay::read(effect, t),
             TextRamp::read(effect, t),
             panel,
-            subpixel,
+            glyph_mode,
             sweep.filter(|_| effect.params.contains_key("fc_panel_preview") && matches!(spec.content, LayerContent::Shape(_))),
         ),
     )

@@ -2,6 +2,29 @@ use super::*;
 use filmcraft_project::{Param, ParamValue, graphic_design::CharStyle};
 
 #[test]
+fn displaced_filter_preserves_premultiplied_color_and_coverage() {
+    let mut image = Image::new(5, 5);
+    let center = 12 * 4;
+    image.px[center..center + 4].copy_from_slice(&[0.5, 0.25, 0., 1.]);
+    filter_displaced_plane(&mut image);
+    assert_eq!(image.px[center + 3], 0.75 * 0.75);
+    let mut area = 0.;
+    for &[r, g, b, a] in image.px.as_chunks::<4>().0 {
+        assert_eq!([r, g, b], [a * 0.5, a * 0.25, 0.]);
+        area += a;
+    }
+    assert_eq!(area, 1.);
+}
+
+#[test]
+fn displaced_emission_tracks_coverage_independently_of_opacity() {
+    let mut image = Image::new(3, 1);
+    image.px.copy_from_slice(&[0., 0., 0., 0., 0.125, 0., 0., 0.25, 0.25, 0., 0., 0.5]);
+    attenuate_fringe(&mut image, 0.5);
+    assert_eq!(image.px, [0., 0., 0., 0., 0.0625, 0., 0., 0.25, 0.25, 0., 0., 0.5]);
+}
+
+#[test]
 fn fitted_ink_retains_fractional_baseline_motion() {
     let (_, spec) = selector("H", 0., 100., 100.);
     let centroid = |source: &LayerSpec, y| {
@@ -84,6 +107,20 @@ fn fitted_scramble_centers_surviving_ink_and_keeps_source_editable() {
     let delta = center(&centered) - center(&spec);
     assert!(delta.x.hypot(delta.y) < 0.1);
     assert_eq!(e.params["text"].value, ParamValue::Text("ABCD".into()));
+}
+
+#[test]
+fn individual_selector_fades_keep_kerning_and_text() {
+    let (mut e, spec) = selector("AVATAR", 0., 43., 50.);
+    e.params.insert("fc_fitted_row".into(), Param::new(ParamValue::Choice(0)));
+    let LayerContent::Text(src) = &spec.content else { unreachable!() };
+    let before = text_layout(src);
+    let LayerContent::Text(out) = character_frame(&e, Tick::ZERO, &spec).unwrap().content else { unreachable!() };
+    assert_eq!(out.text, src.text);
+    let after = text_layout(&out);
+    for i in 0..=src.text.len() {
+        assert!((before.caret(i).0 - after.caret(i).0).abs() < 0.1);
+    }
 }
 
 #[test]

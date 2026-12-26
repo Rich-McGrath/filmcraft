@@ -11,6 +11,7 @@ pub(super) enum Panel {
     Face,
     Rail,
     BackRail(u32, u32),
+    ReverseRail(Option<(usize, [u32; 3])>),
     Plate,
     End,
     Reveal(u16),
@@ -67,6 +68,13 @@ impl Panel {
         }
         let [x, y, r, b] = outline(s, &xform(&layer_matrix(s)), masks);
         let side = (r - x) / h as f32;
+        if reverse_cap([x, y, r, b], w, h) {
+            let shade = match Self::read(e, t) {
+                Some(Self::Shade(channel, tint)) => Some((channel, tint)),
+                _ => None,
+            };
+            return Some(Self::ReverseRail(shade));
+        }
         if ((r - x) - (b - y)).abs() < 0.08 * (r - x)
             && x < w as f32 * 0.49
             && y < h as f32 * 0.94
@@ -113,6 +121,13 @@ impl Panel {
             back_rail(r, [x, y, w, h], cw, ch, spec);
             return;
         }
+        if let Self::ReverseRail(shade) = self {
+            if let Some((channel, tint)) = shade {
+                Self::Shade(channel, tint).paint(r, spec, m, masks);
+            }
+            reverse_rail(r, [x, y, w, h]);
+            return;
+        }
         if matches!(self, Self::Plate) || (matches!(self, Self::End) && w > h * 1.25) {
             stipple(r, [x, y, w, h]);
             return;
@@ -132,8 +147,7 @@ impl Panel {
             };
             let fraction = f32::from(visible) / 1000.;
             let edge = bottom - (bottom - top) * fraction * (0.6 + 0.4 * fraction);
-            let rows = ((edge - r.y as f32).round() as usize).min(r.img.h);
-            r.img.px[..rows * r.img.w * 4].fill(0.);
+            reveal_rows(r, edge);
             return;
         }
         if let Self::Light(light, settle) = self {
@@ -155,7 +169,7 @@ impl Panel {
                         continue;
                     }
                     let dx = i as f32 + r.x as f32 + 0.5 - x;
-                    let cap = dx.min(w - dx) < (h * 0.15).min(w * 0.16);
+                    let cap = dx.min(w - dx) < (h * 0.15 + (1.5 * h - w).max(0.) * 0.07).min(w * 0.23);
                     let ink = colors[usize::from(cap)];
                     for k in 0..3 {
                         p[k] = ink[k] * a;
@@ -223,6 +237,68 @@ fn projected_visible([l, t, r, b]: [f32; 4], w: usize, h: usize) -> bool {
     let enter = (-r).max(-b).max(0.);
     let exit = (w as f32 - l).min(h as f32 - t);
     enter < exit && enter <= 2. * w.max(h) as f32
+}
+
+// The narrow square below the title on the left is the near end of a
+// reverse extrusion. Keep the rule distinct from the large assembled
+// blocks and the upper caps whose faces recede toward the lower right.
+fn reverse_cap([l, t, r, b]: [f32; 4], width: usize, height: usize) -> bool {
+    let h = height as f32;
+    let side = r - l;
+    let axis = (l + r - t - b) * 0.5;
+    (0.035..0.062).contains(&(side / h))
+        && (side - (b - t)).abs() < 0.08 * side
+        && (0.10..0.46).contains(&(l / width as f32))
+        && (0.62..0.98).contains(&(t / h))
+        && (-0.63..-0.10).contains(&(axis / h))
+}
+
+// Project toward the top left until the full cross section exits the
+// canvas. The top and left faces meet on the diagonal through the
+// cap's top-left corner. Sample rendered paint so live swatches follow.
+fn reverse_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
+    let (cx, cy) = ((x + 0.5 * w) as i32 - r.x, (y + 0.5 * h) as i32 - r.y);
+    if cx < 0 || cy < 0 || cx as usize >= r.img.w || cy as usize >= r.img.h {
+        return;
+    }
+    let ink = r.img.px.as_chunks::<4>().0[cy as usize * r.img.w + cx as usize];
+    if ink[3] <= 0. {
+        return;
+    }
+    let depth = (x + w).min(y + h);
+    let left = ((x - depth).floor() as i32).max(0).min(r.x);
+    let top = ((y - depth).floor() as i32).max(0).min(r.y);
+    let width = r.img.w + (r.x - left) as usize;
+    let height = r.img.h + (r.y - top) as usize;
+    if width.saturating_mul(height) > 8 << 20 {
+        return;
+    }
+    let mut out = super::Image::new(width, height);
+    if out.px.is_empty() {
+        return;
+    }
+    for (j, row) in out.px.chunks_exact_mut(width * 4).enumerate() {
+        let dy = y - (top as f32 + j as f32 + 0.5);
+        if dy < -h {
+            break;
+        }
+        let seam = x - left as f32 - dy;
+        let start = ((seam - h - 1.) as usize).min(width);
+        let end = ((seam + w + 1.) as usize).min(width);
+        for (k, p) in row.as_chunks_mut::<4>().0[start..end].iter_mut().enumerate() {
+            let u = (start + k) as f32 + 0.5 - seam;
+            if dy <= 0. && u >= dy {
+                continue;
+            }
+            let a = (0.5 + (w - u).min(u + h)).clamp(0., 1.);
+            let shade = if u >= 0. { 0.92 } else { 0.55 };
+            *p = [ink[0] * shade * a, ink[1] * shade * a, ink[2] * shade * a, ink[3] * a];
+        }
+    }
+    super::composite_raster(&mut out, r, -left, -top);
+    r.img = out;
+    r.x = left;
+    r.y = top;
 }
 
 // Draw the exposed faces behind a small receding square. Clip to the
@@ -497,6 +573,36 @@ fn directional_light_respects_alpha_and_disabled_control() {
     }
 }
 
+// The moving matte crosses the ink in device space. Scale both color
+// and coverage in its boundary row instead of jumping a full pixel.
+fn reveal_rows(r: &mut LayerRaster, edge: f32) {
+    let cut = (edge - r.y as f32).clamp(0., r.img.h as f32);
+    let stride = r.img.w * 4;
+    let first = cut as usize;
+    r.img.px[..first * stride].fill(0.);
+    let keep = 1. - cut.fract();
+    if first < r.img.h && keep < 1. {
+        for v in &mut r.img.px[first * stride..(first + 1) * stride] {
+            *v *= keep;
+        }
+    }
+}
+
+#[test]
+fn reveal_uses_local_origin_and_fractional_coverage() {
+    let mut r = LayerRaster { x: 9, y: -2, img: super::Image::new(2, 3), blend: super::Blend::Normal, encoded_over: false };
+    for p in r.img.px.as_chunks_mut::<4>().0 {
+        *p = [0.5, 0.25, 0., 0.5];
+    }
+    reveal_rows(&mut r, -0.75);
+    let px = r.img.px.as_chunks::<4>().0;
+    assert_eq!(px[1], [0.; 4]);
+    assert_eq!(px[2], [0.375, 0.1875, 0., 0.375]);
+    assert_eq!(px[5], [0.5, 0.25, 0., 0.5]);
+    reveal_rows(&mut r, 12.);
+    assert!(r.img.px.iter().all(|v| *v == 0.));
+}
+
 fn title_progress(time: f64, duration: f64) -> f64 {
     if duration <= 0. {
         return 1.;
@@ -518,6 +624,75 @@ fn opening(time: f64, duration: f64) -> f64 {
     smooth((time / duration - 0.33) / 0.67)
 }
 
+// The end pieces move away from their common axis while the plate
+// unfolds. Apply the change before the established group translation.
+fn open_ends(e: &EffectInstance, t: Tick, s: &mut LayerSpec, height: f64, width: f64, entrance: f64) {
+    if entrance > 0.
+        && let Some(masks) = native_mask::at(e, t, s)
+    {
+        let rect = outline(s, &xform(&layer_matrix(s)), &masks);
+        spread_ends(s, rect, height, width, entrance);
+    }
+}
+
+fn spread_ends(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, amount: f64) {
+    let [l, t, r, b] = rect.map(f64::from);
+    if amount <= 0. || height <= 0. || b <= t || r <= l {
+        return;
+    }
+    let x = (l + r) * 0.5;
+    let axis = width * 0.5 + height * 0.085;
+    let tr = &mut s.transform;
+    let single = (r - l) < (b - t) * 0.5;
+    let sx = 1. + amount * if single { 0.46 } else { 0.34 };
+    tr.position.x = x + (tr.position.x - x) * sx;
+    if single {
+        tr.position.x += (x - axis) * 0.32 * amount;
+    }
+    tr.scale.x *= sx;
+    tr.position.y += height * 0.025 * amount;
+}
+
+// A rectangular backing can be clipped by an animated matte. Measure
+// its visible outline instead of registering the full uncropped layer.
+fn register_backing(e: &EffectInstance, t: Tick, s: &mut LayerSpec, bounds: [f32; 4], height: f64, entrance: f64) -> bool {
+    let m = xform(&layer_matrix(s));
+    if let Some(masks) = native_mask::at(e, t, s) {
+        for mask in masks {
+            if let Some((l, t, r, b)) = mask.path(&m).bounds()
+                && early_plate(s, [l, t, r, b].map(f64::from), height, entrance)
+            {
+                return true;
+            }
+        }
+    }
+    early_plate(s, bounds.map(f64::from), height, entrance)
+}
+
+// Keep the animated plate registered to the moving end caps even
+// before its outline reaches the settled aspect ratio.
+fn early_plate(s: &mut LayerSpec, [l, t, r, b]: [f64; 4], height: f64, amount: f64) -> bool {
+    if amount <= 0.
+        || height <= 0.
+        || !(0.32..0.44).contains(&((b - t) / height))
+        || !(0.34..1.24).contains(&((r - l) / height))
+        || ((t + b) * 0.5 / height - 0.4).abs() > 0.062
+    {
+        return false;
+    }
+    let tr = &mut s.transform;
+    let x = (l + r) * 0.5;
+    let y = (t + b) * 0.5;
+    let sx = 1. + amount * (0.58 * height / (r - l) - 1.).clamp(-0.08, 0.2);
+    let sy = 1. + amount * (0.38 * height / (b - t) - 1.).clamp(-0.10, 0.1);
+    let settled = if (b - t) < height * 0.39 && (r - l) > height * 0.48 && (y / height - 0.42).abs() < 0.055 { 1. - amount } else { 0. };
+    tr.position.x = x + (tr.position.x - x) * sx + height * (0.08 * settled + 0.06 * amount);
+    tr.position.y = y + (tr.position.y - y) * sy + height * 0.09 * settled + (height * 0.512 - y) * amount;
+    tr.scale.x *= sx;
+    tr.scale.y *= sy;
+    true
+}
+
 fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, open: f64) {
     let [x, y, r, b] = rect;
     let center = filmcraft_geom::Vec2::new(f64::from(x + r) * 0.5, f64::from(y + b) * 0.5);
@@ -531,6 +706,10 @@ fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, open:
     let span = f64::from(r - x) * scale;
     tr.position.x += (center.x - tr.position.x + span * 0.35) * (1. - open);
     tr.scale.x *= open.max(0.001);
+    let lift = 1. - smooth((open - 0.35) / 0.48);
+    let mid = center.y + (height * 0.51 - center.y).clamp(-height * 0.06, height * 0.06);
+    tr.position.y += (tr.position.y - mid) * lift * 0.20;
+    tr.scale.y *= 1. + lift * 0.22;
     tr.opacity *= smooth(open * 8.) as f32;
 }
 
@@ -571,6 +750,7 @@ fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse
         // both seams and a common far corner instead of relying on aspect.
         let mut first = Vec::new();
         let mut second = Vec::new();
+        let mut compound = Vec::new();
         let mut family = Vec::new();
         let sign = if reverse { 1. } else { -1. };
         for &(id, [a, c, d, e]) in parts {
@@ -586,13 +766,19 @@ fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse
                 continue;
             }
             let diff = d - a - (e - c);
-            if (ax - r).hypot(ay - t) < w * 0.12 {
+            // A single silhouette covering both faces starts at the
+            // outermost corner of the cap, not at either exposed seam.
+            let (near_x, near_y) = if reverse { (r, b) } else { (l, t) };
+            if (ax - near_x).hypot(ay - near_y) <= w * 0.06 && diff.abs() < w * 0.12 && (d - a).min(e - c) > w * 1.5 {
+                compound.push(id);
+            } else if (ax - r).hypot(ay - t) < w * 0.12 {
                 first.push((id, fx, fy, (diff - sign * w).abs() < w * 0.20));
             } else if (ax - l).hypot(ay - b) < w * 0.12 {
                 second.push((id, fx, fy, (diff + sign * w).abs() < w * 0.20));
             }
         }
         let caps = family.len();
+        family.extend(compound);
         for &(a, x, y, exact) in &first {
             for &(b, u, v, other) in &second {
                 if (exact && other) || (x - u).hypot(y - v) <= w * 0.12 {
@@ -621,6 +807,25 @@ fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse
     done
 }
 
+fn fit_entering_title(s: &mut LayerSpec, canvas: (u32, u32), progress: f64, leading: bool) {
+    let height = f64::from(canvas.1);
+    if leading
+        && progress < 1.
+        && progress > 0.
+        && let Some([l, y, r, b]) = super::text_ink_bounds(s)
+        && b - y > height * 0.06
+    {
+        let influence = 1. - smooth((progress - 0.25) / 0.75);
+        let center = (l + r) * 0.5;
+        let available = height * (0.25 + 0.6 * progress);
+        let scale = 1. - influence * (1. - (available / (r - l)).min(1.));
+        s.transform.scale.x *= scale;
+        s.transform.position.x = center + (s.transform.position.x - center) * scale;
+        s.transform.position.x += (f64::from(canvas.0) * (0.5 + 0.115 * (1. - progress)) - center) * influence;
+        s.transform.position.y += (height * (0.425 + 0.10 * progress) - b) * influence;
+    }
+}
+
 pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
     let Some(face) = effects.iter().find(|e| e.params.contains_key("fc_badge_face") && active(e, t)) else {
         return;
@@ -628,6 +833,8 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
     let value = |key: &str| face.params.get(key)?.value_at(t).as_f64().filter(|v| v.is_finite());
     let light = (value("fc_badge_light").unwrap_or_default() / 100.).clamp(0., 1.5) as f32;
     let open = opening(value("fc_badge_clock").unwrap_or(50.), value("fc_badge_open").unwrap_or_default());
+    let entrance =
+        value("fc_badge_clock").zip(value("fc_badge_open")).filter(|(_, d)| *d > 0.).map_or(0., |(clock, d)| 1. - smooth((clock / d - 1. / 3.) / 0.15));
     let height = f64::from(canvas.1);
     let layers = || effects.iter().filter(|e| is_layer(e));
     let alternate = layers().zip(specs.iter()).any(|(e, s)| s.enabled && matches!(Panel::read(e, t), Some(Panel::Face)));
@@ -658,8 +865,9 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             continue;
         }
         if let LayerContent::Text(text) = &s.content {
+            let size = text.size;
             if alternate {
-                s.transform.opacity *= smooth((open - 0.52) / 0.43) as f32;
+                s.transform.opacity *= smooth((open - 0.66) / 0.29) as f32;
             } else if let Some(clock) = value("fc_badge_clock") {
                 let duration = value("fc_badge_open").unwrap_or_default();
                 let progress = title_progress(clock, duration);
@@ -677,27 +885,13 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
                         && let Some([_, y, _, b]) = super::text_ink_bounds(&ahead)
                         && b - y > height * 0.06
                     {
-                        s.transform.opacity = ahead.transform.opacity;
+                        s.transform.opacity = (ahead.transform.opacity * (1. + 0.9 * entrance as f32)).min(1.);
                     }
                 }
-                if Some(index) == leading
-                    && progress < 1.
-                    && progress > 0.
-                    && let Some([l, y, r, b]) = super::text_ink_bounds(s)
-                    && b - y > height * 0.06
-                {
-                    let influence = 1. - smooth((progress - 0.25) / 0.75);
-                    let center = (l + r) * 0.5;
-                    let available = height * (0.25 + 0.6 * progress);
-                    let scale = 1. - influence * (1. - (available / (r - l)).min(1.));
-                    s.transform.scale.x *= scale;
-                    s.transform.position.x = center + (s.transform.position.x - center) * scale;
-                    s.transform.position.x += (f64::from(canvas.0) * (0.5 + 0.115 * (1. - progress)) - center) * influence;
-                    s.transform.position.y += (height * (0.425 + 0.10 * progress) - b) * influence;
-                }
+                fit_entering_title(s, canvas, progress, Some(index) == leading);
             }
             if s.appearance.shadow.is_none() {
-                let unit = (text.size * if alternate { 0.035 } else { 0.06 }).clamp(1., 32.);
+                let unit = (size * if alternate { 0.035 } else { 0.06 }).clamp(1., 32.);
                 s.appearance.shadow = Some(Shadow { only: false, color: [0., 0., 0., 0.93], offset: (unit * 0.8, unit), size: unit * 0.18, blur: unit * 0.8 });
             }
             continue;
@@ -707,6 +901,7 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             if alternate {
                 s.enabled = false;
             } else {
+                open_ends(e, t, s, height, f64::from(canvas.0), entrance);
                 s.transform.position.y += height * 0.09;
                 if face.params.contains_key("fc_badge_clock") {
                     s.transform.position.x += height * 0.08;
@@ -716,6 +911,9 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
         }
         if !e.params.contains_key("fc_vector_outline") {
             let bounds = bbox_of(&xform(&layer_matrix(s)), layer_local_bounds(s), 0.);
+            if !alternate && entrance > 0. && register_backing(e, t, s, bounds, height, entrance) {
+                continue;
+            }
             move_rail(index, s, bounds);
             if !e.params.contains_key("fc_fill_link") {
                 backdrop(s, colors, light);
@@ -730,6 +928,9 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             adjust_face(s, rect, height, f64::from(canvas.0), open);
         } else {
             let [x, y, r, b] = rect.map(f64::from);
+            if !alternate && early_plate(s, [x, y, r, b], height, entrance) {
+                continue;
+            }
             if !alternate
                 && (0.23..0.39).contains(&((b - y) / height))
                 && r - x > height * 0.48
@@ -781,7 +982,16 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
     let aligned = align_connected(&left, specs, alternate, height, clock);
     if alternate {
         for (id, bounds) in parts {
-            if !aligned.contains(&id) && outer_diagonal(bounds, canvas) {
+            if aligned.contains(&id) {
+                continue;
+            }
+            if reverse_cap(bounds, canvas.0 as usize, canvas.1 as usize) {
+                // Isolated near caps need the reverse inset before their
+                // missing faces are projected. Smaller caps sit farther up
+                // the diagonal than the large connected family.
+                specs[id].transform.position.x -= height * 0.126;
+                specs[id].transform.position.y -= height * 0.111;
+            } else if outer_diagonal(bounds, canvas) {
                 // Continue along the vertical axis so the end of the beam
                 // crosses the light instead of terminating above it.
                 let end = f64::from(bounds[3]) / height;
@@ -974,6 +1184,21 @@ fn tint_keeps_alpha_and_leaves_unrelated_paints_alone() {
 }
 
 #[test]
+fn compact_plate_and_caps_return_to_native_geometry() {
+    let e = filmcraft_project::graphic::new_text_layer("test", filmcraft_geom::Vec2::new(800., 400.), 60.);
+    let mut s = super::eval_layer(&e, Tick::ZERO, (1600, 900)).unwrap();
+    let original = s.transform.position;
+    let rect = [600., 180., 1050., 540.];
+    assert!(!early_plate(&mut s, rect, 900., 0.));
+    spread_ends(&mut s, rect.map(|v| v as f32), 900., 1600., 0.);
+    assert_eq!(s.transform.position, original);
+    assert!(early_plate(&mut s, rect, 900., 1.));
+    assert!(s.transform.position.y > original.y);
+    assert!(s.transform.scale.x > 1.);
+    assert!(!early_plate(&mut s, [0., 0., 1600., 900.], 900., 1.));
+}
+
+#[test]
 fn opening_is_bounded_and_can_be_disabled() {
     assert_eq!(opening(0., 0.), 1.);
     assert_eq!(opening(0., 30.), 0.);
@@ -1017,6 +1242,33 @@ fn projected_faces_touch_and_keep_the_cap_color() {
     assert_eq!(at(3, 4)[3], 1.);
     assert!(at(4, 3)[2] > at(3, 4)[2]);
     assert_eq!(at(10, 2)[3], 0.);
+}
+
+#[test]
+fn reverse_extrusion_keeps_cap_and_exits_at_the_left_edge() {
+    let color = [0.6, 0.12, 0.04, 0.75];
+    let mut r = LayerRaster { x: 50, y: 70, img: super::Image::filled(5, 5, color), blend: super::Blend::Normal, encoded_over: false };
+    assert!(reverse_cap([50., 70., 55., 75.], 180, 100));
+    assert!(!reverse_cap([50., 20., 55., 25.], 180, 100));
+    reverse_rail(&mut r, [50., 70., 5., 5.]);
+    let at = |x: usize, y: usize| r.img.px.as_chunks::<4>().0[(y - r.y as usize) * r.img.w + x - r.x as usize];
+    assert_eq!(at(52, 72), color);
+    assert_eq!(at(0, 20)[3], color[3]);
+    assert!(at(22, 40)[0] > at(18, 40)[0]);
+    assert_eq!(at(14, 40)[3], 0.);
+    assert_eq!(at(26, 40)[3], 0.);
+}
+
+#[test]
+fn compound_diagonal_moves_with_cap_and_leaves_adjacent_shapes_alone() {
+    let e = filmcraft_project::graphic::new_text_layer("x", filmcraft_geom::Vec2::new(0., 0.), 20.);
+    let spec = super::eval_layer(&e, Tick::ZERO, (1600, 900)).unwrap();
+    let original = spec.transform.position;
+    let mut layers = vec![spec; 3];
+    let parts = [(0, [150., 370., 430., 650.]), (1, [151., 372., 800., 1020.]), (2, [150., 370., 950., 470.])];
+    assert_eq!(align_connected(&parts, &mut layers, false, 900., 50.), [0, 1]);
+    assert_eq!(layers[0].transform.position, layers[1].transform.position);
+    assert_eq!(layers[2].transform.position, original);
 }
 
 #[test]
