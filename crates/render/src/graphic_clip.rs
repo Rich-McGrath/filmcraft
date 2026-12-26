@@ -574,8 +574,7 @@ fn shape_geometry<'a>(sh: &ShapeProps, m: &Xform, masks: &'a [native_mask::Sampl
 
 // Integrate a periodic strip over one device pixel in layer coordinates.
 // The intersection of two lines is painted once even with translucent ink.
-fn grid_cover(cover: &mut Mask, grid: &filmcraft_project::graphic::GridPaint, inv: &Xform, lb: [f32; 4], origin: (i32, i32)) {
-    let w = cover.w;
+fn grid_sampler(grid: &filmcraft_project::graphic::GridPaint, inv: Xform, lb: [f32; 4], origin: (i32, i32)) -> impl Fn(usize, usize) -> f32 + Sync + use<> {
     let line = |axis: usize| {
         let period = grid.cell[axis];
         let width = grid.border.min(period);
@@ -594,14 +593,36 @@ fn grid_cover(cover: &mut Mask, grid: &filmcraft_project::graphic::GridPaint, in
         }
     };
     let (horizontal, vertical) = (line(1), line(0));
-    cover.a.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, c) in row.iter_mut().enumerate() {
-            if *c > 0. {
-                let (u, v) = apply(inv, origin.0 as f32 + x as f32 + 0.5, origin.1 as f32 + y as f32 + 0.5);
-                *c *= 1. - (1. - horizontal(v)) * (1. - vertical(u));
+    move |x, y| {
+        let (u, v) = apply(&inv, origin.0 as f32 + x as f32 + 0.5, origin.1 as f32 + y as f32 + 0.5);
+        1. - (1. - horizontal(v)) * (1. - vertical(u))
+    }
+}
+
+// A solid clipped grid does not need an intermediate line mask. Skip
+// fully masked pixels and keep the same rounding order as over_mask,
+// native_mask::finish and the final opacity pass.
+fn paint_grid(cover: &Mask, clip: &Mask, color: [f32; 4], opacity: f32, sample: impl Fn(usize, usize) -> f32 + Sync) -> Vec<f32> {
+    let w = cover.w;
+    let mut out = vec![0.; cover.a.len() * 4];
+    let ink = premul_linear(color);
+    if w == 0 || ink[3] <= 0. {
+        return out;
+    }
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let start = y * w;
+        let alpha = &clip.a[start..start + w];
+        let coverage = &cover.a[start..start + w];
+        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if alpha[x] > 0. && coverage[x] > 0. {
+                let a = coverage[x] * sample(x, y);
+                if a > 0. {
+                    *p = ink.map(|c| c * a * alpha[x] * opacity.min(1.));
+                }
             }
         }
     });
+    out
 }
 
 fn raster_window(bb: [f32; 4], margin: f32, cw: usize, ch: usize) -> Option<(i32, i32, usize, usize)> {
@@ -619,8 +640,23 @@ fn raster_window(bb: [f32; 4], margin: f32, cw: usize, ch: usize) -> Option<(i32
     Some((x0, y0, w, h))
 }
 
+fn layer_cover(text: Option<&Layout>, shape: Option<&filmcraft_text::Path>, m: &Xform, (x0, y0): (i32, i32), (w, h): (usize, usize)) -> Mask {
+    let mut cover = Mask::new(w, h);
+    if let Some(l) = text {
+        render::draw(l, m, &mut cover, (x0, y0));
+    }
+    if let Some(p) = shape {
+        fill_into(p, &mut cover, -x0 as f32, -y0 as f32);
+    }
+    cover
+}
+
 fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[native_mask::Sample], glow: Option<Glow>) -> Option<LayerRaster> {
-    if !spec.enabled || spec.transform.opacity <= 0.0 {
+    // The first outline supplies geometry. Its group alpha belongs on
+    // the completed shape, including strokes outside the filled path.
+    let group_alpha = masks.first().filter(|s| s.outline && matches!(spec.content, LayerContent::Shape(_))).map_or(1., |s| s.opacity);
+    let layer_opacity = spec.transform.opacity * group_alpha;
+    if !spec.enabled || layer_opacity <= 0.0 {
         return None;
     }
     let s = xform_scale(m).max(1e-6);
@@ -659,15 +695,27 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     let (x0, y0, w, h) = raster_window(bb, margin, cw, ch)?;
     let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, m, (x0, y0), w, h)?) };
     let mut under = None;
-    let mut cover = Mask::new(w, h);
-    if let Some(l) = &text {
-        render::draw(l, m, &mut cover, (x0, y0));
-    }
-    if let Some(p) = &shape {
-        fill_into(p, &mut cover, -x0 as f32, -y0 as f32);
-    }
+    let mut cover = layer_cover(text.as_deref(), shape.as_ref(), m, (x0, y0), (w, h));
     if let Some(grid) = &ap.grid {
-        grid_cover(&mut cover, grid, &invert_xform(m)?, lb, (x0, y0));
+        let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0));
+        if let (Some(alpha), Some(color)) = (&clip, ap.fill)
+            && shape.is_some()
+            && ap.strokes.is_empty()
+            && ap.shadow.is_none()
+            && ap.gradient.is_none()
+            && ap.background.is_none()
+            && glow.is_none()
+        {
+            let px = paint_grid(&cover, alpha, color, layer_opacity, sample);
+            return Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
+        }
+        cover.a.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, c) in row.iter_mut().enumerate() {
+                if *c > 0. {
+                    *c *= sample(x, y);
+                }
+            }
+        });
     }
     let stroke_cover = StrokeCoverage { cover: &cover, text: text.as_deref(), transform: m, origin: (x0, y0), scale: s, filled: ap.fill.is_some() };
     let strokes: Vec<_> = ap.strokes.iter().map(|stroke| stroke_cover.prepare(stroke)).collect();
@@ -703,7 +751,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
             over_mask(&mut px, &u, premul_linear(sh.color));
         }
         if sh.only {
-            let opacity = spec.transform.opacity;
+            let opacity = layer_opacity;
             if opacity < 1.0 {
                 px.iter_mut().for_each(|v| *v *= opacity);
             }
@@ -753,7 +801,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     if let Some(g) = glow {
         g.paint(&mut px, w, h, s);
     }
-    let op = spec.transform.opacity;
+    let op = layer_opacity;
     if op < 1.0 {
         px.iter_mut().for_each(|v| *v *= op);
     }

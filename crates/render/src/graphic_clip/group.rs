@@ -139,10 +139,18 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
         let _ = respond(layer, spec);
         if let Some(ParamValue::Vec2(v)) = layer.params.get("fc_pass_shift").map(|p| &p.value)
             && v.x.hypot(v.y) <= 0.025
-            && settled(layer, t)
+            && settled(layer, t, spec)
         {
-            spec.transform.position.x += v.x * f64::from(canvas.0);
-            spec.transform.position.y += v.y * f64::from(canvas.0);
+            // Template instantiation scales both axes uniformly to fit.
+            // Older projects stored only a width-normalized delta.
+            let width = match layer.params.get("fc_pass_canvas").map(|p| &p.value) {
+                Some(ParamValue::Vec2(dim)) if (1.0..=16384.).contains(&dim.x) && (1.0..=16384.).contains(&dim.y) => {
+                    f64::from(canvas.0).min(f64::from(canvas.1) * dim.x / dim.y)
+                }
+                _ => f64::from(canvas.0),
+            };
+            spec.transform.position.x += v.x * width;
+            spec.transform.position.y += v.y * width;
         }
         if let Some(fit) = rows
             && let Some(ParamValue::Vec2(v)) = layer.params.get("fc_row_shift").map(|p| &p.value)
@@ -180,31 +188,52 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     }
 }
 
-// Avoid aligning the color passes while character offsets or opacity
-// selectors are active. Leave their authored transitions intact.
-fn settled(layer: &EffectInstance, t: Tick) -> bool {
-    for i in 0..4 {
-        let read = |j: usize| layer.params.get(&format!("fc_char_{i}_{j}"))?.value_at(t).as_f64();
-        let Some(offset) = read(0) else { return i > 0 };
-        let a = read(1).unwrap_or(0.) + read(3).unwrap_or(0.);
-        let b = read(2).unwrap_or(100.) + read(3).unwrap_or(0.);
-        if a.min(b) < 100. && a.max(b) > 0. && a != b && read(4) != Some(0.) && (offset != 0. || read(6).unwrap_or(100.) != 100.) {
-            return false;
-        }
+// Use the evaluated glyphs and style runs. Overlapping selectors can
+// cancel, round to zero or cover spaces. A uniform fade changes layer
+// opacity alone, so the passes can stay registered during that fade.
+fn settled(layer: &EffectInstance, t: Tick, spec: &LayerSpec) -> bool {
+    let LayerContent::Text(src) = &spec.content else { return false };
+    if src.text.len() > 2048 || src.text.chars().count() > 512 {
+        return false;
     }
-    true
+    super::character_frame(layer, t, spec).is_some_and(|frame| frame.content == spec.content)
 }
 
 #[test]
 fn settled_uses_selector_window_and_sample_time() {
     use filmcraft_project::Param;
     let mut e = filmcraft_project::graphic::new_text_layer("X", Vec2::new(0., 0.), 50.);
-    assert!(!settled(&e, Tick::ZERO));
+    let evaluate = |layer: &EffectInstance, t| {
+        let spec = filmcraft_project::graphic::eval_layer(layer, t, (800, 600)).unwrap();
+        settled(layer, t, &spec)
+    };
+    assert!(!evaluate(&e, Tick::ZERO));
     let mut shift = Param::new(ParamValue::Float(0.));
     shift.put_keyframe(Tick::ZERO, ParamValue::Float(0.));
     shift.put_keyframe(Tick(100), ParamValue::Float(100.));
     e.params.insert("fc_char_0_0".into(), Param::new(ParamValue::Float(25.)));
     e.params.insert("fc_char_0_3".into(), shift);
-    assert!(!settled(&e, Tick(50)));
-    assert!(settled(&e, Tick(100)));
+    for (j, v) in [(1, 0.), (2, 100.), (4, 100.)] {
+        e.params.insert(format!("fc_char_0_{j}"), Param::new(ParamValue::Float(v)));
+    }
+    assert!(!evaluate(&e, Tick(50)));
+    assert!(evaluate(&e, Tick(99)));
+    assert!(evaluate(&e, Tick(100)));
+}
+
+#[test]
+fn fitted_pass_cancels_offsets_on_a_wide_canvas_only_after_scrambling() {
+    use filmcraft_project::Param;
+    let mut e = filmcraft_project::graphic::new_text_layer("ABC", Vec2::new(100., 60.), 50.);
+    for (i, offset) in [(0, 5.), (1, -5.)] {
+        for (j, v) in [(0, offset), (1, 0.), (2, 100.), (3, 0.), (4, 100.)] {
+            e.params.insert(format!("fc_char_{i}_{j}"), Param::new(ParamValue::Float(v)));
+        }
+    }
+    e.params.insert("fc_pass_shift".into(), Param::new(ParamValue::Vec2(Vec2::new(-0.005, 0.))));
+    e.params.insert("fc_pass_canvas".into(), Param::new(ParamValue::Vec2(Vec2::new(800., 600.))));
+    let x = |e: &EffectInstance| super::graphic_specs(std::slice::from_ref(e), Tick::ZERO, (1600, 600))[0].transform.position.x;
+    assert_eq!(x(&e), 96.);
+    e.params.insert("fc_char_1_0".into(), Param::new(ParamValue::Float(-2.)));
+    assert_eq!(x(&e), 100.);
 }

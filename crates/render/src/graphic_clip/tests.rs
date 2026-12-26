@@ -578,6 +578,22 @@ fn mask_rect(left: i32, right: i32) -> [[i32; 6]; 4] {
 }
 
 #[test]
+fn outline_alpha_multiplies_layer_opacity_without_clipping_the_subtract_mask() {
+    let mut layer = masked_shape(serde_json::json!([
+        {"mode":"add","keys":[{"tick":0,"opacity":0.5,"vertices":mask_rect(-30,30)},{"tick":100,"opacity":1.0,"vertices":mask_rect(-30,30)}]},
+        {"mode":"subtract","keys":[{"tick":0,"vertices":mask_rect(-10,10)}]}
+    ]));
+    set(&mut layer, "opacity", ParamValue::Float(50.));
+    layer.params.insert("fc_vector_outline".into(), filmcraft_project::Param::new(ParamValue::Bool(true)));
+    for (tick, expected) in [(0, 0.25), (50, 0.375), (100, 0.5)] {
+        let mut img = Image::new(160, 120);
+        render_graphic_layers(std::slice::from_ref(&layer), Tick(tick), (160, 120), &Affine::IDENTITY, &mut img);
+        assert_eq!(img.get(60, 60)[3], expected);
+        assert_eq!(img.get(80, 60)[3], 0.);
+    }
+}
+
+#[test]
 fn vector_outline_keeps_a_separate_animated_subtract_mask() {
     let mut layer = masked_shape(serde_json::json!([
         {"mode":"add","keys":[{"tick":0,"vertices":mask_rect(-30,30)}]},
@@ -819,6 +835,29 @@ fn multiply_transfer_matches_reference_on_dark_and_translucent_values() {
             }
         }
     }
+}
+
+#[test]
+fn clipped_grid_matches_separate_paint_mask_and_opacity_passes() {
+    let mut cover = Mask::new(41, 23);
+    let mut clip = Mask::new(41, 23);
+    for (i, (c, a)) in cover.a.iter_mut().zip(&mut clip.a).enumerate() {
+        *c = (i % 5) as f32 / 4.;
+        *a = (i % 7) as f32 / 6.;
+    }
+    let grid = filmcraft_project::graphic::GridPaint { cell: [8.1, 5.3], border: 1.25, anchor: [-4.1, 1.7] };
+    let sample = grid_sampler(&grid, [0.6, -0.8, 0.8, 0.6, 0., 0.], [-10., -2., 30., 20.], (-1, 3));
+    let color = [0.7, 0.4, 0.3, 0.57];
+    let actual = paint_grid(&cover, &clip, color, 0.63, &sample);
+    for (i, c) in cover.a.iter_mut().enumerate() {
+        *c *= sample(i % 41, i / 41);
+    }
+    let mut expected = vec![0.; actual.len()];
+    over_mask(&mut expected, &cover, premul_linear(color));
+    native_mask::finish(&mut expected, &clip, None);
+    expected.iter_mut().for_each(|v| *v *= 0.63);
+    assert!(actual.iter().any(|v| *v > 0.));
+    assert_eq!(actual, expected);
 }
 
 #[test]

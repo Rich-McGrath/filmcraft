@@ -87,6 +87,39 @@ fn seg_dist2(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
     ex * ex + ey * ey
 }
 
+// Bound the part of a long diagonal that can reach this row. Any
+// contributing closest point must lie within b in BOTH axes. Use the
+// same rounded deltas as seg_dist2, with slack for the f32 product and
+// subtraction in each residual. Retain the original box as an outer cap.
+fn edge_span(a: [f32; 2], c: [f32; 2], py: f32, b: f32) -> (f32, f32) {
+    let full = (a[0].min(c[0]) - b, a[0].max(c[0]) + b);
+    let (dx, dy, qy) = (c[0] - a[0], c[1] - a[1], py - a[1]);
+    if dx.abs() <= 2. * b || dy.abs() <= 2. * b || !dx.is_finite() || !dy.is_finite() || !qy.is_finite() {
+        return full;
+    }
+    let (dx, dy, qy, x, b) = (dx as f64, dy as f64, qy as f64, a[0] as f64, b as f64);
+    let eps = 8. * f32::EPSILON as f64;
+    let pad_y = b + eps * (dy.abs() + qy.abs() + b);
+    let pad_x = b + eps * (x.abs() + dx.abs() + b);
+    let at = |y: f64| x + dx * (y / dy).clamp(0., 1.);
+    let (p, q) = (at(qy - pad_y), at(qy + pad_y));
+    (full.0.max((p.min(q) - pad_x) as f32), full.1.min((p.max(q) + pad_x) as f32))
+}
+
+#[inline]
+fn first_sample(mut end: usize, before: impl Fn(usize) -> bool) -> usize {
+    let mut start = 0;
+    while start < end {
+        let mid = start + (end - start) / 2;
+        if before(mid) {
+            start = mid + 1;
+        } else {
+            end = mid;
+        }
+    }
+    start
+}
+
 /// Coverage of one mask for row `y` into `out` (length = width). Reference per-row algorithm:
 /// winding from the row's sorted edge crossings, distance only against edges within the band.
 pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f32]) {
@@ -102,8 +135,13 @@ pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f
     }
     // crossings of the scanline with the polygon edges (x, direction)
     let mut cross: Vec<(f32, i32)> = Vec::new();
-    // edges within the band of this row: (a, b, min x, max x)
-    let mut near: Vec<([f32; 2], [f32; 2], f32, f32)> = Vec::new();
+    // Accumulate distances in the output itself. The sample positions are
+    // monotone even when a sheared row has a large negative origin. Search
+    // those exact positions rather than rounding inverse-mapped endpoints.
+    let px_at = |x: usize| left + (x as f32 + 0.5) * step;
+    let b2 = b * b;
+    out.fill(b2);
+    let mut touched = false;
     for i in 0..n {
         let a = m.pts[i];
         let c = m.pts[(i + 1) % n];
@@ -112,27 +150,32 @@ pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f
             cross.push((a[0] + (c[0] - a[0]) * t, if c[1] > a[1] { 1 } else { -1 }));
         }
         if py >= a[1].min(c[1]) - b && py <= a[1].max(c[1]) + b {
-            near.push((a, c, a[0].min(c[0]) - b, a[0].max(c[0]) + b));
+            let (x0, x1) = edge_span(a, c, py, b);
+            let lo = first_sample(out.len(), |x| px_at(x) < x0);
+            let hi = first_sample(out.len(), |x| px_at(x) <= x1);
+            if lo < hi {
+                touched = true;
+                for (i, d2) in out[lo..hi].iter_mut().enumerate() {
+                    *d2 = d2.min(seg_dist2(px_at(lo + i), py, a, c));
+                }
+            }
         }
+    }
+    if !touched && cross.is_empty() {
+        out.fill(value(-b2.sqrt()));
+        return;
     }
     cross.sort_by(|p, q| p.0.total_cmp(&q.0));
     let mut ci = 0;
     let mut wind = 0;
-    let b2 = b * b;
     for (x, o) in out.iter_mut().enumerate() {
-        let px = left + (x as f32 + 0.5) * step;
+        let px = px_at(x);
         while ci < cross.len() && cross[ci].0 < px {
             wind += cross[ci].1;
             ci += 1;
         }
         let inside = wind != 0;
-        let mut d2 = b2;
-        for (a, c, x0, x1) in &near {
-            if px >= *x0 && px <= *x1 {
-                d2 = d2.min(seg_dist2(px, py, *a, *c));
-            }
-        }
-        let d = d2.sqrt();
+        let d = o.sqrt();
         *o = value(if inside { d } else { -d });
     }
 }
@@ -302,6 +345,30 @@ mod tests {
         let c = effect_coverage(&[big, hole], Tick(0), 1.0, 30, 30).unwrap();
         assert_eq!(c[15 * 30 + 15], 0.0);
         assert_eq!(c[5 * 30 + 5], 1.0);
+    }
+
+    #[test]
+    fn diagonal_spans_preserve_transformed_feather_samples() {
+        let (l, r) = edge_span([0., 0.], [3840., 2160.], 1080., 8.);
+        assert!(l < 1920. && r > 1920. && r - l < 50.);
+        for (feather, expansion) in [(0., 0.), (0.75, -1.25), (6., 3.), (80., -12.)] {
+            let m = FlatMask {
+                pts: vec![[-100., -20.], [3850., 2160.], [3800., -30.], [10., 2150.], [10., 2150.]],
+                feather,
+                expansion,
+                opacity: 0.7,
+                inverted: true,
+                mode: MaskMode::Add,
+            };
+            let mut row = vec![0.; 3840];
+            for (left, step, y) in [(-15.5, 1., 0.5), (-500., 1.4, 1079.75), (1900., 0.03125, 1080.), (20., 1., 2159.5), (0., 1., -500.)] {
+                mask_row(&m, y, left, step, &mut row);
+                for (i, &actual) in row.iter().enumerate() {
+                    let x = left + (i as f32 + 0.5) * step;
+                    assert_eq!(actual, coverage_at(std::slice::from_ref(&m), x, y).unwrap(), "x={x} y={y} feather={feather}");
+                }
+            }
+        }
     }
 
     #[test]

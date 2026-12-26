@@ -249,8 +249,10 @@ fn fit_sibling_width(t: &GraphicsTemplate, groups: &[usize]) -> Option<GraphicsT
     // character transition settles. Identify shared secondary paints
     // across rows without consulting their colors, labels or names.
     if let Some(passes) = color_passes(&next, groups) {
+        let canvas = filmcraft_geom::Vec2::new(f64::from(w), f64::from(h));
         for (i, shift) in passes {
             next.layers[i].params.insert("fc_pass_shift".into(), Param::new(V::Vec2(shift)));
+            next.layers[i].params.insert("fc_pass_canvas".into(), Param::new(V::Vec2(canvas)));
         }
     }
     next.validate().ok()?;
@@ -259,15 +261,27 @@ fn fit_sibling_width(t: &GraphicsTemplate, groups: &[usize]) -> Option<GraphicsT
 
 fn color_passes(t: &GraphicsTemplate, groups: &[usize]) -> Option<Vec<(usize, filmcraft_geom::Vec2)>> {
     use filmcraft_geom::Vec2;
+    use filmcraft_render::graphic_clip::{graphic_specs, text_ink_bounds};
+    let [width, height] = t.canvas;
+    if width == 0 || height == 0 || t.layers.len() != groups.len() || groups.iter().any(|&i| i > 1) {
+        return None;
+    }
+    let specs = graphic_specs(&t.layers, Tick::ZERO, (width, height));
+    if specs.len() != groups.len() {
+        return None;
+    }
     let mut paints = std::collections::BTreeMap::new();
     let mut points = Vec::new();
     let mut main = [None; 2];
-    for (e, &row) in t.layers.iter().zip(groups) {
+    for ((e, &row), spec) in t.layers.iter().zip(groups).zip(&specs) {
         let V::Text(link) = &e.params.get("fc_fill_link")?.value else { return None };
         if link.is_empty() || !e.params.contains_key("fc_char_0_0") {
             return None;
         }
-        let V::Vec2(pos) = e.params.get("position")?.value_at(Tick::ZERO) else { return None };
+        // Layer anchors can differ even for identical text. Align ink
+        // after fitting, in the same coordinates as the native renderer.
+        let [left, top, right, bottom] = text_ink_bounds(spec)?;
+        let pos = Vec2::new((left + right) * 0.5, (top + bottom) * 0.5);
         *paints.entry(link).or_insert(0u32) |= 1 << row;
         points.push((row, link, pos));
     }
@@ -289,10 +303,10 @@ fn color_passes(t: &GraphicsTemplate, groups: &[usize]) -> Option<Vec<(usize, fi
         if !(0.0..=f64::from(t.canvas[0]) * 0.025).contains(&d) {
             return None;
         }
-        if d > 0.5 {
-            // Retain a subpixel fringe for the editable color passes.
-            let f = (1. - 0.5 / d) / f64::from(t.canvas[0]);
-            passes.push((i, Vec2::new(delta.x * f, delta.y * f)));
+        if d > 0. {
+            // Keep the full registration offset, including fractions
+            // of a pixel. Any residual fringe scales up in UHD.
+            passes.push((i, Vec2::new(delta.x / f64::from(width), delta.y / f64::from(width))));
         }
     }
     Some(passes)
@@ -463,7 +477,10 @@ pub(super) fn projected_rows(t: &mut GraphicsTemplate) -> Option<()> {
     use filmcraft_geom::Vec2;
     use filmcraft_project::gtemplate::{ControlKind, TemplateControl, layer_uid};
     if t.duration.0 < 16
-        || t.layers.len() > 32
+        // Count typography separately. Additional background artwork
+        // should not disable a previously valid two-row correction.
+        || t.layers.len() > 64
+        || t.layers.iter().filter(|layer| layer.effect == graphic::TEXT_LAYER).count() > 32
         || !t.layers.iter().any(|l| l.params.contains_key("fc_width_curve"))
         || t.layers.iter().any(|l| l.params.contains_key("fc_center_rows"))
     {
@@ -595,9 +612,9 @@ mod tests {
         let groups = [0, 0, 0, 1, 1, 1];
         let shifts = color_passes(&t, &groups).unwrap();
         assert_eq!(shifts.len(), 4);
-        assert_eq!(shifts[0].1.x, 0.0035);
-        assert_eq!(shifts[1].1.x, -0.0035);
-        assert!((shifts[2].1.x - 0.00025).abs() < 1e-9);
+        assert!((shifts[0].1.x - 0.004).abs() < 1e-7);
+        assert!((shifts[1].1.x + 0.004).abs() < 1e-7);
+        assert!((shifts[2].1.x - 0.00075).abs() < 1e-7);
         t.layers[0].params.insert("position".into(), Param::new(V::Vec2(Vec2::new(200., 250.))));
         assert!(color_passes(&t, &groups).is_none());
         t.layers[0].params.remove("fc_char_0_0");
@@ -636,6 +653,12 @@ mod tests {
             pos.put_keyframe(Tick(0), V::Vec2(Vec2::new(x - 10., 250.)));
             pos.put_keyframe(Tick(800), V::Vec2(Vec2::new(x + 10., 250.)));
         }
+        let mut decorated = t.clone();
+        for _ in 0..32 {
+            decorated.layers.push(graphic::new_shape_layer(0, Vec2::new(400., 200.), Vec2::new(80., 80.), vec![]));
+        }
+        filmcraft_project::gtemplate::ensure_uids(&mut decorated.layers);
+        assert!(projected_rows(&mut decorated).is_some());
         let before = graphic_specs(&t.layers, Tick(400), (800, 400));
         let mut fixed = t.clone();
         fixed.layers[1].params.remove("fc_fit_text_matte");
