@@ -1,6 +1,10 @@
 use super::{EffectInstance, LayerContent, LayerSpec, ParamValue, Tick, Vec2};
 use filmcraft_project::graphic::{LinearGradient, VectorGradient, is_layer};
 
+pub(super) fn side(width: f64, height: f64) -> f64 {
+    (width / 24.).clamp(height * 0.32, height * 0.45)
+}
+
 pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]) {
     let Some(toggle) = effects.iter().find_map(|e| e.params.get("fc_corner_preview")) else { return };
     let enabled = matches!(toggle.value_at(t), ParamValue::Bool(true));
@@ -41,7 +45,7 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         }
         // Keep the decoration proportional to the block on wide titles,
         // with a minimum and maximum relative to the row height.
-        let side = ((bounds[2] - bounds[0]) / 24.).clamp(height * 0.32, height * 0.45);
+        let side = side(bounds[2] - bounds[0], height);
         shape.size = (side as f32, side as f32);
         s.transform.scale = Vec2::new(1., 1.);
         s.transform.opacity *= opacity;

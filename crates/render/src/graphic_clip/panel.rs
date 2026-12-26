@@ -68,9 +68,9 @@ impl Panel {
         let side = (r - x) / h as f32;
         if ((r - x) - (b - y)).abs() < 0.08 * (r - x)
             && x < w as f32 * 0.49
-            && (-0.44..0.94).contains(&(y / h as f32))
+            && y < h as f32 * 0.94
             && (0.032..0.15).contains(&side)
-            && x > -0.44 * h as f32
+            && projected_visible([x, y, r, b], w, h)
         {
             return Some(Self::BackRail(w as u32, h as u32));
         }
@@ -112,7 +112,7 @@ impl Panel {
             back_rail(r, [x, y, w, h], cw, ch, spec);
             return;
         }
-        if matches!(self, Self::Plate) {
+        if matches!(self, Self::Plate) || (matches!(self, Self::End) && w > h * 1.25) {
             stipple(r, [x, y, w, h]);
             return;
         }
@@ -177,6 +177,14 @@ impl Panel {
     }
 }
 
+// Test the full diagonal sweep. A cap can be entirely above and left
+// of frame while its receding sides still pass through the image.
+fn projected_visible([l, t, r, b]: [f32; 4], w: usize, h: usize) -> bool {
+    let enter = (-r).max(-b).max(0.);
+    let exit = (w as f32 - l).min(h as f32 - t);
+    enter < exit && enter <= 2. * w.max(h) as f32
+}
+
 // Draw the exposed faces behind a small receding square. Clip to the
 // canvas, including the case where just the projected sides are visible.
 fn back_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], cw: u32, ch: u32, s: &LayerSpec) {
@@ -195,10 +203,12 @@ fn back_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], cw: u32, ch: u32, s: &
         Some(r.img.px.as_chunks::<4>().0[j as usize * r.img.w + i as usize])
     };
     let center = sample((x + w * 0.5) as i32 - r.x, (y + h * 0.5) as i32 - r.y);
-    let Some(ink) = center
-        .filter(|c| c[3] > 0.)
-        .or_else(|| s.appearance.fill.or_else(|| s.appearance.gradient.as_ref().map(|g| g.start)).map(|c| premul_linear(c).map(|v| v * s.transform.opacity)))
-    else {
+    let Some(ink) = center.filter(|c| c[3] > 0.).or_else(|| {
+        // A gradient replaces the plain fill. Its midpoint remains
+        // available even when the cap has no on-screen sample.
+        let color = s.appearance.gradient.as_ref().map(|g| std::array::from_fn(|i| (g.start[i] + g.end[i]) * 0.5)).or(s.appearance.fill)?;
+        Some(premul_linear(color).map(|v| v * s.transform.opacity))
+    }) else {
         return;
     };
     if ink[2] <= ink[0] || ink[3] <= 0. {
@@ -234,26 +244,55 @@ fn back_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], cw: u32, ch: u32, s: &
     r.y = top;
 }
 
+// A saturated enamel face reflects more of its dominant channel than
+// the shadowed sides. Work on premultiplied ink, leaving the white
+// registration marks, neutral paint and transparent edges intact.
+fn enamel([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    if a <= 0. {
+        return [r, g, b, a];
+    }
+    let cool = ((b - r.max(g)) * 12. / a).clamp(0., 1.);
+    let warm = ((r - g.max(b)) * 2. / a).clamp(0., 1.);
+    [(r * (1. + warm * 0.17)).min(a), (g * (1. - cool * 0.45) + warm * 0.032 * r).min(a), (b * (1. + cool * 0.25 - warm * 0.65)).min(a), a]
+}
+
+#[test]
+fn enamel_preserves_neutrals_and_coverage() {
+    for c in [[0.; 4], [0.25; 4], [0.35, 0.35, 0.35, 0.5]] {
+        assert_eq!(enamel(c), c);
+    }
+    for c in [[0.1, 0.15, 0.42, 0.5], [0.8, 0.01, 0.04, 1.]] {
+        let ink = enamel(c);
+        assert_eq!(ink[3], c[3]);
+        assert!(ink[..3].iter().all(|v| (0.0..=c[3]).contains(v)));
+        assert_eq!(enamel(c.map(|v| v * 0.5)), ink.map(|v| v * 0.5));
+    }
+}
+
+// Stagger specular dots in plate space so their spacing follows the opening.
 fn stipple(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
     let pitch = (h / 65.).max(2.);
     let step = (w / 80.).clamp(1.2 * pitch, 2.25 * pitch);
     for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
         let v = (r.y as f32 + j as f32 - y) / pitch;
         let dy = (v - v.round()).abs();
-        if dy > 0.25 {
-            continue;
-        }
         let phase = (v.round() as i32 & 1) as f32 * 0.5;
         for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            if p[3] <= 0. {
+            let a = p[3];
+            if a <= 0. {
+                continue;
+            }
+            *p = enamel(*p);
+            if dy > 0.32 {
                 continue;
             }
             let u = (r.x as f32 + i as f32 - x) / step + phase;
             let dx = (u - u.round()) * step / pitch;
-            let k = (0.24 - (dx * dx + dy * dy).sqrt()).max(0.) * 0.24;
-            let a = p[3];
-            for c in &mut p[..3] {
-                *c += (a - *c) * k;
+            let k = ((0.32 - (dx * dx + dy * dy).sqrt()) * pitch).clamp(0., 1.);
+            // Tint the reflected light with the surface color.
+            let warm = ((p[0] - p[2]) / a).clamp(0., 1.);
+            for (c, bias) in p[..3].iter_mut().zip([0., -0.08, 0.10]) {
+                *c += (a - *c) * k * (0.024 + 4.8 * *c / a + bias * warm).clamp(0., 0.8);
             }
         }
     }
@@ -389,10 +428,32 @@ fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: 
             let cool = ((p[2] - p[0]) * 8.).clamp(0., 1.);
             let rim = amount * cool * settle * ((u + v * 0.55 - 1.) * 2.).clamp(0., 1.);
             let shade = amount * cool * (1. - u).clamp(0., 1.) * v.clamp(0., 1.) * 0.56;
-            for (c, tint) in p[..3].iter_mut().zip([0.09, 0.21, 0.34]) {
-                *c = ((*c * (1. + weight * (1.6 - 1.1 * cool * settle) - shade).max(0.) + a * (weight * (0.025 - 0.02 * cool) + rim * tint)) * falloff).min(a);
+            // Retain the blue floor in the shadows without changing
+            // the exposure of a warm replacement swatch.
+            let lower = ((v - 0.45) * 2.).clamp(0., 1.);
+            let gain = [1., 1. - amount * 0.36 * cool, 1. + cool * amount * (0.12 + 0.18 * lower)];
+            for (i, (c, tint)) in p[..3].iter_mut().zip([0.09, 0.21, 0.34]).enumerate() {
+                let base = *c * (1. + weight * (1.6 - 1.1 * cool * settle) - shade).max(0.) * gain[i];
+                *c = ((base + a * (weight * (0.025 - 0.02 * cool) + rim * tint)) * falloff).min(a);
             }
         }
+    }
+}
+
+#[test]
+fn directional_light_respects_alpha_and_disabled_control() {
+    let mut r = LayerRaster { x: 0, y: 0, img: super::Image::new(6, 4), blend: super::Blend::Normal, encoded_over: false };
+    for (i, p) in r.img.px.as_chunks_mut::<4>().0.iter_mut().enumerate().skip(1) {
+        *p = if i % 2 == 0 { [0.04, 0.16, 0.43, 0.5] } else { [0.48, 0.19, 0.01, 0.5] };
+    }
+    let original = r.img.px.clone();
+    illuminate(&mut r, [0., 0., 6., 4.], 0., 1.);
+    assert_eq!(r.img.px, original);
+    illuminate(&mut r, [0., 0., 6., 4.], 1.5, 1.);
+    assert_ne!(r.img.px, original);
+    for (a, b) in r.img.px.as_chunks::<4>().0.iter().zip(original.as_chunks::<4>().0) {
+        assert_eq!(a[3], b[3]);
+        assert!(a[..3].iter().all(|v| (0.0..=a[3]).contains(v)));
     }
 }
 
@@ -456,7 +517,7 @@ fn rail_offset([l, y, r, b]: [f32; 4], canvas: (u32, u32), clock: f64) -> f64 {
 // A larger block already has two side faces. Move it only if both
 // adjacent seams can be identified. In the reverse view the contacting
 // corners are at the lower right of the projected faces.
-fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse: bool, height: f64, clock: f64) {
+fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse: bool, height: f64, clock: f64) -> Vec<usize> {
     let mut done = Vec::new();
     let unit = height as f32;
     for &(i, [l, t, r, b]) in parts {
@@ -465,24 +526,59 @@ fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse
         if !(min..0.36).contains(&(w / unit)) || (w - (b - t)).abs() > 0.08 * w || done.contains(&i) {
             continue;
         }
-        let side = |x: f32, y: f32, sign: f32| {
-            parts.iter().find_map(|&(id, [a, c, d, e])| {
-                let (ax, ay) = if reverse { (d, e) } else { (a, c) };
-                let diff = d - a - (e - c);
-                (id != i && !done.contains(&id) && (ax - x).hypot(ay - y) < w * 0.12 && (diff - sign * w).abs() < w * 0.20).then_some(id)
-            })
-        };
+        // Collect all paint passes at each seam before moving anything.
+        // Clipping can shorten one projected axis. In that case require
+        // both seams and a common far corner instead of relying on aspect.
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let mut family = Vec::new();
         let sign = if reverse { 1. } else { -1. };
-        let (Some(first), Some(second)) = (side(r, t, sign), side(l, b, -sign)) else {
+        for &(id, [a, c, d, e]) in parts {
+            if done.contains(&id) {
+                continue;
+            }
+            if (a - l).hypot(c - t) <= w * 0.05 && (d - r).hypot(e - b) <= w * 0.05 {
+                family.push(id);
+                continue;
+            }
+            let (ax, ay, fx, fy) = if reverse { (d, e, a, c) } else { (a, c, d, e) };
+            if (d - a).min(e - c) < w * 0.1 {
+                continue;
+            }
+            let diff = d - a - (e - c);
+            if (ax - r).hypot(ay - t) < w * 0.12 {
+                first.push((id, fx, fy, (diff - sign * w).abs() < w * 0.20));
+            } else if (ax - l).hypot(ay - b) < w * 0.12 {
+                second.push((id, fx, fy, (diff + sign * w).abs() < w * 0.20));
+            }
+        }
+        let caps = family.len();
+        for &(a, x, y, exact) in &first {
+            for &(b, u, v, other) in &second {
+                if (exact && other) || (x - u).hypot(y - v) <= w * 0.12 {
+                    if !family.contains(&a) {
+                        family.push(a);
+                    }
+                    if !family.contains(&b) {
+                        family.push(b);
+                    }
+                }
+            }
+        }
+        if family.len() == caps {
             continue;
-        };
-        let delta = if reverse { -height * 0.102 } else { height * (0.102 + 0.04 * (1. - smooth((clock - 10.) / 15.))) };
-        for id in [i, first, second] {
-            specs[id].transform.position.x += delta;
-            specs[id].transform.position.y += delta;
+        }
+        let delta = height * (0.102 + 0.04 * (1. - smooth((clock - 10.) / 15.)));
+        // Reverse-view caps have a wider horizontal inset. Apply the
+        // correction to the whole extrusion, preserving its diagonal.
+        let (dx, dy) = if reverse { (-height * 0.112, -height * 0.085) } else { (delta, delta) };
+        for id in family {
+            specs[id].transform.position.x += dx;
+            specs[id].transform.position.y += dy;
             done.push(id);
         }
     }
+    done
 }
 
 pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
@@ -498,8 +594,9 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
     let colors = palette(effects, t);
     let mut parts = Vec::new();
     let mut move_rail = |index: usize, s: &mut LayerSpec, bounds: [f32; 4]| {
-        if bounds[0] < canvas.0 as f32 * 0.5 && parts.len() < 256 {
+        if parts.len() < 256 {
             parts.push((index, bounds));
+            return;
         }
         if !alternate && let Some(clock) = value("fc_badge_clock") {
             let shift = rail_offset(bounds, canvas, clock);
@@ -560,7 +657,7 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
                 }
             }
             if s.appearance.shadow.is_none() {
-                let unit = (text.size * 0.06).clamp(1., 32.);
+                let unit = (text.size * if alternate { 0.035 } else { 0.06 }).clamp(1., 32.);
                 s.appearance.shadow = Some(Shadow { only: false, color: [0., 0., 0., 0.93], offset: (unit * 0.8, unit), size: unit * 0.18, blur: unit * 0.8 });
             }
             continue;
@@ -612,7 +709,7 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
         }
     }
     if let Some(clock) = value("fc_badge_clock") {
-        align_connected(&parts, specs, alternate, height, clock);
+        place_rails(specs, parts, canvas, alternate, height, clock);
     }
     if !alternate
         && let Some(index) = leading
@@ -632,6 +729,143 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             }
         }
     }
+    if let Some(index) = leading {
+        fit_badge_rows(specs, index, alternate, height, (open - 0.5) * 2.);
+    }
+}
+
+fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (u32, u32), alternate: bool, height: f64, clock: f64) {
+    // Determine seam membership in original coordinates so individual
+    // cap offsets cannot separate a surface from its attached sides.
+    let left: Vec<_> = parts.iter().copied().filter(|(_, rect)| rect[0] < canvas.0 as f32 * 0.5).collect();
+    let aligned = align_connected(&left, specs, alternate, height, clock);
+    if !alternate {
+        for (id, bounds) in parts {
+            if !aligned.contains(&id) {
+                let shift = rail_offset(bounds, canvas, clock);
+                specs[id].transform.position.x += shift;
+                specs[id].transform.position.y += shift;
+            }
+        }
+    }
+}
+
+// An edited point-text field can contain a trailing empty paragraph.
+// Ignore empty lines when measuring a single visible row.
+fn badge_ink(s: &LayerSpec) -> Option<[f64; 4]> {
+    let LayerContent::Text(t) = &s.content else { return None };
+    if !t.text.ends_with(['\r', '\n']) {
+        return super::text_ink_bounds(s);
+    }
+    let mut copy = s.clone();
+    let LayerContent::Text(out) = &mut copy.content else { return None };
+    out.text.truncate(t.text.trim_end_matches(['\r', '\n']).len());
+    super::text_ink_bounds(&copy)
+}
+
+// Two-line panels have a condensed display face or a wider alternate.
+// Track the caption before scaling, and retain animated offsets from its
+// measured ink center. Do not mutate the underlying control values.
+fn fit_badge_rows(specs: &mut [LayerSpec], leading: usize, alternate: bool, height: f64, progress: f64) {
+    if height <= 0. || progress <= 0. {
+        return;
+    }
+    // Count overlapping fill and shadow passes as one row. Do not
+    // let hidden duplicates or unrelated captions drive the fit.
+    let rows: Vec<_> = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            if !s.enabled
+                || s.transform.opacity <= 0.
+                || s.transform.rotation.abs() > 0.001
+                || !matches!(&s.content,LayerContent::Text(t) if !t.vertical && !t.text.trim().is_empty())
+            {
+                return None;
+            }
+            let rect = badge_ink(s)?;
+            let [l, y, r, b] = rect;
+            ((b - y) < height * 0.22 && (r - l) < height * 1.3 && (0.25..0.77).contains(&((y + b) * 0.5 / height))).then_some((i, rect))
+        })
+        .collect();
+    let Some(&(_, [l, top, right, bottom])) = rows.iter().filter(|(_, [_, y, _, b])| !alternate || (y + b) * 0.5 > height * 0.47).max_by(|a, b| {
+        let size = |&(i, [_, y, _, bottom]): &(usize, [f64; 4])| (bottom - y) * if i == leading { 1.01 } else { 1. };
+        size(a).total_cmp(&size(b))
+    }) else {
+        return;
+    };
+    let display = bottom - top;
+    let Some(&(_, [_, y, _, b])) = rows.iter().find(|&&(_, [x, y, r, b])| {
+        let cap = b - y;
+        (0.015..0.10).contains(&(cap / height))
+            && (0.85..5.).contains(&(display / cap))
+            && (x + r - l - right).abs() < 0.35 * height
+            && (-0.15..2.5).contains(&((top - b) / cap))
+    }) else {
+        return;
+    };
+    let cap = b - y;
+    let k = smooth(progress);
+    let inset = height * 0.015 * k;
+    for (i, [x, y, r, b]) in rows {
+        let line = (b - bottom).abs() < 0.25 * display;
+        if !line && (b - top).abs() > 2. * cap {
+            continue;
+        }
+        let s = &mut specs[i];
+
+        let (sx, sy, dy) = match (alternate, line) {
+            (false, true) => (0.87, 1.15, 0.),
+            (false, false) => (1.28, 1.15, -0.15 * cap),
+            (true, true) => (1.17, 0.95, 0.64 * cap),
+            (true, false) => (1.72, 1., 0.48 * cap),
+        };
+        let target = ((1. + (sx - 1.) * k) * (r - x)).min(height * 0.69);
+        if !line && let LayerContent::Text(t) = &mut s.content {
+            let gaps = t.text.chars().count().saturating_sub(1);
+            let em = f64::from(t.size) * s.transform.scale.x.abs();
+            if gaps > 0 && em > 0. && t.box_width <= 0. {
+                t.tracking += ((target - (r - x)) * 1000. / (em * gaps as f64)).clamp(0., 380.) as f32;
+            }
+        }
+        let Some([a, c, d, _]) = badge_ink(s) else { continue };
+        let fx = target / (d - a);
+        let fy = 1. + (sy - 1.) * k;
+        let tr = &mut s.transform;
+        tr.position.x = (x + r) * 0.5 + inset + (tr.position.x - (a + d) * 0.5) * fx;
+        tr.position.y = y + dy * k + (tr.position.y - c) * fy;
+        tr.scale.x *= fx;
+        tr.scale.y *= fy;
+    }
+}
+
+#[test]
+fn paired_badge_fits_around_ink_without_changing_source_or_single_lines() {
+    let make = |label, y, size| {
+        let e = filmcraft_project::graphic::new_text_layer(label, filmcraft_geom::Vec2::new(500., y), size);
+        super::eval_layer(&e, Tick::ZERO, (1600, 900)).unwrap()
+    };
+    let mut rows = [make("TOP", 392., 60.), make("BASE", 450., 125.)];
+    let bounds = |s: &LayerSpec| super::text_ink_bounds(s).unwrap();
+    let [a, _, b, y] = bounds(&rows[0]);
+    let [l, t, r, _] = bounds(&rows[1]);
+    rows[1].transform.position.x += (a + b - l - r) * 0.5;
+    rows[1].transform.position.y += y + 20. - t;
+    let before = bounds(&rows[1]);
+    fit_badge_rows(&mut rows[..1], 0, false, 900., 1.);
+    assert_eq!(bounds(&rows[0])[3], y);
+    let mut alternate = rows.clone();
+    if let LayerContent::Text(t) = &mut alternate[0].content {
+        t.text.push('\n');
+    }
+    fit_badge_rows(&mut alternate, 1, true, 900., 1.);
+    assert!(badge_ink(&alternate[0]).unwrap()[3] > y);
+    assert!(bounds(&alternate[1])[1] > before[1]);
+    fit_badge_rows(&mut rows, 1, false, 900., 1.);
+    let after = bounds(&rows[1]);
+    assert!(after[2] - after[0] < before[2] - before[0]);
+    assert!((after[1] - before[1]).abs() < 0.1 && after[3] > before[3]);
+    assert!(bounds(&rows[0])[3] < after[1]);
 }
 
 // Lift a smaller upper line only when its ink occupies the leading line's
@@ -707,6 +941,34 @@ fn projected_faces_touch_and_keep_the_cap_color() {
     assert_eq!(at(3, 4)[3], 1.);
     assert!(at(4, 3)[2] > at(3, 4)[2]);
     assert_eq!(at(10, 2)[3], 0.);
+}
+
+#[test]
+fn distant_cap_can_still_cast_a_visible_diagonal() {
+    assert!(projected_visible([-650., -650., -512., -512.], 1920, 1080));
+    assert!(!projected_visible([-650., 800., -512., 938.], 1920, 1080));
+    assert!(!projected_visible([10., 1090., 60., 1140.], 1920, 1080));
+}
+
+#[test]
+fn clipped_reverse_faces_and_duplicate_paints_keep_their_seams() {
+    let e = filmcraft_project::graphic::new_text_layer("x", filmcraft_geom::Vec2::new(0., 0.), 20.);
+    let spec = super::eval_layer(&e, Tick::ZERO, (1600, 900)).unwrap();
+    let original = spec.transform.position;
+    let mut layers = vec![spec; 6];
+    let parts = [
+        (0, [120., 710., 220., 810.]),
+        (1, [0., 300., 220., 710.]),
+        (2, [0., 300., 120., 810.]),
+        (3, [0., 300., 120., 810.]),
+        (4, [120., 710., 220., 810.]),
+        (5, [30., 150., 120., 810.]),
+    ];
+    let moved = align_connected(&parts, &mut layers, true, 900., 50.);
+    assert_eq!(moved.len(), 5);
+    assert!(layers[0].transform.position.x < original.x && layers[0].transform.position.y < original.y);
+    assert!(layers[..5].iter().all(|s| s.transform.position == layers[0].transform.position));
+    assert_eq!(layers[5].transform.position, original);
 }
 
 #[test]

@@ -1,6 +1,23 @@
 use super::*;
 use filmcraft_project::{Param, ParamValue, graphic_design::CharStyle};
 
+#[test]
+fn fitted_ink_retains_fractional_baseline_motion() {
+    let (_, spec) = selector("H", 0., 100., 100.);
+    let centroid = |y| {
+        let r = raster_masked(&spec, &[1., 0., 0., 1., 200., y], 400, 400, &[], None, true).unwrap();
+        let mut weighted = 0.;
+        let mut total = 0.;
+        for (i, pixel) in r.img.px.as_chunks::<4>().0.iter().enumerate() {
+            let a = f64::from(pixel[3]);
+            weighted += (f64::from(r.y) + (i / r.img.w) as f64) * a;
+            total += a;
+        }
+        weighted / total
+    };
+    assert!((centroid(200.25) - centroid(200.) - 0.25).abs() < 0.05);
+}
+
 fn selector(text: &str, offset: f64, end: f64, opacity: f64) -> (EffectInstance, LayerSpec) {
     let mut e = filmcraft_project::graphic::new_text_layer(text, Vec2::new(0., 0.), 60.);
     for (j, value) in [(0, offset), (1, 0.), (2, end), (3, 0.), (4, 100.), (6, opacity)] {
