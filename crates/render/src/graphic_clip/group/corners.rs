@@ -14,25 +14,33 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
     let mut fringe = [None; 2];
     let spread = effects.iter().find_map(|e| e.params.get("fc_glitch_spread")).and_then(|v| v.value_at(t).as_f64()).filter(|v| v.is_finite());
     let mut separation = 0_f64;
+    let mut activity = 0_f64;
     if enabled {
         for (e, s) in effects.iter().filter(|e| is_layer(e)).zip(specs.iter()) {
             if !s.enabled || s.transform.opacity <= 0. || !matches!(s.content, LayerContent::Text(_)) || !e.params.contains_key("fc_text_instance") {
+                continue;
+            }
+            if let Some(ParamValue::Vec2(v)) = e.params.get("fc_pass_shift").map(|p| &p.value) {
+                if v.x.abs() > 0.
+                    && let Some(color) = s.appearance.fill
+                {
+                    // The registration vector points back to the base text,
+                    // opposite the side occupied by the original color pass.
+                    fringe[usize::from(v.x < 0.)] = Some(color);
+                    if let Some(registered) = super::registration(e, t, s, spread) {
+                        separation = separation.max(1. - registered);
+                    }
+                }
+                // Offset passes affect the rim only. Including their ink
+                // in the layout would move both squares outwards twice.
                 continue;
             }
             let Some([l, top, r, b]) = super::super::text_ink_bounds(s) else { continue };
             bounds = [bounds[0].min(l), bounds[1].min(top), bounds[2].max(r), bounds[3].max(b)];
             height = height.max(b - top);
             opacity = opacity.max(s.transform.opacity);
-            if let Some(ParamValue::Vec2(v)) = e.params.get("fc_pass_shift").map(|p| &p.value)
-                && v.x.abs() > 0.
-                && let Some(color) = s.appearance.fill
-            {
-                // The registration vector points back to the base text,
-                // opposite the side occupied by the original color pass.
-                fringe[usize::from(v.x < 0.)] = Some(color);
-                if let Some(registered) = super::registration(e, t, s, spread) {
-                    separation = separation.max(1. - registered);
-                }
+            if let Some(registered) = super::registration(e, t, s, Some(100.)) {
+                activity = activity.max(1. - registered);
             }
         }
     }
@@ -46,10 +54,13 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         // Keep the decoration proportional to the block on wide titles,
         // with a minimum and maximum relative to the row height.
         let side = side(bounds[2] - bounds[0], height);
-        shape.size = (side as f32, side as f32);
+        // The estimated inward smear belongs to the scramble, independently
+        // of chromatic separation. Keep the exterior edge and height fixed.
+        let extra = side * 0.1 * activity;
+        shape.size = ((side + extra) as f32, side as f32);
         s.transform.scale = Vec2::new(1., 1.);
         s.transform.opacity *= opacity;
-        s.transform.position = center(bounds, side, *index);
+        s.transform.position = center(bounds, side, extra, *index);
         if let [Some(left), Some(right)] = fringe
             && let Some(fill) = s.appearance.fill
             && spread != Some(0.)
@@ -57,7 +68,7 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
             // Thin estimated rim, with the transient widening following
             // the same selector and spread control as the text passes.
             let edge = 0.05 + 0.05 * separation.min(2.) as f32;
-            let width = side as f32 / (1. - 2. * edge);
+            let width = shape.size.0 / (1. - 2. * edge);
             shape.size.0 = width;
             s.appearance.gradient = Some(split_ink(width, edge, [left, fill, right]));
         }
@@ -85,15 +96,18 @@ fn split_ink(width: f32, edge: f32, [mut left, fill, mut right]: [[f32; 4]; 3]) 
         vector: Some(VectorGradient { origin: [-width / 2., 0.], axis: [width, 0.], radial: false, stops, alpha_stops, opacity: 1. }),
     }
 }
-fn center([l, top, r, b]: [f64; 4], side: f64, index: u32) -> Vec2 {
-    if index == 0 { Vec2::new(r + side * 0.5, top - side * 1.2) } else { Vec2::new(l - side * 0.5, b + side * 1.2) }
+fn center([l, top, r, b]: [f64; 4], side: f64, extra: f64, index: u32) -> Vec2 {
+    let offset = (side - extra) * 0.5;
+    if index == 0 { Vec2::new(r + offset, top - side * 1.2) } else { Vec2::new(l - offset, b + side * 1.2) }
 }
 
 #[test]
 fn corner_centers_leave_seven_tenths_of_a_side_clear() {
     let ink = [10., 30., 100., 70.];
-    assert_eq!(center(ink, 10., 0), Vec2::new(105., 18.));
-    assert_eq!(center(ink, 10., 1), Vec2::new(5., 82.));
+    assert_eq!(center(ink, 10., 0., 0), Vec2::new(105., 18.));
+    assert_eq!(center(ink, 10., 0., 1), Vec2::new(5., 82.));
+    assert_eq!(center(ink, 10., 1., 0).x + 5.5, 110.);
+    assert_eq!(center(ink, 10., 1., 1).x - 5.5, 0.);
 }
 
 #[test]

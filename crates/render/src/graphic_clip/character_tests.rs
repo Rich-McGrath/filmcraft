@@ -4,8 +4,8 @@ use filmcraft_project::{Param, ParamValue, graphic_design::CharStyle};
 #[test]
 fn fitted_ink_retains_fractional_baseline_motion() {
     let (_, spec) = selector("H", 0., 100., 100.);
-    let centroid = |y| {
-        let r = raster_masked(&spec, &[1., 0., 0., 1., 200., y], 400, 400, &[], None, true).unwrap();
+    let centroid = |source: &LayerSpec, y| {
+        let r = raster_masked(source, &[1., 0., 0., 1., 200., y], 400, 400, &[], None, true).unwrap();
         let mut weighted = 0.;
         let mut total = 0.;
         for (i, pixel) in r.img.px.as_chunks::<4>().0.iter().enumerate() {
@@ -15,7 +15,10 @@ fn fitted_ink_retains_fractional_baseline_motion() {
         }
         weighted / total
     };
-    assert!((centroid(200.25) - centroid(200.) - 0.25).abs() < 0.05);
+    assert!((centroid(&spec, 200.25) - centroid(&spec, 200.) - 0.25).abs() < 0.05);
+    let (e, original) = selector("HH", 0., 50., 50.);
+    let fading = character_frame(&e, Tick::ZERO, &original).unwrap();
+    assert!((centroid(&fading, 200.25) - centroid(&fading, 200.) - 0.25).abs() < 0.05);
 }
 
 fn selector(text: &str, offset: f64, end: f64, opacity: f64) -> (EffectInstance, LayerSpec) {

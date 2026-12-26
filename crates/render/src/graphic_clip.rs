@@ -415,15 +415,26 @@ fn color_groups(color: [f32; 4], overrides: &[Option<[f32; 4]>], used: &[bool], 
 }
 
 /// Solid fill, one mask per distinct colour when text runs carry their own.
-fn paint_solid(px: &mut [f32], cover: &Mask, color: [f32; 4], text: Option<&Layout>, m: &Xform, run_fills: &[Option<[f32; 4]>], origin: (i32, i32)) {
-    let Some(layout) = text.filter(|_| run_fills.iter().any(Option::is_some)) else {
+fn paint_solid(px: &mut [f32], cover: &Mask, color: [f32; 4], text: Option<(&Layout, bool)>, m: &Xform, run_fills: &[Option<[f32; 4]>], origin: (i32, i32)) {
+    let Some((layout, subpixel)) = text.filter(|_| run_fills.iter().any(Option::is_some)) else {
         over_mask(px, cover, premul_linear(color));
         return;
     };
     for (col, runs) in color_groups(color, run_fills, &used_runs(layout), max_groups(cover)) {
         let mut m_run = Mask::new(cover.w, cover.h);
-        for r in runs {
-            render::draw_run(layout, m, &mut m_run, origin, Some(r));
+        if subpixel {
+            // A selector can introduce fractional opacity on individual
+            // glyphs. Use the same outline coordinates as the full run
+            // so opening a gap cannot snap all baselines back to pixels.
+            let mut path = filmcraft_text::Path::new();
+            for r in runs {
+                path.extend(&render::layout_path_run(layout, m, Some(r)));
+            }
+            fill_into(&path, &mut m_run, -origin.0 as f32, -origin.1 as f32);
+        } else {
+            for r in runs {
+                render::draw_run(layout, m, &mut m_run, origin, Some(r));
+            }
         }
         over_mask(px, &m_run, premul_linear(col));
     }
@@ -723,7 +734,8 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
     // Fitted animated rows use their outline centers for reflow. The
     // ordinary glyph cache snaps baselines to whole pixels, which loses
     // the fractional displacement each time a substitution changes.
-    let mut cover = if subpixel && let Some(l) = text.as_deref().filter(|l| l.glyphs.len() <= 128 && l.lines.len() == 1) {
+    let subpixel = subpixel && text.as_deref().is_some_and(|l| l.glyphs.len() <= 128 && l.lines.len() == 1);
+    let mut cover = if subpixel && let Some(l) = text.as_deref() {
         let path = render::layout_path(l, m);
         layer_cover(None, Some(&path), m, (x0, y0), (w, h))
     } else {
@@ -823,7 +835,7 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
             over_linear_gradient(&mut px, &cover, grad, lb, &inv, (x0, y0));
         }
     } else if let Some(c) = ap.fill {
-        paint_solid(&mut px, &cover, c, text.as_deref(), m, &run_fills, (x0, y0));
+        paint_solid(&mut px, &cover, c, text.as_deref().map(|layout| (layout, subpixel)), m, &run_fills, (x0, y0));
     }
     for stroke in strokes.iter().rev() {
         stroke_cover.visit(stroke, |k| !outer(k), |sm, style| over_mask(&mut px, sm, premul_linear(style.color)));
@@ -843,10 +855,11 @@ fn raster_masked(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize, masks: &[nat
 
 /// [`raster_layer`] through a small cache (static titles re-composite without re-rasterising).
 pub fn raster_layer_cached(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<Arc<LayerRaster>> {
-    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None, None, false))
+    cached(spec, m, cw, ch, &[], None, (Blend::Normal, false, None, None, None, false, None))
 }
 
-type PaintPass = (Blend, bool, Option<Overlay>, Option<TextRamp>, Option<panel::Panel>, bool);
+use panel::sweep::Sweep;
+type PaintPass = (Blend, bool, Option<Overlay>, Option<TextRamp>, Option<panel::Panel>, bool, Option<Sweep>);
 fn cached(
     spec: &LayerSpec,
     m: &Xform,
@@ -854,12 +867,13 @@ fn cached(
     ch: usize,
     masks: &[native_mask::Sample],
     glow: Option<Glow>,
-    (blend, encoded_over, overlay, style, panel, subpixel): PaintPass,
+    (blend, encoded_over, overlay, style, panel, subpixel, sweep): PaintPass,
 ) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     blend.index().hash(&mut hs);
     encoded_over.hash(&mut hs);
     subpixel.hash(&mut hs);
+    sweep.hash(&mut hs);
     panel.hash(&mut hs);
     if let Some(g) = &style {
         format!("{g:?}").hash(&mut hs);
@@ -905,6 +919,9 @@ fn cached(
         }
         if let Some(panel) = panel {
             panel.paint(&mut r, spec, m, masks);
+        }
+        if let Some(sweep) = sweep {
+            sweep.paint(&mut r);
         }
         Some(Arc::new(r))
     })
@@ -1119,8 +1136,9 @@ pub fn apply_roll(meta: &GraphicMeta, specs: &mut [LayerSpec], u: Tick, d: Tick,
 /// pixels to `out` pixels.
 pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
     let t = graphic_time(item, mt).0;
+    let sweep = Sweep::read(&item.effects, t, canvas, m);
     for (index, spec) in item_layer_specs(item, mt, canvas) {
-        if let Some(r) = layer_at(&item.effects[index], t, &spec, m, out.w, out.h) {
+        if let Some(r) = layer_at(&item.effects[index], t, &spec, m, out.w, out.h, sweep) {
             composite_raster(out, &r, 0, 0);
         }
     }
@@ -1129,8 +1147,9 @@ pub fn render_graphic(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine
 /// Draw a graphic's layers (an effect list, without clip settings) at time `t` onto `out`.
 pub fn render_graphic_layers(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), m: &Affine, out: &mut Image) {
     let (idx, specs) = indexed_specs(effects, t, canvas);
+    let sweep = Sweep::read(effects, t, canvas, m);
     for (i, spec) in idx.into_iter().zip(specs) {
-        if let Some(r) = layer_at(&effects[i], t, &spec, m, out.w, out.h) {
+        if let Some(r) = layer_at(&effects[i], t, &spec, m, out.w, out.h, sweep) {
             composite_raster(out, &r, 0, 0);
         }
     }
@@ -1186,7 +1205,8 @@ pub fn unchanged_package_frame(item: &TrackItem, from: Tick, to: Tick, canvas: (
 
 fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
     let t = graphic_time(item, mt).0;
-    item_layer_specs(item, mt, canvas).iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h)).collect()
+    let sweep = Sweep::read(&item.effects, t, canvas, m);
+    item_layer_specs(item, mt, canvas).iter().filter_map(|(i, spec)| layer_at(&item.effects[*i], t, spec, m, w, h, sweep)).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1514,7 +1534,7 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
     }
     Some(out)
 }
-fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize) -> Option<Arc<LayerRaster>> {
+fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: usize, h: usize, sweep: Option<Sweep>) -> Option<Arc<LayerRaster>> {
     // Visibility and opacity are already evaluated by the group layout.
     // Skip mask decoding, shaping and cache work for hidden passes.
     if !spec.enabled || spec.transform.opacity <= 0. {
@@ -1549,7 +1569,7 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
     let subpixel = ["fc_fitted_width", "fc_char_0_0", "fc_hold_cells"].iter().all(|key| effect.params.contains_key(*key))
         && spec.appearance.strokes.is_empty()
         && spec.appearance.gradient.is_none()
-        && matches!(&spec.content, LayerContent::Text(s) if s.runs.iter().all(|(_, style)| style.fill.is_none()));
+        && matches!(&spec.content, LayerContent::Text(s) if s.runs.len() <= 128);
     cached(
         spec,
         &xform(&m.then_apply(&layer_matrix(spec))),
@@ -1557,7 +1577,15 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
         h,
         &masks,
         Glow::read(effect, t),
-        (blend, encoded, Overlay::read(effect, t), TextRamp::read(effect, t), panel, subpixel),
+        (
+            blend,
+            encoded,
+            Overlay::read(effect, t),
+            TextRamp::read(effect, t),
+            panel,
+            subpixel,
+            sweep.filter(|_| effect.params.contains_key("fc_panel_preview") && matches!(spec.content, LayerContent::Shape(_))),
+        ),
     )
 }
 

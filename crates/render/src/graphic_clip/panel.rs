@@ -1,4 +1,5 @@
 //! Optional preview for paired switchable outline families.
+pub(super) mod sweep;
 use super::{EffectInstance, LayerContent, LayerRaster, LayerSpec, Tick, Xform, bbox_of, layer_local_bounds, layer_matrix, native_mask, premul_linear, xform};
 use filmcraft_project::{
     ParamValue as V,
@@ -141,40 +142,79 @@ impl Panel {
             }
             return;
         }
-        let Some(fill) = spec.appearance.fill else {
-            return;
-        };
-        let Some(edge) = spec.appearance.strokes.first() else {
-            return;
-        };
-        let colors = [premul_linear(fill), premul_linear(edge.style.color)];
         let face = matches!(self, Self::Face);
-        for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
-            let v = ((j as f32 + r.y as f32 + 0.5 - y) / h - 0.5).abs();
-            if !face && v > 0.08 {
-                continue;
-            }
-            for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let a = p[3];
-                if a <= 0. {
-                    continue;
-                }
-                let dx = i as f32 + r.x as f32 + 0.5 - x;
-                let cap = dx.min(w - dx) < (h * 0.15).min(w * 0.16);
-                if !face || (v < 0.08 && cap) {
-                    p[..3].fill(a);
-                } else {
+        if face {
+            let Some(fill) = spec.appearance.fill else { return };
+            let Some(edge) = spec.appearance.strokes.first() else { return };
+            let colors = [premul_linear(fill), premul_linear(edge.style.color)];
+            for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
+                let v = (j as f32 + r.y as f32 + 0.5 - y) / h - 0.5;
+                for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let a = p[3];
+                    if a <= 0. {
+                        continue;
+                    }
+                    let dx = i as f32 + r.x as f32 + 0.5 - x;
+                    let cap = dx.min(w - dx) < (h * 0.15).min(w * 0.16);
                     let ink = colors[usize::from(cap)];
                     for k in 0..3 {
                         p[k] = ink[k] * a;
                     }
+                    if cap {
+                        cap_light(p, v);
+                    }
+                }
+            }
+            stipple(r, [x, y, w, h]);
+        } else {
+            for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
+                let v = (j as f32 + r.y as f32 + 0.5 - y) / h - 0.5;
+                for p in row.as_chunks_mut::<4>().0 {
+                    cap_light(p, v);
                 }
             }
         }
-        if face {
-            stipple(r, [x, y, w, h]);
-        }
     }
+}
+
+// A short luminous strip on an end cap has a narrow core and a
+// diffuse reflection in the surrounding paint. Apply to the existing
+// coverage so antialiased cutouts and the opacity control survive.
+fn cap_light(pixel: &mut [f32; 4], distance: f32) {
+    let a = pixel[3];
+    if a <= 0. {
+        return;
+    }
+    // Soft approach from the lit face, sharp cutoff and a short
+    // reflected tail on the underside of the bevel.
+    let rise = smooth(f64::from((distance + 0.225) / 0.185)) as f32;
+    let cut = 1. - smooth(f64::from((distance - 0.028) / 0.018)) as f32;
+    let core = rise * cut;
+    let sheen = 0.025 / (1. + ((distance - 0.025) * 13.).powi(2));
+    let warm = ((pixel[0] - pixel[2]) / a).clamp(0., 1.);
+    let foot = smooth(f64::from((distance - 0.08) / 0.42)) as f32;
+    let strength = 1. + warm * 0.25 - (1. - warm) * foot * 0.5;
+    pixel[1] += warm * a * (0.25 - 0.26 * distance);
+    for c in &mut pixel[..3] {
+        let reflected = (*c * strength + a * sheen).clamp(0., a);
+        *c = reflected + (a - reflected) * core;
+    }
+}
+
+#[test]
+fn cap_reflection_has_a_soft_shoulder_and_respects_coverage() {
+    let sample = |distance, opacity: f32| {
+        let mut p = [0.05, 0.35, 0.07, 1.].map(|v| v * opacity);
+        cap_light(&mut p, distance);
+        p
+    };
+    assert_eq!(sample(0., 0.5), [0.5; 4]);
+    assert!(sample(-0.12, 1.)[0] > sample(0.12, 1.)[0]);
+    let shoulder = sample(0.09, 1.);
+    assert!(shoulder[1] > shoulder[0] && shoulder[1] < 1.);
+    assert!(shoulder[0] > sample(0.2, 1.)[0]);
+    assert_eq!(sample(0.09, 0.5), shoulder.map(|v| v * 0.5));
+    assert_eq!(sample(0., 0.), [0.; 4]);
 }
 
 // Test the full diagonal sweep. A cap can be entirely above and left
@@ -739,7 +779,16 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
     // cap offsets cannot separate a surface from its attached sides.
     let left: Vec<_> = parts.iter().copied().filter(|(_, rect)| rect[0] < canvas.0 as f32 * 0.5).collect();
     let aligned = align_connected(&left, specs, alternate, height, clock);
-    if !alternate {
+    if alternate {
+        for (id, bounds) in parts {
+            if !aligned.contains(&id) && outer_diagonal(bounds, canvas) {
+                // Continue along the vertical axis so the end of the beam
+                // crosses the light instead of terminating above it.
+                let end = f64::from(bounds[3]) / height;
+                specs[id].transform.position.y += height * 0.16 * smooth((end - 0.64) / 0.08) * smooth((0.96 - end) / 0.08);
+            }
+        }
+    } else {
         for (id, bounds) in parts {
             if !aligned.contains(&id) {
                 let shift = rail_offset(bounds, canvas, clock);
@@ -748,6 +797,33 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
             }
         }
     }
+}
+
+// A diagonal extrusion has nearly square projected sides. Select
+// the outer family by its diagonal axis, not by a particular frame's
+// right edge. The displacement is shared by caps and adjoining faces.
+fn outer_diagonal([l, t, r, b]: [f32; 4], canvas: (u32, u32)) -> bool {
+    let h = canvas.1 as f32;
+    let width = r - l;
+    let depth = b - t;
+    let axis = (l + r - t - b) * 0.5 - canvas.0 as f32 * 0.5;
+    h > 0.
+        && (0.64..0.96).contains(&(b / h))
+        && l > canvas.0 as f32 * 0.35
+        && (0.025..1.65).contains(&(width / h))
+        && depth > 0.
+        && (width - depth).abs() < h * 0.23
+        && axis.abs() < h * 0.29
+}
+
+#[test]
+fn diagonal_axis_follows_a_moving_cap_but_excludes_backdrop() {
+    let canvas = (1600, 900);
+    assert!(outer_diagonal([860., 50., 1660., 750.], canvas));
+    assert!(outer_diagonal([1360., 550., 1460., 650.], canvas));
+    assert!(!outer_diagonal([0., 0., 1600., 900.], canvas));
+    assert!(!outer_diagonal([900., 100., 1100., 300.], canvas));
+    assert!(!outer_diagonal([700., 400., 1500., 650.], canvas));
 }
 
 // An edited point-text field can contain a trailing empty paragraph.
