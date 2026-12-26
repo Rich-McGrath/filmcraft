@@ -41,7 +41,16 @@ pub fn xform(a: &Affine) -> Xform {
 /// Layer pixels → graphic canvas pixels (position / anchor / scale / rotation).
 pub fn layer_matrix(spec: &LayerSpec) -> Affine {
     let t = &spec.transform;
-    Affine::motion(t.position, t.scale, t.rotation, t.anchor)
+    let mut m = Affine::motion(t.position, t.scale, t.rotation, t.anchor);
+    if let Some(g) = &spec.appearance.grid {
+        let dx = m.a * g.shear;
+        let dy = m.b * g.shear;
+        m.c += dx;
+        m.d += dy;
+        m.e -= dx * t.anchor.y;
+        m.f -= dy * t.anchor.y;
+    }
+    m
 }
 
 /// Text style + paragraph style of a text layer.

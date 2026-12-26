@@ -312,6 +312,7 @@ fn path_gradient(e: &EffectInstance, t: Tick) -> Option<VectorGradient> {
 /// Repeating rectangular grid measured from the plate's top-left corner.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GridPaint {
+    pub shear: f64,
     pub anchor: [f32; 2],
     pub cell: [f32; 2],
     pub border: f32,
@@ -325,7 +326,8 @@ fn grid_paint(e: &EffectInstance, t: Tick) -> Option<GridPaint> {
     let anchor = pair("fc_grid_anchor")?;
     let cell = pair("fc_grid_cell")?;
     let border = ff(e, "fc_grid_border", t);
-    (cell.iter().all(|&v| v >= 0.001) && (0.0..=100_000.).contains(&border)).then_some(GridPaint { anchor, cell, border })
+    let shear = e.params.get("fc_grid_shear").and_then(|p| p.value_at(t).as_f64()).filter(|v| v.abs() <= 1000.).unwrap_or(0.);
+    (cell.iter().all(|&v| v >= 0.001) && (0.0..=100_000.).contains(&border)).then_some(GridPaint { anchor, cell, border, shear })
 }
 
 /// Fill / strokes / background / shadow of a layer (colours are sRGB-encoded straight RGBA).

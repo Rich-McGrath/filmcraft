@@ -2,6 +2,34 @@ use super::*;
 use crate::graphic_templates::tests::local_template;
 
 #[test]
+fn composition_transfer_reaches_editable_text_only_with_consistent_evidence() {
+    let text = || graphic::new_text_layer("Caption", Vec2::new(0., 0.), 20.);
+    let plate = |encoded| {
+        let mut layer = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(40., 20.), Vec::new());
+        set(&mut layer, "fc_encoded_over", V::Bool(encoded));
+        layer
+    };
+    for encoded in [true, false] {
+        let mut layers = [text(), plate(encoded), text()];
+        inherit_composition_transfer(&mut layers);
+        assert!(layers.iter().all(|layer| layer.params["fc_encoded_over"].value == V::Bool(encoded)));
+        assert_eq!(layers[0].params["text"].value, V::Text("Caption".into()));
+    }
+    let mut repeated = [text(), plate(true)];
+    set(&mut repeated[0], "fc_text_instance", V::Text("1:2".into()));
+    let mut displaced = repeated.clone();
+    set(&mut displaced[0], "fc_glitch_spread", V::Float(35.));
+    inherit_composition_transfer(&mut repeated);
+    inherit_composition_transfer(&mut displaced);
+    assert_eq!(repeated[0].params["fc_encoded_over"].value, V::Bool(true));
+    assert!(!displaced[0].params.contains_key("fc_encoded_over"));
+    let mut layers = [text(), plate(true), plate(false)];
+    inherit_composition_transfer(&mut layers[..1]);
+    inherit_composition_transfer(&mut layers);
+    assert!(!layers[0].params.contains_key("fc_encoded_over"));
+}
+
+#[test]
 fn animation_samples_both_trim_edges_and_rejects_clock_collisions() {
     let duration = Tick(TICKS_PER_SECOND);
     let mut p = Param::new(V::Float(0.));

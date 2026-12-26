@@ -277,6 +277,22 @@ mod tests {
         assert_eq!(clear.px, layer.img.px);
     }
     #[test]
+    fn sdr_text_over_translucent_plate_preserves_coverage_and_pass_order() {
+        let mut layer = LayerRaster { x: 0, y: 0, blend: crate::blend::Blend::Normal, encoded_over: true, img: Image::filled(1, 1, [0.5, 0., 0., 0.5]) };
+        let mut dst = Image::filled(1, 1, [0., 0., 0.5, 0.5]);
+        super::super::composite_raster(&mut dst, &layer, 0, 0);
+        // Straight encoded channels contribute in the ratio 2:1, with
+        // combined coverage 3/4. The framebuffer holds premultiplied linear RGB.
+        let [r, g, b, a] = dst.get(0, 0);
+        assert_eq!((g, a), (0., 0.75));
+        assert!((r - a * filmcraft_color::srgb_to_linear(2. / 3.)).abs() < 1e-6);
+        assert!((b - a * filmcraft_color::srgb_to_linear(1. / 3.)).abs() < 1e-6);
+        layer.encoded_over = false;
+        let mut linear = Image::filled(1, 1, [0., 0., 0.5, 0.5]);
+        super::super::composite_raster(&mut linear, &layer, 0, 0);
+        assert_eq!(linear.get(0, 0), [0.5, 0., 0.25, 0.75]);
+    }
+    #[test]
     fn artistic_raster_matches_compositor_at_clipped_edges() {
         for blend in [
             crate::blend::Blend::Screen,
