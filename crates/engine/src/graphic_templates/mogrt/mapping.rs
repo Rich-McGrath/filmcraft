@@ -1,4 +1,5 @@
 //! Convert fully resolved AEP layers to editable project graphics. No sidecars.
+mod corners;
 #[cfg(test)]
 mod tests;
 use super::{DefaultValue, GraphicsTemplate, NativeGraphic, Role, TICKS_PER_SECOND, Template, Tick};
@@ -1496,9 +1497,44 @@ fn alternate_plate(template: &mut GraphicsTemplate, source: &Template) -> bool {
         set(l, "fill_color", V::Color(fill));
         set(l, "fc_stroke_link", V::Text(edge));
         set(l, "stroke_color", V::Color(stroke));
+        set(l, "fc_badge_face", V::Bool(true));
+        let carrier = layer_uid(l);
+        mark_badge(template, source, &key);
+        template.controls.push(TemplateControl {
+            id: format!("filmcraft.badge.{carrier}"),
+            name: "Preview end caps, shadow and backdrop lighting".into(),
+            layer: carrier,
+            param: "fc_panel_preview".into(),
+            kind: ControlKind::Checkbox,
+            ..Default::default()
+        });
         changed = true;
     }
     changed
+}
+
+fn mark_badge(template: &mut GraphicsTemplate, source: &Template, key: &str) {
+    for layer in &mut template.layers {
+        if layer.params.contains_key(key) && layer.params.contains_key("fc_mid_link") && layer.params.contains_key("fc_vector_outline") {
+            set(layer, "fc_badge_end", V::Bool(true));
+        }
+        if graphic::is_layer(layer) {
+            set(layer, "fc_panel_preview", V::Bool(true));
+        }
+    }
+    let mut colors = source.items.iter().filter(|i| !i.hidden && i.label.trim().eq_ignore_ascii_case("Main Color"));
+    if let Some(item) = colors.next()
+        && colors.next().is_none()
+        && let Role::Editable { default: DefaultValue::Rgba(c), .. } = item.role
+    {
+        for l in &mut template.layers {
+            if let Some((_, param)) = super::super::COLOR_LINKS.iter().find(|(k, _)| l.params.get(*k).is_some_and(|p| p.value == V::Text(item.id.clone()))) {
+                set(l, "fc_panel_base", V::Color(c.map(|v| v as f32)));
+                set(l, "fc_panel_param", V::Text((*param).into()));
+                break;
+            }
+        }
+    }
 }
 
 fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_preview: bool) -> Option<(bool, Vec<String>)> {
@@ -1531,9 +1567,12 @@ fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_pre
     // Publish one color field per controller after generating the fallback
     // controls. Otherwise a second alias can overwrite edits on reapply.
     if alternate_plate(template, source) {
-        path_warnings.push("Alternate outline colors are estimated from sibling midtone and stroke controls.".into());
+        path_warnings.push("Alternate colors, end caps, shadows and backdrop lighting are estimated. Turn off the end cap preview to keep the recovered geometry and lighting.".into());
     }
     bind_fills(source, template);
+    if corners::install(template, source) {
+        path_warnings.push("Corner squares are estimated from the visible title bounds. Turn off the square preview to see only recovered artwork.".into());
+    }
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {
         let uid = layer_uid(layer);
         template.controls.push(TemplateControl {

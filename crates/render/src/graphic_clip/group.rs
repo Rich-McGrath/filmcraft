@@ -2,6 +2,7 @@
 //! layer animation and pins so an edit never rewrites the underlying curves.
 use super::{EffectInstance, LayerContent, LayerSpec, Tick, Vec2};
 use filmcraft_project::ParamValue;
+mod corners;
 
 // On edited two-line titles, apply the same common-width constraint at
 // evaluation time. Never rewrite position, size, masks or animation keys.
@@ -252,6 +253,8 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
         let _ = refit(effects, specs);
     }
     estimated_transform(effects, t, canvas, specs);
+    corners::place(effects, t, specs);
+    super::panel::layout(effects, t, canvas, specs);
     let mut carriers = effects.iter().filter(|e| e.params.contains_key("fc_text_group_position") && filmcraft_project::graphic::is_layer(e));
     let Some(carrier) = carriers.next() else { return };
     if carriers.next().is_some() {

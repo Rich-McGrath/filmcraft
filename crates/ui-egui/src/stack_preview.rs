@@ -158,6 +158,21 @@ impl HoldWindow {
 fn lookahead(width: u32) -> i64 {
     if width == 1920 { 4 } else { 2 }
 }
+
+fn wake_waiting_preview(ctx: &egui::Context, hd: bool) {
+    if hd {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    } else {
+        ctx.request_repaint();
+    }
+}
+
+// An HD worker can finish several pictures between monitor repaints.
+// Drain only ready consecutive plans, bounded by one lookahead window
+// and a short UI time slice. Always allow the first plan.
+fn can_feed(hd_preroll: bool, submitted: i64, elapsed: std::time::Duration) -> bool {
+    submitted == 0 || (hd_preroll && submitted < lookahead(1920) && elapsed < std::time::Duration::from_millis(6))
+}
 fn fixed_layer(e: &filmcraft_project::EffectInstance) -> bool {
     !e.is_animated()
         && !e.params.contains_key("fc_native_mask")
@@ -355,17 +370,19 @@ impl FilmcraftApp {
         }
     }
 
+    fn supports_stack_preview(&self, key: FrameKey) -> bool {
+        matches!(key.target, Target::SequencePlan(..))
+            && key.size == 1000
+            && !key.draft
+            && self.playback.speed == 1.0
+            && !self.session.voiceover.recording()
+            && self.ui.mode != crate::state::Mode::Export
+    }
     pub(crate) fn prepare_stack(&mut self, ctx: &egui::Context, key: FrameKey, end: i64) -> Option<egui::TextureId> {
-        let Target::SequencePlan(..) = key.target else { return None };
-        if key.size != 1000 || key.draft || self.playback.speed != 1.0 || self.session.voiceover.recording() || self.ui.mode == crate::state::Mode::Export {
-            return None;
-        }
+        self.supports_stack_preview(key).then_some(())?;
         let gpu = self.gpu.as_mut()?;
-        if gpu.broken.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
         let c = &mut gpu.stack;
-        if c.failed {
+        if c.failed || gpu.broken.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         let q = self.session.active_sequence()?;
@@ -426,9 +443,13 @@ impl FilmcraftApp {
             }
             Ok((_, recipe)) => recipe,
         };
+        let hd = cfg!(not(target_arch = "wasm32")) && w == 1920 && !c.on_disk();
+        let hd_preroll = hd && preroll;
         c.reuse_held(preroll, first.frame, end, &self.session.project, q);
         let feed = c.should_feed(preroll);
-        if feed && first.frame + (c.count() as i64) < end {
+        let started = Instant::now();
+        let mut submitted = 0;
+        while feed && first.frame + (c.count() as i64) < end && can_feed(hd_preroll, submitted, started.elapsed()) {
             if !preroll && !c.streaming {
                 return None;
             }
@@ -439,13 +460,22 @@ impl FilmcraftApp {
             // occupy almost the entire normal plan cache.
             let ahead = lookahead(w);
             // The in-memory path appends held views directly.
-            let upcoming = next.frame..(next.frame + ahead).min(end);
+            // Once the next plan is in hand its worker slot can already be
+            // refilled, before submitting the GPU composition.
+            let start = next.frame + i64::from(hd_preroll && plan.is_some());
+            let upcoming = start..(start + ahead).min(end);
             for f in upcoming.filter(|&f| c.request_plan(preroll, first.frame, f, || held_title_frame(&self.session.project, q, f))) {
                 self.frames.request(FrameKey { frame: f, ..next }, rate.tick_of(f), 1.0, &self.session.project, 1);
             }
             c.preparing = preroll;
+            let Some(plan) = plan else {
+                // A native worker normally wakes the monitor on completion.
+                // Keep a fallback wake for cancelled or failed jobs.
+                wake_waiting_preview(ctx, hd_preroll);
+                break;
+            };
             ctx.request_repaint();
-            if let Some(plan) = plan {
+            {
                 let device = &gpu.render_state.device;
                 let queue = &gpu.render_state.queue;
                 if crate::gpu::plan_side(&plan.plan) > gpu.max_texture as usize {
@@ -498,6 +528,8 @@ impl FilmcraftApp {
                     self.ui.status = format!("Preparing {resolution} preview  {}/{}", c.committed(), end - first.frame);
                 }
             }
+            submitted += 1;
+            c.reuse_held(hd_preroll, first.frame, end, &self.session.project, q);
         }
         let index = (key.frame - first.frame) as usize;
         let mut view = c.views.get(if c.still { 0 } else { index }).cloned();
@@ -555,6 +587,16 @@ impl FilmcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hd_batches_are_bounded_and_other_playback_keeps_one_submission() {
+        use std::time::Duration;
+        assert!(can_feed(true, 0, Duration::from_millis(50)));
+        assert!(can_feed(true, 3, Duration::from_millis(5)));
+        assert!(!can_feed(true, 4, Duration::ZERO));
+        assert!(!can_feed(true, 1, Duration::from_millis(6)));
+        assert!(can_feed(false, 0, Duration::ZERO));
+        assert!(!can_feed(false, 1, Duration::ZERO));
+    }
     #[test]
     fn lookahead_skips_holds_but_always_requests_the_first_picture() {
         let mut holds = HoldWindow::default();
