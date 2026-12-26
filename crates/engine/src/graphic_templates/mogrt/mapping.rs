@@ -24,6 +24,7 @@ pub(super) fn measure_text(text: &str, face: &str, size: f64, align: u32) -> Opt
 
 fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectInstance> {
     let style = input.style_ramp().map(|(stops, settings)| (stops.to_vec(), settings));
+    let conditions = input.visibility_conditions().to_vec();
     let characters = input.character_tracks().to_vec();
     let mut layer_shadow = input.take_vector_shadow();
     let overlay = input.vector_overlay();
@@ -66,6 +67,9 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
         }
         _ => return None,
     };
+    for (id, required) in conditions {
+        set(&mut l, &format!("fc_requires_{id}"), V::Bool(required));
+    }
     if let Some(s) = layer_shadow {
         set(&mut l, "shadow", V::Bool(true));
         set(&mut l, "shadow_only", V::Bool(s.only));
@@ -1019,7 +1023,8 @@ pub(super) fn partial_text(
         let sibling_width =
             ["scale_rect_other_text", "scale_rect_width", "scale_rect_division"].iter().all(|v| hints.contains(v)) && hints.contains(&"position_rect_height");
         let matte_lost = input.omitted_matte();
-        let estimated_group = input.masks.len() > 1 && input.matte_omissions().contains(&"approximate_matte_bounds");
+        let estimated_group = input.masks.len() > 1
+            && (input.matte_omissions().contains(&"approximate_matte_bounds") || input.matte_omissions().contains(&"matte_group_transform_projected"));
         let text_matte = input.masks.len() == 1 && input.matte_omissions().iter().any(|x| matches!(*x, "matte_parent_text" | "size_expression"));
         let fixed_rotation = input.rotations.is_empty();
         let fixed_opacity = input.opacities.is_empty();
@@ -1073,30 +1078,7 @@ pub(super) fn partial_text(
         return None;
     }
     template.layers.sort_by_key(|l| order.iter().position(|&uid| uid == layer_uid(l)).unwrap_or(order.len()));
-    let source_glow = bind_glow_preview(template);
-    let mut path_warnings = Vec::new();
-    artwork_controls(template, rect_preview, &mut path_warnings);
-    shape_preview(template, &mut path_warnings);
-    path_controls(template, &mut path_warnings);
-    // Publish one color field per controller after generating the fallback
-    // controls. Otherwise a second alias can overwrite edits on reapply.
-    bind_fills(source, template);
-    for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {
-        let uid = layer_uid(layer);
-        template.controls.push(TemplateControl {
-            id: format!("filmcraft.ramp.{uid}"),
-            name: format!("Text {} · Gradient overlay (%)", i + 1),
-            kind: ControlKind::Slider,
-            layer: uid,
-            param: "fc_gradient_amount".into(),
-            min: Some(0.),
-            max: Some(100.),
-        });
-        if i == 0 {
-            path_warnings.push("A gradient overlay uses the current text bounds. Lower its opacity to reveal the editable text color.".into());
-        }
-    }
-    accent_controls(template, &mut path_warnings);
+    let (source_glow, path_warnings) = partial_controls(template, source, rect_preview)?;
     keep_preview_behind_text(&mut template.layers);
     template.validate().ok()?;
     let count = order.len() - plates;
@@ -1299,4 +1281,141 @@ pub(super) fn case_controls(source: &Template, graphic: &mut NativeGraphic, proj
     }
     graphic.template = t;
     true
+}
+
+// Editor-only recovery for published controls on partial native graphics.
+// Keep this separate from verified paths in the reader. Require the public
+// type, unambiguous label and a compatible recovered feature.
+pub(super) fn estimated_controls(source: &Template, template: &mut GraphicsTemplate) -> bool {
+    let mut t = template.clone();
+    let Some(primary) = t.layers.iter().position(|l| l.effect == graphic::TEXT_LAYER) else { return false };
+    let artwork = t.layers.iter().any(|l| l.effect == graphic::SHAPE_LAYER);
+    let grouped = t.layers.iter().any(|l| l.params.contains_key("fc_text_group_position"));
+    let pass = t.layers.iter().filter(|l| l.params.contains_key("fc_fill_link") && l.effect == graphic::TEXT_LAYER).count() >= 3;
+    let mut changed = false;
+    let mut last_text = None;
+    for item in source.items.iter().filter(|i| !i.hidden) {
+        let Role::Editable { default, .. } = &item.role else { continue };
+        if matches!(default, DefaultValue::Text(_)) {
+            last_text = Some(item);
+            continue;
+        }
+        if t.controls.iter().any(|c| c.id == item.id) {
+            continue;
+        }
+        let label = item.label.trim().to_ascii_lowercase();
+        if label == "force uppercase" {
+            let DefaultValue::Checkbox(on) = default else { continue };
+            let Some(text) = last_text.take().filter(|v| v.group_id == item.group_id) else { continue };
+            let Some(uid) = t.controls.iter().find(|c| c.id == text.id && c.kind == ControlKind::Text).map(|c| c.layer) else { continue };
+            let Some(index) = t.layers.iter().position(|l| layer_uid(l) == uid) else { continue };
+            let Some(c) = t.controls.iter_mut().find(|c| c.layer == uid && c.param == "caps" && c.kind == ControlKind::Checkbox) else { continue };
+            c.id = item.id.clone();
+            c.name = format!("{} · {}", text.label, item.label);
+            for i in crate::graphic_templates::text_instances(&t.layers, index, "caps") {
+                set(&mut t.layers[i], "caps", V::Choice(u32::from(*on)));
+                set(&mut t.layers[i], "fc_case_switch", V::Bool(true));
+            }
+            changed = true;
+            continue;
+        }
+        if source.items.iter().filter(|i| !i.hidden && i.label.trim().eq_ignore_ascii_case(&label)).count() != 1 {
+            continue;
+        }
+        let key = match label.as_str() {
+            "horizontal flip" if artwork => "fc_art_flip_x",
+            "vertical flip" if artwork => "fc_art_flip_y",
+            "ca on/off" if pass && grouped => "fc_chromatic",
+            "title scale" if grouped => "fc_title_zoom",
+            "animation speed" if t.layers.iter().any(|l| l.params.values().any(Param::is_animated)) => "fc_animation_rate",
+            "direction angle"
+                if artwork && t.layers.iter().any(|l| l.effect == graphic::SHAPE_LAYER && l.params.get("position").is_some_and(Param::is_animated)) =>
+            {
+                "fc_motion_angle"
+            }
+            _ => continue,
+        };
+        let layer = &mut t.layers[primary];
+        if layer.params.contains_key(key) {
+            continue;
+        }
+        let (kind, value, min, max) = match default {
+            DefaultValue::Checkbox(b) if matches!(key, "fc_art_flip_x" | "fc_art_flip_y" | "fc_chromatic") => (ControlKind::Checkbox, V::Bool(*b), None, None),
+            DefaultValue::Slider { value, min, max }
+                if matches!(key, "fc_title_zoom" | "fc_animation_rate" | "fc_motion_angle") && (key == "fc_motion_angle" || *value > 0.) =>
+            {
+                (ControlKind::Slider, V::Float(*value), *min, *max)
+            }
+            _ => continue,
+        };
+        if key == "fc_animation_rate" {
+            set(layer, "fc_clock_end", V::Float(t.duration.0 as f64));
+        }
+        set(layer, &format!("{key}_base"), value.clone());
+        set(layer, key, value);
+        t.controls.push(TemplateControl { id: item.id.clone(), name: item.label.clone(), kind, layer: layer_uid(layer), param: key.into(), min, max });
+        changed = true;
+    }
+    if !changed || t.validate().is_err() {
+        return false;
+    }
+    *template = t;
+    true
+}
+
+fn bind_opacity_switches(template: &mut GraphicsTemplate, source: &Template) -> Option<bool> {
+    let mut switched = false;
+    for item in &source.items {
+        let Role::Editable { default: DefaultValue::Checkbox(b), .. } = item.role else { continue };
+        let key = format!("fc_requires_{}", item.id);
+        if !template.layers.iter().any(|l| l.params.contains_key(&key)) {
+            continue;
+        }
+        let carrier = template.layers.first_mut()?;
+        let param = format!("fc_switch_{}", item.id);
+        set(carrier, &param, V::Bool(b));
+        template.controls.push(TemplateControl {
+            id: item.id.clone(),
+            name: item.label.clone(),
+            layer: layer_uid(carrier),
+            param,
+            kind: ControlKind::Checkbox,
+            ..Default::default()
+        });
+        switched = true;
+    }
+    Some(switched)
+}
+
+fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_preview: bool) -> Option<(bool, Vec<String>)> {
+    let mut path_warnings = Vec::new();
+    if bind_opacity_switches(template, source)? {
+        path_warnings.push("Binary layer visibility follows the published checkbox. Other uses of the same switch may differ.".into());
+    }
+    let source_glow = bind_glow_preview(template);
+
+    artwork_controls(template, rect_preview, &mut path_warnings);
+    shape_preview(template, &mut path_warnings);
+    path_controls(template, &mut path_warnings);
+    // Publish one color field per controller after generating the fallback
+    // controls. Otherwise a second alias can overwrite edits on reapply.
+    bind_fills(source, template);
+    for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {
+        let uid = layer_uid(layer);
+        template.controls.push(TemplateControl {
+            id: format!("filmcraft.ramp.{uid}"),
+            name: format!("Text {} · Gradient overlay (%)", i + 1),
+            kind: ControlKind::Slider,
+            layer: uid,
+            param: "fc_gradient_amount".into(),
+            min: Some(0.),
+            max: Some(100.),
+        });
+        if i == 0 {
+            path_warnings.push("A gradient overlay uses the current text bounds. Lower its opacity to reveal the editable text color.".into());
+        }
+    }
+    accent_controls(template, &mut path_warnings);
+
+    Some((source_glow, path_warnings))
 }

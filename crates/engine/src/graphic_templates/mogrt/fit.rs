@@ -240,6 +240,9 @@ fn fit_sibling_width(t: &GraphicsTemplate, groups: &[usize]) -> Option<GraphicsT
             }
             other => other,
         });
+        if i == child && t.layers.iter().any(|l| l.params.contains_key("fc_title_zoom")) {
+            layer.params.insert("fc_width_follower".into(), Param::new(V::Bool(true)));
+        }
         layer.params.insert("fc_fitted_width".into(), Param::new(V::Bool(true)));
         layer.params.insert("fc_fitted_row".into(), Param::new(V::Choice(i as u32)));
         layer.params.insert("fc_fitted_source".into(), layer.params.get("text")?.clone());
@@ -303,7 +306,7 @@ fn color_passes(t: &GraphicsTemplate, groups: &[usize]) -> Option<Vec<(usize, fi
         if !(0.0..=f64::from(t.canvas[0]) * 0.025).contains(&d) {
             return None;
         }
-        if d > 0. {
+        if d > 0. || t.layers.iter().any(|e| e.params.contains_key("fc_chromatic")) {
             // Keep the full registration offset, including fractions
             // of a pixel. Any residual fringe scales up in UHD.
             passes.push((i, Vec2::new(delta.x / f64::from(width), delta.y / f64::from(width))));
@@ -473,9 +476,97 @@ fn displaced_rows(t: &GraphicsTemplate) -> Option<[ProjectedRow; 2]> {
     rows.try_into().ok()
 }
 
-pub(super) fn projected_rows(t: &mut GraphicsTemplate) -> Option<()> {
+// A design switch can leave one sibling of each row outside the canvas.
+// Measure each branch independently. Require exactly two text groups and
+// mutually exclusive instances before correcting an offscreen position.
+fn switched_rows(t: &mut GraphicsTemplate) -> Option<()> {
     use filmcraft_geom::Vec2;
     use filmcraft_project::gtemplate::{ControlKind, TemplateControl, layer_uid};
+    use filmcraft_render::graphic_clip::{graphic_specs, text_ink_bounds};
+    let mut carriers = t.controls.iter().filter(|c| c.param.starts_with("fc_switch_"));
+    let switch = carriers.next()?;
+    if carriers.next().is_some() {
+        return None;
+    }
+    let mut groups = std::collections::BTreeMap::new();
+    let required = format!("fc_requires_{}", switch.id);
+    for (i, l) in t.layers.iter().enumerate().filter(|(_, l)| l.effect == graphic::TEXT_LAYER) {
+        let V::Text(id) = &l.params.get("fc_text_instance")?.value else { return None };
+        let V::Bool(on) = l.params.get(&required)?.value else { return None };
+        if !l.params.contains_key("fc_native_mask") || id.is_empty() {
+            return None;
+        }
+        let pair = groups.entry(id).or_insert([None; 2]);
+        if pair[usize::from(on)].replace(i).is_some() {
+            return None;
+        }
+    }
+    if groups.len() != 2 {
+        return None;
+    }
+    // When exactly one instance of each row lies inside the canvas
+    // through the settled interval, reuse those intact text mattes in
+    // either design. Keep the visibility gates on the artwork.
+    let mut shared = t.clone();
+    for layer in shared.layers.iter_mut().filter(|l| l.effect == graphic::TEXT_LAYER) {
+        layer.params.remove(&required);
+    }
+    if let Some(rows) = displaced_rows(&shared) {
+        apply_displaced_rows(&mut shared, rows)?;
+        *t = shared;
+        return Some(());
+    }
+    let mut next = t.clone();
+    let [width, height] = t.canvas;
+    let (w, h) = (f64::from(width), f64::from(height));
+    let specs = graphic_specs(&t.layers, Tick(t.duration.0 / 2), (width, height));
+    let mut carrier = None;
+    for branch in 0..2 {
+        let mut rows = Vec::new();
+        for indices in groups.values() {
+            let i = indices[branch]?;
+            let bounds = text_ink_bounds(specs.get(i)?)?;
+            rows.push((bounds, i));
+        }
+        rows.sort_by(|a, b| (a.0[3] - a.0[1]).total_cmp(&(b.0[3] - b.0[1])));
+        let [(a, _), (b, _)] = rows[..] else { return None };
+        let (small, large) = (a[3] - a[1], b[3] - b[1]);
+        if small >= large * 0.85 || small + large > h * 2. || a[2] >= b[0] && b[2] >= a[0] && a[3] <= b[1] {
+            return None;
+        }
+        let widest = (a[2] - a[0]).max(b[2] - b[0]);
+        let scale = (w * 0.85 / widest).min(h * 0.6 / (small + large)).min(1.);
+        let mut y = (h - scale * (small + large) - h * 0.025) * 0.5;
+        for ([x, top, r, bot], i) in rows {
+            let center = Vec2::new((x + r) * 0.5, (top + bot) * 0.5);
+            let target = Vec2::new(w * 0.5, y + scale * (bot - top) * 0.5);
+            let params = &mut next.layers[i].params;
+            let source = params.get("text")?.clone();
+            params.insert("fc_row_source".into(), source);
+            params.insert("fc_row_room".into(), Param::new(V::Float(widest / (r - x))));
+            params.insert("fc_row_shift".into(), Param::new(V::Vec2(target - center)));
+            params.insert("fc_row_fit".into(), Param::new(V::Float(scale)));
+            carrier.get_or_insert(i);
+            y += scale * (bot - top) + h * 0.025;
+        }
+    }
+    let layer = &mut next.layers[carrier?];
+    layer.params.insert("fc_center_rows".into(), Param::new(V::Bool(true)));
+    layer.params.insert("fc_rows_canvas".into(), Param::new(V::Vec2(Vec2::new(w, h))));
+    next.controls.push(TemplateControl {
+        id: "filmcraft.centerRows".into(),
+        name: "Center title rows".into(),
+        kind: ControlKind::Checkbox,
+        layer: layer_uid(layer),
+        param: "fc_center_rows".into(),
+        ..Default::default()
+    });
+    next.validate().ok()?;
+    *t = next;
+    Some(())
+}
+
+pub(super) fn projected_rows(t: &mut GraphicsTemplate) -> Option<()> {
     if t.duration.0 < 16
         // Count typography separately. Additional background artwork
         // should not disable a previously valid two-row correction.
@@ -486,7 +577,15 @@ pub(super) fn projected_rows(t: &mut GraphicsTemplate) -> Option<()> {
     {
         return None;
     }
+    if switched_rows(t).is_some() {
+        return Some(());
+    }
     let rows = displaced_rows(t)?;
+    apply_displaced_rows(t, rows)
+}
+fn apply_displaced_rows(t: &mut GraphicsTemplate, rows: [ProjectedRow; 2]) -> Option<()> {
+    use filmcraft_geom::Vec2;
+    use filmcraft_project::gtemplate::{ControlKind, TemplateControl, layer_uid};
     let [w, h] = t.canvas.map(f64::from);
     let [(small, _), (large, _)] = rows;
     let heights = [small[3] - small[1], large[3] - large[1]];
@@ -658,6 +757,30 @@ mod tests {
             let pos = l.params.get_mut("position").unwrap();
             pos.put_keyframe(Tick(0), V::Vec2(Vec2::new(x - 10., 250.)));
             pos.put_keyframe(Tick(800), V::Vec2(Vec2::new(x + 10., 250.)));
+        }
+        let mut variants = t.clone();
+        for (i, l) in variants.layers.iter_mut().enumerate() {
+            l.params.insert("fc_requires_mode".into(), Param::new(V::Bool(i < 2)));
+        }
+        variants.layers[0].params.insert("fc_switch_mode".into(), Param::new(V::Bool(true)));
+        variants.controls.push(filmcraft_project::gtemplate::TemplateControl {
+            id: "mode".into(),
+            name: "Design".into(),
+            layer: filmcraft_project::gtemplate::layer_uid(&variants.layers[0]),
+            param: "fc_switch_mode".into(),
+            kind: filmcraft_project::gtemplate::ControlKind::Checkbox,
+            ..Default::default()
+        });
+        assert!(projected_rows(&mut variants).is_some());
+        assert_eq!(variants.layers.iter().filter(|l| l.params.contains_key("fc_row_shift")).count(), 2);
+        for value in [true, false] {
+            variants.layers[0].params.insert("fc_switch_mode".into(), Param::new(V::Bool(value)));
+            let specs = graphic_specs(&variants.layers, Tick(400), (800, 400));
+            assert_eq!(specs.iter().filter(|s| s.enabled).count(), 4);
+            for spec in specs.iter().take(2) {
+                let [x, _, r, _] = filmcraft_render::graphic_clip::text_ink_bounds(spec).unwrap();
+                assert!(((x + r) * 0.5 - 400.).abs() < 0.1);
+            }
         }
         let mut decorated = t.clone();
         for _ in 0..32 {
