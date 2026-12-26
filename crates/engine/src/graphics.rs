@@ -428,6 +428,30 @@ fn set_text_type(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Layers of a graphic clip with their evaluated bounds (sequence/canvas pixels).
+// Report composition structure without exposing imported identifiers or
+// layer names. Count each instance once even when several leaves share it.
+fn nested_summary(effects: &[EffectInstance]) -> Value {
+    let mut groups = std::collections::HashSet::new();
+    let mut animated = std::collections::HashSet::new();
+    let (mut layers, mut depth) = (0, 0);
+    for e in effects {
+        let Some(ParamValue::Text(path)) = e.params.get("fc_nested_path").map(|p| &p.value) else { continue };
+        if path.len() > 167 || path.is_empty() {
+            continue;
+        }
+        layers += 1;
+        for (i, end) in path.match_indices('/').map(|(index, _)| index).chain(std::iter::once(path.len())).take(8).enumerate() {
+            let prefix = &path[..end];
+            groups.insert(prefix);
+            depth = depth.max(i + 1);
+            if e.params.get(&format!("fc_nested_{i}")).is_some_and(Param::is_animated) {
+                animated.insert(prefix);
+            }
+        }
+    }
+    json!({"layers":layers,"groups":groups.len(),"maxDepth":depth,"animatedGroups":animated.len()})
+}
+
 fn list_layers(s: &Session, clip: ClipId) -> Result<Value> {
     let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
     let (_, it) = seq.find_item(clip).ok_or_else(|| bad("graphics.list", "no such clip"))?;
@@ -490,7 +514,7 @@ fn list_layers(s: &Session, clip: ClipId) -> Result<Value> {
     let meta = it.graphic.as_deref().map(|m| serde_json::to_value(m).unwrap_or_default());
     let source = s.project.source_graphics.contains_key(&it.item).then_some(it.item.0);
     Ok(
-        json!({"clip": clip.0, "name": it.name, "start": it.start.0, "duration": it.duration.0, "canvas": [size.0, size.1], "layers": layers, "graphic": meta, "sourceGraphic": source}),
+        json!({"clip": clip.0, "name": it.name, "start": it.start.0, "duration": it.duration.0, "canvas": [size.0, size.1], "layers": layers, "graphic": meta, "sourceGraphic": source, "nested": nested_summary(&it.effects)}),
     )
 }
 

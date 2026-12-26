@@ -48,6 +48,50 @@ fn graphic_item(layers: Vec<EffectInstance>) -> TrackItem {
     it
 }
 
+#[test]
+fn nested_clip_reopens_with_animated_parent_and_editable_siblings() {
+    use filmcraft_project::Param;
+    let mut shape = new_shape_layer(0, Vec2::new(80., 60.), Vec2::new(40., 40.), vec![]);
+    shape.params.insert("fc_nested_path".into(), Param::new(ParamValue::Text("1/2".into())));
+    let mut fade = Param::new(ParamValue::Float(0.));
+    let end = Tick::from_seconds_f64(1.);
+    fade.put_keyframe(Tick::ZERO, ParamValue::Float(0.));
+    fade.put_keyframe(end, ParamValue::Float(100.));
+    shape.params.insert("fc_nested_0".into(), fade);
+    shape.params.insert("fc_nested_1".into(), Param::new(ParamValue::Float(50.)));
+    let encoded = serde_json::to_vec(&[shape.clone(), shape]).unwrap();
+    let mut effects: Vec<EffectInstance> = serde_json::from_slice(&encoded).unwrap();
+    set(&mut effects[1], "fill_color", ParamValue::Color([0., 1., 0., 1.]));
+    let item = graphic_item(effects.clone());
+    let canvas = (160, 120);
+    assert!(graphic_specs(&effects, Tick::ZERO, canvas).iter().all(|s| s.transform.opacity == 0.));
+    for (t, alpha) in [(Tick(end.0 / 2), 0.25), (end, 0.5)] {
+        let mut image = Image::new(160, 120);
+        render_graphic_layers(&effects, t, canvas, &Affine::IDENTITY, &mut image);
+        let (clip, x, y) = render_graphic_tight(&item, t, canvas, &Affine::IDENTITY, 160, 120).unwrap();
+        let pixel = image.get(80, 60);
+        assert!((pixel[3] - alpha).abs() < 1e-5 && (pixel[1] - alpha).abs() < 1e-5, "{pixel:?}");
+        assert_eq!(pixel, clip.get((80 - x) as usize, (60 - y) as usize));
+    }
+}
+
+#[test]
+fn estimated_panel_can_return_to_isolated_compositing_without_losing_edits() {
+    use filmcraft_project::Param;
+    let mut leaf = new_shape_layer(0, Vec2::new(40., 40.), Vec2::new(30., 30.), vec![]);
+    leaf.params.insert("fc_nested_path".into(), Param::new(ParamValue::Text("3/4".into())));
+    for name in ["fc_nested_0", "fc_nested_1"] {
+        leaf.params.insert(name.into(), Param::new(ParamValue::Float(50.)));
+    }
+    set(&mut leaf, "opacity", ParamValue::Float(80.));
+    for (enabled, alpha) in [(true, 0.36), (false, 0.24)] {
+        leaf.params.insert("fc_panel_preview".into(), Param::new(ParamValue::Bool(enabled)));
+        let mut image = Image::new(80, 80);
+        render_graphic_layers(&[leaf.clone(), leaf.clone()], Tick::ZERO, (80, 80), &Affine::IDENTITY, &mut image);
+        assert!((image.get(40, 40)[3] - alpha).abs() < 1e-5);
+    }
+}
+
 fn ink_box(img: &Image) -> Option<[usize; 4]> {
     let mut b: Option<[usize; 4]> = None;
     for y in 0..img.h {

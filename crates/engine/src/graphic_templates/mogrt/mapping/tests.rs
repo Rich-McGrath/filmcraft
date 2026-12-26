@@ -552,6 +552,21 @@ fn editable_alpha_uses_the_swatch_channel_with_a_separate_position() {
 }
 
 #[test]
+fn preview_keeps_instance_path_when_painted_behind_nested_text() {
+    let shape = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(10., 10.), vec![]);
+    let mut layers = vec![shape.clone(), graphic::new_text_layer("Name", Vec2::new(0., 0.), 20.), shape.clone(), shape];
+    ensure_uids(&mut layers);
+    let ids = layers.iter().map(layer_uid).collect::<Vec<_>>();
+    for (l, path) in layers.iter_mut().zip(["1/2", "1/3", "4/5", "4/6"]) {
+        set(l, "fc_nested_path", V::Text(path.into()));
+    }
+    set(&mut layers[3], "fc_base_preview", V::Bool(true));
+    keep_preview_behind_text(&mut layers);
+    assert_eq!(layers.iter().map(layer_uid).collect::<Vec<_>>(), [ids[0], ids[3], ids[1], ids[2]]);
+    assert_eq!(layers[1].params["fc_nested_path"].value, V::Text("4/6".into()));
+}
+
+#[test]
 fn incomplete_artwork_cannot_cover_editable_text() {
     let shape = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(50., 50.), vec![]);
     let text = graphic::new_text_layer("Example", Vec2::new(0., 0.), 20.);

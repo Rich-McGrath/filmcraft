@@ -20,7 +20,7 @@ pub(super) enum Panel {
     Shade(usize, [u32; 3]),
 }
 
-fn active(e: &EffectInstance, t: Tick) -> bool {
+pub(super) fn active(e: &EffectInstance, t: Tick) -> bool {
     e.params.get("fc_panel_preview").is_some_and(|p| matches!(p.value_at(t), V::Bool(true)))
 }
 

@@ -1,5 +1,6 @@
 //! Convert fully resolved AEP layers to editable project graphics. No sidecars.
 mod corners;
+mod nested;
 #[cfg(test)]
 mod tests;
 use super::{DefaultValue, GraphicsTemplate, NativeGraphic, Role, TICKS_PER_SECOND, Template, Tick};
@@ -517,6 +518,7 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     let projections = comp.layers.iter().flat_map(|l| l.projected_channels()).collect::<std::collections::BTreeSet<_>>();
 
     let layers = &comp.layers;
+    let nested = nested::enabled(layers);
     // Ordinals refer only to this projection, before mapping and reordering.
     // Report reader-defined categories and counts, never source IDs or values.
     const MAX_LAYER_REPORTS: usize = 256;
@@ -533,6 +535,7 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
             let characters = layer.character_tracks();
             serde_json::json!({
                 "ordinal":ordinal,
+                "nestedDepth":if nested[ordinal] { layer.nested_groups().len() } else { 0 },
                 "kind":kind,
                 "omitted":layer.omitted_channels(),
                 "projected":layer.projected_channels(),
@@ -555,6 +558,10 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
     serde_json::json!({
     "layerLosses":layer_losses,
     "layerLossesTruncated":layers.len()>MAX_LAYER_REPORTS,
+    "nestedLayers":nested.iter().filter(|&&active|active).count(),
+    "nestedFallbackLayers":layers.iter().zip(&nested).filter(|(l,active)| !**active && !l.nested_groups().is_empty()).count(),
+    "nestedMaxDepth":layers.iter().zip(&nested).filter(|(_,active)|**active).map(|(l,_)|l.nested_groups().len()).max().unwrap_or(0),
+    "nestedOpacityLayers":layers.iter().zip(&nested).filter(|(l,active)|**active && l.nested_groups().iter().any(|g|g.2!=100. || !g.3.is_empty())).count(),
     "switchedOutlines": layers.iter().filter(|l| !l.visibility_conditions().is_empty() && matches!(l.content,Content::Rectangle{width,..} if width>0.))
         .map(|l|serde_json::json!({"activeOn":l.visibility_conditions().first().map(|v|v.1),
         "paint":l.omitted_channels().into_iter().filter(|s|["color","overlay","stroke","tritone","fill","opacity"].iter().any(|t|s.contains(t))).collect::<Vec<_>>(),
@@ -881,6 +888,9 @@ fn grid_controls(template: &mut GraphicsTemplate) {
 // the lettering can be missing. Only move incomplete paths, keeping
 // the order of verified layers and of the paths themselves stable.
 fn keep_preview_behind_text(layers: &mut [EffectInstance]) {
+    // Incomplete artwork is a separate background preview pass. Preserve
+    // the original paint order within each pass and the instance paths on
+    // both sides, even when a child is projected behind its parent text.
     if let Some(first) = layers.iter().position(|l| l.effect == graphic::TEXT_LAYER) {
         layers[first..].sort_by_key(|l| !l.params.contains_key("fc_base_preview"));
     }
@@ -1079,7 +1089,8 @@ pub(super) fn partial_text(
     let clock = comp.key_time_ratio();
     let mut plates = 0;
     let colors = palette(&comp.layers);
-    for input in comp.layers.into_iter().rev() {
+    let passes = nested::passes(&comp.layers, clock, duration)?;
+    for (input, pass) in comp.layers.into_iter().zip(passes).rev() {
         let lookup = |(comp_id, owner, slot, param)| {
             comp.controls
                 .iter()
@@ -1100,6 +1111,7 @@ pub(super) fn partial_text(
             let overlay = input.overlay_source().and_then(lookup);
             let links = input.ramp_sources().map(|s| s.and_then(lookup));
             if let Some(mut plate) = build_plate(input, clock, duration, colors) {
+                nested::install(pass, &mut plate);
                 mark_plate(&mut plate, plates, extended, follows_text);
                 if let Some(id) = stroke
                     && plate.params.get("stroke").is_some_and(|p| p.value == V::Bool(true))
@@ -1139,7 +1151,6 @@ pub(super) fn partial_text(
             && (input.matte_omissions().contains(&"approximate_matte_bounds") || input.matte_omissions().contains(&"matte_group_transform_projected"));
         let text_matte = input.masks.len() == 1 && input.matte_omissions().iter().any(|x| matches!(*x, "matte_parent_text" | "size_expression"));
         let fixed_rotation = input.rotations.is_empty();
-        let fixed_opacity = input.opacities.is_empty();
         let repeated = instances[&key] > 1;
         let Some(mut native) = build(input, clock, duration) else {
             if repeated {
@@ -1147,6 +1158,8 @@ pub(super) fn partial_text(
             }
             continue;
         };
+        nested::install(pass, &mut native);
+        let fixed_opacity = !native.params.get("opacity")?.is_animated();
         link_glow(&mut native, glow_ids);
         apply_projection_flags(&mut native, fill_id, sibling_width, estimated_group, text_matte);
         let layer = template.layers.iter_mut().find(|l| layer_uid(l) == uid)?;
