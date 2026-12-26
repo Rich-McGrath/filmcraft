@@ -244,8 +244,58 @@ fn fit_sibling_width(t: &GraphicsTemplate, groups: &[usize]) -> Option<GraphicsT
         layer.params.insert("fc_fitted_row".into(), Param::new(V::Choice(i as u32)));
         layer.params.insert("fc_fitted_source".into(), layer.params.get("text")?.clone());
     }
+    // When duplicate text is split into color passes, its missing
+    // parent formula can leave the copies displaced even after the
+    // character transition settles. Identify shared secondary paints
+    // across rows without consulting their colors, labels or names.
+    if let Some(passes) = color_passes(&next, groups) {
+        for (i, shift) in passes {
+            next.layers[i].params.insert("fc_pass_shift".into(), Param::new(V::Vec2(shift)));
+        }
+    }
     next.validate().ok()?;
     Some(next)
+}
+
+fn color_passes(t: &GraphicsTemplate, groups: &[usize]) -> Option<Vec<(usize, filmcraft_geom::Vec2)>> {
+    use filmcraft_geom::Vec2;
+    let mut paints = std::collections::BTreeMap::new();
+    let mut points = Vec::new();
+    let mut main = [None; 2];
+    for (e, &row) in t.layers.iter().zip(groups) {
+        let V::Text(link) = &e.params.get("fc_fill_link")?.value else { return None };
+        if link.is_empty() || !e.params.contains_key("fc_char_0_0") {
+            return None;
+        }
+        let V::Vec2(pos) = e.params.get("position")?.value_at(Tick::ZERO) else { return None };
+        *paints.entry(link).or_insert(0u32) |= 1 << row;
+        points.push((row, link, pos));
+    }
+    if paints.values().filter(|&&bits| bits == 3).count() != 2 {
+        return None;
+    }
+    for &(row, id, pos) in &points {
+        if paints[id] != 3 && main[row].replace(pos).is_some() {
+            return None;
+        }
+    }
+    let mut passes = vec![];
+    for (i, (row, id, pos)) in points.into_iter().enumerate() {
+        if paints[id] != 3 {
+            continue;
+        }
+        let delta = main[row]? - pos;
+        let d = delta.x.hypot(delta.y);
+        if !(0.0..=f64::from(t.canvas[0]) * 0.025).contains(&d) {
+            return None;
+        }
+        if d > 0.5 {
+            // Retain a subpixel fringe for the editable color passes.
+            let f = (1. - 0.5 / d) / f64::from(t.canvas[0]);
+            passes.push((i, Vec2::new(delta.x * f, delta.y * f)));
+        }
+    }
+    Some(passes)
 }
 
 /// An omitted expression can collapse two different published titles onto
@@ -532,6 +582,27 @@ pub(super) fn clipped_copies(t: &mut GraphicsTemplate) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_secondary_fills_require_close_animated_copies() {
+        use filmcraft_geom::Vec2;
+        let mut t = GraphicsTemplate { canvas: [1000, 500], ..Default::default() };
+        for (i, id) in ["left", "main1", "right", "left", "main2", "right"].into_iter().enumerate() {
+            let mut e = graphic::new_text_layer("Ink", Vec2::new(500. + (if i < 3 { 4. } else { 0.75 }) * ((i % 3) as f64 - 1.), 250.), 40.);
+            e.params.insert("fc_char_0_0".into(), Param::new(V::Float(0.)));
+            e.params.insert("fc_fill_link".into(), Param::new(V::Text(id.into())));
+            t.layers.push(e);
+        }
+        let groups = [0, 0, 0, 1, 1, 1];
+        let shifts = color_passes(&t, &groups).unwrap();
+        assert_eq!(shifts.len(), 4);
+        assert_eq!(shifts[0].1.x, 0.0035);
+        assert_eq!(shifts[1].1.x, -0.0035);
+        assert!((shifts[2].1.x - 0.00025).abs() < 1e-9);
+        t.layers[0].params.insert("position".into(), Param::new(V::Vec2(Vec2::new(200., 250.))));
+        assert!(color_passes(&t, &groups).is_none());
+        t.layers[0].params.remove("fc_char_0_0");
+        assert!(color_passes(&t, &groups).is_none());
+    }
     #[test]
     fn estimated_centering_is_reversible_and_scales_with_the_canvas() {
         use filmcraft_geom::Vec2;

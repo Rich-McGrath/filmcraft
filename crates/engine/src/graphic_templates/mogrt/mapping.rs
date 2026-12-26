@@ -659,9 +659,8 @@ fn artwork_controls(template: &mut GraphicsTemplate, rect_preview: bool, path_wa
         }
     }
     if template.layers.iter().any(|l| l.params.contains_key("fc_grid_cell")) {
-        path_warnings.push(
-            "Grid preview shows the lines alone. Stored settings can replace unresolved formulas. Additional effects and source blending may be absent.".into(),
-        );
+        path_warnings
+            .push("Grid preview shows the lines alone. Rotation and skew may be approximate. Additional effects and source blending may be absent.".into());
     }
 }
 

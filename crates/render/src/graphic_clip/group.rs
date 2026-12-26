@@ -137,6 +137,13 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     let rows = row_correction(effects, t, canvas);
     for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs.iter_mut()) {
         let _ = respond(layer, spec);
+        if let Some(ParamValue::Vec2(v)) = layer.params.get("fc_pass_shift").map(|p| &p.value)
+            && v.x.hypot(v.y) <= 0.025
+            && settled(layer, t)
+        {
+            spec.transform.position.x += v.x * f64::from(canvas.0);
+            spec.transform.position.y += v.y * f64::from(canvas.0);
+        }
         if let Some(fit) = rows
             && let Some(ParamValue::Vec2(v)) = layer.params.get("fc_row_shift").map(|p| &p.value)
             && v.x.abs() <= 16384.
@@ -171,4 +178,33 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
             p.y += delta.y;
         }
     }
+}
+
+// Avoid aligning the color passes while character offsets or opacity
+// selectors are active. Leave their authored transitions intact.
+fn settled(layer: &EffectInstance, t: Tick) -> bool {
+    for i in 0..4 {
+        let read = |j: usize| layer.params.get(&format!("fc_char_{i}_{j}"))?.value_at(t).as_f64();
+        let Some(offset) = read(0) else { return i > 0 };
+        let a = read(1).unwrap_or(0.) + read(3).unwrap_or(0.);
+        let b = read(2).unwrap_or(100.) + read(3).unwrap_or(0.);
+        if a.min(b) < 100. && a.max(b) > 0. && a != b && read(4) != Some(0.) && (offset != 0. || read(6).unwrap_or(100.) != 100.) {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn settled_uses_selector_window_and_sample_time() {
+    use filmcraft_project::Param;
+    let mut e = filmcraft_project::graphic::new_text_layer("X", Vec2::new(0., 0.), 50.);
+    assert!(!settled(&e, Tick::ZERO));
+    let mut shift = Param::new(ParamValue::Float(0.));
+    shift.put_keyframe(Tick::ZERO, ParamValue::Float(0.));
+    shift.put_keyframe(Tick(100), ParamValue::Float(100.));
+    e.params.insert("fc_char_0_0".into(), Param::new(ParamValue::Float(25.)));
+    e.params.insert("fc_char_0_3".into(), shift);
+    assert!(!settled(&e, Tick(50)));
+    assert!(settled(&e, Tick(100)));
 }

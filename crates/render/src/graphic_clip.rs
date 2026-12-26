@@ -846,10 +846,15 @@ fn cached(
 
 /// Over-composite a raster at (`r.x` + `dx`, `r.y` + `dy`) onto `img`.
 pub fn composite_raster(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32) {
+    let region = [0, 0, img.w as i32, img.h as i32];
+    composite_region(img, r, dx, dy, region);
+}
+
+// The region is in destination coordinates, clipped to the image.
+fn composite_region(img: &mut Image, r: &LayerRaster, dx: i32, dy: i32, [left, top, right, bottom]: [i32; 4]) {
     let (rx, ry) = (r.x + dx, r.y + dy);
-    let (w, h) = (img.w as i32, img.h as i32);
-    let ys = ry.max(0)..(ry + r.img.h as i32).min(h);
-    let xs = rx.max(0)..(rx + r.img.w as i32).min(w);
+    let ys = ry.max(top)..(ry + r.img.h as i32).min(bottom);
+    let xs = rx.max(left)..(rx + r.img.w as i32).min(right);
     if ys.is_empty() || xs.is_empty() {
         return;
     }
@@ -1372,14 +1377,16 @@ fn layer_at(effect: &EffectInstance, t: Tick, spec: &LayerSpec, m: &Affine, w: u
     )
 }
 
-fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {
+fn tight_bounds(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<[i32; 4]> {
     let x0 = rasters.iter().map(|r| r.x).min()?.max(0);
     let y0 = rasters.iter().map(|r| r.y).min()?.max(0);
     let x1 = rasters.iter().map(|r| r.x + r.img.w as i32).max()?.min(w as i32);
     let y1 = rasters.iter().map(|r| r.y + r.img.h as i32).max()?.min(h as i32);
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+fn compose_tight(rasters: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<(Image, i32, i32)> {
+    let [x0, y0, x1, y1] = tight_bounds(rasters, w, h)?;
     let mut img = Image::new((x1 - x0) as usize, (y1 - y0) as usize);
     for r in rasters {
         composite_raster(&mut img, r, -x0, -y0);
