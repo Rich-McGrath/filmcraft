@@ -559,12 +559,14 @@ fn group_point_moves_both_titles_in_canvas_units_without_moving_the_plate() {
     {
         title.params.insert(key.into(), Param::new(ParamValue::Vec2(point)));
     }
-    let item = graphic_item(vec![title, subtitle, plate]);
+    let mut outline = new_shape_layer(0, Vec2::new(80., 50.), Vec2::new(90., 50.), vec![]);
+    outline.params.insert("fc_text_group_decoration".into(), Param::new(ParamValue::Bool(true)));
+    let item = graphic_item(vec![title, subtitle, plate, outline]);
     let at = Tick::ZERO;
     let canvas = (400, 300);
     let preview = graphic_specs(&item.effects, at, canvas);
     let placed = item_layer_specs(&item, at, canvas);
-    for (i, pos) in [Vec2::new(40., 30.), Vec2::new(80., 70.), Vec2::new(70., 60.)].into_iter().enumerate() {
+    for (i, pos) in [Vec2::new(40., 30.), Vec2::new(80., 70.), Vec2::new(70., 60.), Vec2::new(100., 40.)].into_iter().enumerate() {
         assert_eq!(preview[i].transform.position, pos);
         assert_eq!(placed[i].1.transform.position, pos);
     }

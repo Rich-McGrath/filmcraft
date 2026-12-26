@@ -211,8 +211,9 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     }
     let fit = (f64::from(canvas.0) / size.x).min(f64::from(canvas.1) / size.y);
     let delta = Vec2::new((pos.x - origin.x) * fit, (pos.y - origin.y) * fit);
-    for s in specs {
-        if matches!(s.content, LayerContent::Text(_)) {
+    for (layer, s) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs) {
+        if matches!(s.content, LayerContent::Text(_)) || matches!(layer.params.get("fc_text_group_decoration").map(|p| &p.value), Some(ParamValue::Bool(true)))
+        {
             let p = &mut s.transform.position;
             p.x += delta.x;
             p.y += delta.y;

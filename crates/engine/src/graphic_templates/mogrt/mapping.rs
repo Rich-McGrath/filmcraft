@@ -978,10 +978,18 @@ pub(super) fn partial_text(
         let fill_id = input.fill_source().and_then(lookup);
         let glow_ids = input.glow_sources().map(|s| s.and_then(lookup));
         if matches!(input.content, Content::Rectangle { .. }) {
+            let hints = input.omitted_channels();
+            // Treat a measured rectangle or a decoration with a text-driven
+            // cutout as part of the recovered title, never the whole backdrop.
+            let follows_text = hints.contains(&"vector_rect_preview")
+                && (hints.contains(&"vector_rect_measured") || input.matte_omissions().contains(&"matte_nested_ink_bounds"));
             let mid = input.midtone().and_then(|(src, c, w)| Some((lookup(src)?, c, w)));
             let overlay = input.overlay_source().and_then(lookup);
             let links = input.ramp_sources().map(|s| s.and_then(lookup));
             if let Some(mut plate) = build_plate(input, clock, duration, colors) {
+                if follows_text {
+                    set(&mut plate, "fc_text_group_decoration", V::Bool(true));
+                }
                 link_ramp(&mut plate, links);
                 link_plate_colors(&mut plate, mid, overlay);
                 apply_projection_flags(&mut plate, fill_id, false, false, false);
