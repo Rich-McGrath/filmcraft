@@ -144,3 +144,25 @@ fn fitted_substitutions_keep_cell_centers_and_total_advance() {
     }
     assert!((before.caret(4).0 - after.caret(4).0).abs() < 0.1);
 }
+
+#[test]
+fn fitted_scramble_keeps_pair_kerning_between_replacement_centers() {
+    let (_, spec) = selector("AVATAR", 0., 100., 100.);
+    let LayerContent::Text(mut source) = spec.content else { unreachable!() };
+    source.font = "Inter".into();
+    source.kerning = true;
+    let mut nominal = source.clone();
+    nominal.kerning = false;
+    let mut shifted = source.clone();
+    shifted.text = "HHHHHH".into();
+    let (before, plain) = (text_layout(&source), text_layout(&nominal));
+    hold_character_cells(&source, &mut shifted, 6, true);
+    let after = text_layout(&shifted);
+    let target = |i| before.caret(i).0 + 0.5 * (plain.caret(i + 1).0 - plain.caret(i).0);
+    // Each substitute is the same width, so its origin-to-origin
+    // distance must equal the distance between the two source centers.
+    for i in 1..6 {
+        assert!(((after.caret(i).0 - after.caret(0).0) - (target(i) - target(0))).abs() < 0.1);
+    }
+    assert!((before.caret(6).0 - after.caret(6).0).abs() < 0.1);
+}

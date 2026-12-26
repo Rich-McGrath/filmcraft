@@ -147,6 +147,7 @@ impl Panel {
             };
             let fraction = f32::from(visible) / 1000.;
             let edge = bottom - (bottom - top) * fraction * (0.6 + 0.4 * fraction);
+            light_reveal(r, fraction);
             reveal_rows(r, edge);
             return;
         }
@@ -527,6 +528,33 @@ fn backdrop(s: &mut LayerSpec, palette: Option<[[f32; 4]; 2]>, light: f32) {
     }
 }
 
+// As the plate opens, the softbox descends from the header toward the
+// upper trim. Separate the narrow moving highlight from the diffuse
+// ceiling reflection. Keep both in linear color with premultiplied alpha.
+fn upper_light(ink: [f32; 4], u: f32, v: f32, settle: f32, amount: f32) -> [f32; 3] {
+    let [r, g, b, a] = ink;
+    let cool = ((b - r) / b.max(0.001) * 2.).clamp(0., 1.);
+    let warm = ((r - b) / r.max(0.001) * 2.).clamp(0., 1.);
+    let ceiling = (1. - ((v - 0.14) / 0.13).clamp(0., 1.)).powi(2);
+    let dx = (u - (0.26 + settle * 0.04)) * 4.4;
+    let dy = (v - (0.145 + settle * 0.135)) * 9.;
+    let focus = (1. - ceiling * settle) / (1. + dx * dx + dy * dy).powi(2);
+    let side = ((u - 0.30) * 2.5).clamp(0., 1.);
+    let shadow = ceiling * (settle * (0.44 + 0.24 * side) + (1. - settle) * 0.30 * side);
+    let blue = [1., 0.64, 1.12];
+    let key = [0.8, 3.6 - 2.45 * settle, 2.15 - 1.12 * settle];
+    let amber = [1.65, 3.55 - 1.25 * settle, 0.];
+    let bounce = [0.34, 0.16, 0.];
+    let specular = [0.015, 0.02, 0.20 - 0.16 * settle];
+    let base = [r, g, b];
+    std::array::from_fn(|i| {
+        let cold = base[i] * (blue[i] * (1. - shadow + key[i] * focus) - 1.);
+        let reflected = a * (bounce[i] * (1. - settle) * ceiling * side + specular[i] * focus);
+        let hot = base[i] * ((0.12 - 0.78 * settle) * ceiling + amber[i] * focus) + reflected;
+        (base[i] + amount * (cool * cold + warm * hot)).clamp(0., a)
+    })
+}
+
 // A soft key light in the upper third and a darker falloff along the top.
 // Work in premultiplied linear light and preserve the swatch and coverage.
 fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: f32) {
@@ -534,8 +562,22 @@ fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: 
         let v = (j as f32 + r.y as f32 - y) / h;
         let falloff = 1. - amount * 0.48 * (1. - v * 10.).clamp(0., 1.);
         let dy = (v - 0.17) * 5.;
+        let upper = ((0.44 - v) / 0.14).clamp(0., 1.);
+        let upper = upper * upper * (3. - 2. * upper);
         for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let u = (i as f32 + r.x as f32 - x) / w;
+            let warm_bias = ((p[0] - p[2]) / p[0].max(0.001) * 2.).clamp(0., 1.);
+            let upper = upper * (1. - warm_bias * (1. - smooth(f64::from((v - 0.16) / 0.10)) as f32));
+            let key = if upper > 0. && p[3] > 0. {
+                let key = upper_light(*p, u, v, settle, amount);
+                if upper == 1. {
+                    p[..3].copy_from_slice(&key);
+                    continue;
+                }
+                key
+            } else {
+                [0.; 3]
+            };
             let dx = (u - 0.20) * 6.;
             let weight = amount / (1. + dx * dx + dy * dy).powi(2);
             let a = p[3];
@@ -551,9 +593,23 @@ fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: 
             for (i, (c, tint)) in p[..3].iter_mut().zip([0.09, 0.21, 0.34]).enumerate() {
                 let base = *c * (1. + weight * (1.6 - 1.1 * cool * settle) - shade).max(0.) * gain[i];
                 *c = ((base + a * (weight * (0.025 - 0.02 * cool) + rim * tint)) * falloff).min(a);
+                *c += (key[i] - *c) * upper;
             }
         }
     }
+}
+
+#[test]
+fn moving_key_reaches_the_trim_and_tracks_warm_and_cool_paint() {
+    for ink in [[0.002, 0.06, 0.21, 0.5], [0.18, 0.09, 0.002, 0.5]] {
+        let upper = upper_light(ink, 0.26, 0.145, 0., 1.);
+        let settled = upper_light(ink, 0.26, 0.145, 1., 1.);
+        let trim = upper_light(ink, 0.30, 0.28, 1., 1.);
+        assert!(upper[1] > settled[1] && trim[1] > settled[1]);
+        assert!(upper.into_iter().chain(trim).all(|c| (0.0..=ink[3]).contains(&c)));
+        assert_eq!(upper_light(ink, 0.26, 0.145, 0., 0.), ink[..3]);
+    }
+    assert_eq!(upper_light([0.; 4], 0.3, 0.28, 1., 1.), [0.; 3]);
 }
 
 #[test]
@@ -573,6 +629,38 @@ fn directional_light_respects_alpha_and_disabled_control() {
     }
 }
 
+// Partially revealed bright neutral ink is lit by the edge of the
+// entering plate. Leave colored lettering and the dark shadow alone.
+fn light_reveal(r: &mut LayerRaster, progress: f32) {
+    let strength = (1. - smooth(f64::from((progress - 0.2) / 0.45))) as f32;
+    if strength <= 0. {
+        return;
+    }
+    for pixel in r.img.px.as_chunks_mut::<4>().0 {
+        let [red, green, blue, a] = *pixel;
+        let low = red.min(green).min(blue);
+        let high = red.max(green).max(blue);
+        if a <= 0. || low < 0.32 * a || high - low > 0.09 * a {
+            continue;
+        }
+        let gain = 1. + strength * ((low / a - 0.32) * 5.).clamp(0., 1.);
+        for v in &mut pixel[..3] {
+            *v = (*v * gain).min(a);
+        }
+    }
+}
+
+#[test]
+fn matte_highlight_preserves_shadow_alpha_and_chroma() {
+    let mut r = LayerRaster { x: 0, y: 0, img: super::Image::new(3, 1), blend: super::Blend::Normal, encoded_over: false };
+    r.img.px.copy_from_slice(&[0.3, 0.3, 0.3, 0.5, 0.04, 0.04, 0.04, 0.5, 0.7, 0.4, 0.5, 1.]);
+    let src = r.img.px.clone();
+    light_reveal(&mut r, 1.);
+    assert_eq!(r.img.px, src);
+    light_reveal(&mut r, 0.16);
+    assert_eq!(&r.img.px[..4], &[0.5; 4]);
+    assert_eq!(&r.img.px[4..], &src[4..]);
+}
 // The moving matte crosses the ink in device space. Scale both color
 // and coverage in its boundary row instead of jumping a full pixel.
 fn reveal_rows(r: &mut LayerRaster, edge: f32) {
@@ -658,15 +746,39 @@ fn spread_ends(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, amoun
 fn register_backing(e: &EffectInstance, t: Tick, s: &mut LayerSpec, bounds: [f32; 4], height: f64, entrance: f64) -> bool {
     let m = xform(&layer_matrix(s));
     if let Some(masks) = native_mask::at(e, t, s) {
+        if let Some(rect) = native_mask::clip_bounds(&masks, &m, bounds)
+            && fit_backing(s, rect.map(f64::from), height, entrance)
+        {
+            return true;
+        }
         for mask in masks {
             if let Some((l, t, r, b)) = mask.path(&m).bounds()
-                && early_plate(s, [l, t, r, b].map(f64::from), height, entrance)
+                && fit_backing(s, [l, t, r, b].map(f64::from), height, entrance)
             {
                 return true;
             }
         }
     }
-    early_plate(s, bounds.map(f64::from), height, entrance)
+    fit_backing(s, bounds.map(f64::from), height, entrance)
+}
+
+// The bevel around the backing can extend past the front mask. Fit
+// both to one opening rather than leaving the larger one at its origin.
+fn fit_backing(s: &mut LayerSpec, rect: [f64; 4], height: f64, amount: f64) -> bool {
+    let [l, t, r, b] = rect;
+    if height <= 0. || amount <= 0. {
+        return false;
+    }
+    if (0.44..0.52).contains(&((b - t) / height)) && (0.36..1.28).contains(&((r - l) / height)) && ((b + t) * 0.5 / height - 0.4).abs() < 0.075 {
+        let center = (b + t) * 0.5;
+        let tr = &mut s.transform;
+        let k = 1. + (height * 0.38 / (b - t) - 1.) * amount;
+        tr.position.y = center + (tr.position.y - center) * k + (height * 0.512 - center) * amount;
+        tr.scale.y *= k;
+        tr.position.x += height * 0.06 * amount;
+        return true;
+    }
+    early_plate(s, rect, height, amount)
 }
 
 // Keep the animated plate registered to the moving end caps even
@@ -683,10 +795,10 @@ fn early_plate(s: &mut LayerSpec, [l, t, r, b]: [f64; 4], height: f64, amount: f
     let tr = &mut s.transform;
     let x = (l + r) * 0.5;
     let y = (t + b) * 0.5;
-    let sx = 1. + amount * (0.58 * height / (r - l) - 1.).clamp(-0.08, 0.2);
+    let sx = 1. + amount * (0.60 * height / (r - l) - 1.).clamp(-0.08, 0.29);
     let sy = 1. + amount * (0.38 * height / (b - t) - 1.).clamp(-0.10, 0.1);
     let settled = if (b - t) < height * 0.39 && (r - l) > height * 0.48 && (y / height - 0.42).abs() < 0.055 { 1. - amount } else { 0. };
-    tr.position.x = x + (tr.position.x - x) * sx + height * (0.08 * settled + 0.06 * amount);
+    tr.position.x = x + (tr.position.x - x) * sx + height * (0.08 * settled + 0.071 * amount);
     tr.position.y = y + (tr.position.y - y) * sy + height * 0.09 * settled + (height * 0.512 - y) * amount;
     tr.scale.x *= sx;
     tr.scale.y *= sy;
@@ -928,7 +1040,12 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             adjust_face(s, rect, height, f64::from(canvas.0), open);
         } else {
             let [x, y, r, b] = rect.map(f64::from);
-            if !alternate && early_plate(s, [x, y, r, b], height, entrance) {
+            if !alternate
+                && entrance > 0.
+                && (fit_backing(s, [x, y, r, b], height, entrance)
+                    || native_mask::clip_bounds(&masks, &xform(&layer_matrix(s)), rect)
+                        .is_some_and(|clip| fit_backing(s, clip.map(f64::from), height, entrance)))
+            {
                 continue;
             }
             if !alternate
@@ -1196,6 +1313,10 @@ fn compact_plate_and_caps_return_to_native_geometry() {
     assert!(s.transform.position.y > original.y);
     assert!(s.transform.scale.x > 1.);
     assert!(!early_plate(&mut s, [0., 0., 1600., 900.], 900., 1.));
+    let mut backing = super::eval_layer(&e, Tick::ZERO, (1600, 900)).unwrap();
+    assert!(fit_backing(&mut backing, [600., 160., 1100., 570.], 900., 1.));
+    assert!((backing.transform.scale.y * 410. - 342.).abs() < 0.01);
+    assert!(!fit_backing(&mut backing, [0., 0., 1600., 900.], 900., 1.));
 }
 
 #[test]

@@ -1426,10 +1426,38 @@ fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: us
         return;
     }
     let residual = |i: usize| (a.carets[i + 1].1 - a.carets[i].1) - (b.carets[i + 1].1 - b.carets[i].1);
+    // Kerning adjusts the distance to the next glyph. It should move
+    // the next origin, not shrink the cell used to center a replacement.
+    // Only use nominal advances for one-to-one shaping in the same face.
+    let nominal = if center && original.kerning && count > 1 && before.glyphs.len() == count {
+        let mut plain = original.clone();
+        plain.kerning = false;
+        let plain = text_layout(&plain);
+        (plain.lines.len() == 1
+            && plain.lines[0].carets.len() == count + 1
+            && plain.glyphs.len() == count
+            && plain.glyphs.iter().zip(&before.glyphs).all(|(p, k)| p.id == k.id && p.face == k.face && p.cluster == k.cluster))
+        .then_some(plain)
+    } else {
+        None
+    };
+    let centers = nominal.as_ref().map_or(a, |l| &l.lines[0]);
     // Fading a single glyph breaks the shaping run. Preserve kerning for
     // unchanged glyphs and center only actual substitute characters.
-    let offset: Vec<_> =
-        original.text.chars().zip(shifted.text.chars()).enumerate().map(|(i, (a, b))| if center && a != b { residual(i) * 0.5 } else { 0. }).collect();
+    let offset: Vec<_> = original
+        .text
+        .chars()
+        .zip(shifted.text.chars())
+        .enumerate()
+        .map(|(i, (src, dst))| {
+            if center && src != dst {
+                let width = centers.carets[i + 1].1 - centers.carets[i].1;
+                (width - (b.carets[i + 1].1 - b.carets[i].1)) * 0.5
+            } else {
+                0.
+            }
+        })
+        .collect();
     if offset.len() != count || count == 0 {
         return;
     }
@@ -1440,6 +1468,9 @@ fn hold_character_cells(original: &TextProps, shifted: &mut TextProps, count: us
         }
         // Closing the loop preserves total line advance.
         let spacing = delta + offset[(i + 1) % count] - offset[i];
+        if !spacing.is_finite() || spacing.abs() > original.size * 3. {
+            return;
+        }
         style.tracking = Some(original.tracking + spacing * 1000. / original.size);
     }
     // A paragraph must still fit on one line after spacing adjustments.
