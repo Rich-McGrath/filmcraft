@@ -224,7 +224,13 @@ fn width_factor(curve: &[f64; 17], ratio: f64) -> Option<f64> {
     }
     let x = ratio.log2() * 4. + 8.;
     let i = (x as usize).min(15);
-    let f = curve[i] + (curve[i + 1] - curve[i]) * (x - i as f64);
+    // A width cap scales as 1/width. Preserve the constant pixel width
+    // between samples instead of introducing a periodic overshoot.
+    let f = if (curve[i] / curve[i + 1] - 2f64.powf(0.25)).abs() < 1e-9 {
+        curve[i] * 2f64.powf((i as f64 - 8.) / 4.) / ratio
+    } else {
+        curve[i] + (curve[i + 1] - curve[i]) * (x - i as f64)
+    };
     (0.125..=8.).contains(&f).then_some(f)
 }
 
@@ -257,6 +263,26 @@ fn width_factor_interpolates_and_limits_extrapolation() {
     let curve = std::array::from_fn(|i| 2f64.powf((8. - i as f64) / 4.));
     assert_eq!(width_factor(&curve, 2.), Some(0.5));
     assert_eq!(width_factor(&curve, 0.), None);
+    assert!((width_factor(&curve, 1.35).unwrap() * 1.35 - 1.).abs() < 1e-10);
+}
+
+#[test]
+fn authored_width_precedes_estimated_row_room() {
+    use filmcraft_project::{Param, graphic};
+    let mut layer = graphic::new_text_layer("WIDER", Vec2::new(320., 180.), 50.);
+    for key in ["fc_width_source", "fc_row_source"] {
+        layer.params.insert(key.into(), Param::new(ParamValue::Text("WIDE".into())));
+    }
+    layer.params.insert("fc_row_room".into(), Param::new(ParamValue::Float(1.)));
+    let curve: [f64; 17] = std::array::from_fn(|i| (2. * 2f64.powf((8. - i as f64) / 4.)).min(1.));
+    layer.params.insert("fc_width_curve".into(), Param::new(ParamValue::Text(serde_json::to_string(&curve).unwrap())));
+    let mut s = graphic::eval_layer(&layer, Tick::ZERO, (640, 360)).unwrap();
+    let scale = s.transform.scale;
+    fit_edited_row(&layer, &mut s).unwrap();
+    assert_eq!(s.transform.scale, scale);
+    layer.params.remove("fc_width_curve");
+    fit_edited_row(&layer, &mut s).unwrap();
+    assert!(s.transform.scale.x < scale.x);
 }
 
 fn row_correction(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> Option<f64> {
@@ -287,9 +313,11 @@ fn fit_edited_row(layer: &EffectInstance, spec: &mut LayerSpec) -> Option<()> {
     original.text.clone_from(source);
     let [l, t, r, b] = super::text_ink_bounds(&stored)?;
     let mut edited = spec.clone();
-    let _ = respond(layer, &mut edited);
+    // A measured expression already constrains the edited row. Applying
+    // the guessed room a second time can shrink a valid authored result.
+    let constrained = respond(layer, &mut edited).is_some();
     let [x, y, right, bottom] = super::text_ink_bounds(&edited)?;
-    let ratio = (((r - l) * room) / (right - x)).min(1.);
+    let ratio = if constrained { 1. } else { (((r - l) * room) / (right - x)).min(1.) };
     if !ratio.is_finite() || ratio <= 0. {
         return None;
     }
