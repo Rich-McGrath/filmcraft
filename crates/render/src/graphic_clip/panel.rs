@@ -9,6 +9,8 @@ use filmcraft_project::{
 pub(super) enum Panel {
     Face,
     Rail,
+    BackRail(u32, u32),
+    Plate,
     End,
     Reveal(u16),
     Light(u16, u8),
@@ -64,6 +66,22 @@ impl Panel {
         }
         let [x, y, r, b] = outline(s, &xform(&layer_matrix(s)), masks);
         let side = (r - x) / h as f32;
+        if ((r - x) - (b - y)).abs() < 0.08 * (r - x)
+            && x < w as f32 * 0.49
+            && (-0.44..0.94).contains(&(y / h as f32))
+            && (0.032..0.15).contains(&side)
+            && x > -0.44 * h as f32
+        {
+            return Some(Self::BackRail(w as u32, h as u32));
+        }
+        if (0.22..0.44).contains(&((b - y) / h as f32))
+            && (0.34..1.25).contains(&side)
+            && ((y + b) * 0.5 / h as f32 - 0.51).abs() < 0.05
+            && x < w as f32 * 0.55
+            && r > w as f32 * 0.5
+        {
+            return Some(Self::Plate);
+        }
         ((0.035..0.062).contains(&side)
             && ((r - x) - (b - y)).abs() < 0.1 * (r - x)
             && (0.63..0.86).contains(&(x / w as f32))
@@ -88,6 +106,14 @@ impl Panel {
         let [x, y, right, b] = outline(spec, m, masks);
         let (w, h) = (right - x, b - y);
         if w < 1. || h < 1. {
+            return;
+        }
+        if let Self::BackRail(cw, ch) = self {
+            back_rail(r, [x, y, w, h], cw, ch, spec);
+            return;
+        }
+        if matches!(self, Self::Plate) {
+            stipple(r, [x, y, w, h]);
             return;
         }
         if matches!(self, Self::Rail) {
@@ -143,6 +169,91 @@ impl Panel {
                         p[k] = ink[k] * a;
                     }
                 }
+            }
+        }
+        if face {
+            stipple(r, [x, y, w, h]);
+        }
+    }
+}
+
+// Draw the exposed faces behind a small receding square. Clip to the
+// canvas, including the case where just the projected sides are visible.
+fn back_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], cw: u32, ch: u32, s: &LayerSpec) {
+    let left = x.floor().max(0.) as i32;
+    let top = y.floor().max(0.) as i32;
+    let depth = (cw as f32 - x).min(ch as f32 - y);
+    let right = (x + depth + w).ceil().min(cw as f32) as i32;
+    let bottom = (y + depth + h).ceil().min(ch as f32) as i32;
+    if right <= left || bottom <= top || (right - left) as usize * (bottom - top) as usize > 8 << 20 {
+        return;
+    }
+    let sample = |i: i32, j: i32| {
+        if i < 0 || j < 0 || i as usize >= r.img.w || j as usize >= r.img.h {
+            return None;
+        }
+        Some(r.img.px.as_chunks::<4>().0[j as usize * r.img.w + i as usize])
+    };
+    let center = sample((x + w * 0.5) as i32 - r.x, (y + h * 0.5) as i32 - r.y);
+    let Some(ink) = center
+        .filter(|c| c[3] > 0.)
+        .or_else(|| s.appearance.fill.or_else(|| s.appearance.gradient.as_ref().map(|g| g.start)).map(|c| premul_linear(c).map(|v| v * s.transform.opacity)))
+    else {
+        return;
+    };
+    if ink[2] <= ink[0] || ink[3] <= 0. {
+        return;
+    }
+    let mut out = super::Image::new((right - left) as usize, (bottom - top) as usize);
+    let pale = ink[2] > 0.28 * ink[3];
+    for (j, row) in out.px.chunks_exact_mut(out.w * 4).enumerate() {
+        let v = (top + j as i32) as f32 + 0.5 - y;
+        let start = (x - left as f32 + v - h - 1.).max(0.) as usize;
+        let end = ((x - left as f32 + v + w + 1.) as usize).min(out.w);
+        if start >= end {
+            continue;
+        }
+        for (k, p) in row.as_chunks_mut::<4>().0[start..end].iter_mut().enumerate() {
+            let u = (left as usize + start + k) as f32 + 0.5 - x;
+            if (u < w && v < h) || u < 0. || v < 0. {
+                continue;
+            }
+            let a = (0.5 + (v + w - u).min(u + h - v)).clamp(0., 1.);
+            let shade = match (pale, u - w > v - h) {
+                (true, true) => 0.92,
+                (true, false) => 0.74,
+                (false, true) => 0.82,
+                (false, false) => 0.5,
+            };
+            *p = [ink[0] * shade * a, ink[1] * shade * a, ink[2] * shade * a, ink[3] * a];
+        }
+    }
+    super::composite_raster(&mut out, r, -left, -top);
+    r.img = out;
+    r.x = left;
+    r.y = top;
+}
+
+fn stipple(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
+    let pitch = (h / 65.).max(2.);
+    let step = (w / 80.).clamp(1.2 * pitch, 2.25 * pitch);
+    for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
+        let v = (r.y as f32 + j as f32 - y) / pitch;
+        let dy = (v - v.round()).abs();
+        if dy > 0.25 {
+            continue;
+        }
+        let phase = (v.round() as i32 & 1) as f32 * 0.5;
+        for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if p[3] <= 0. {
+                continue;
+            }
+            let u = (r.x as f32 + i as f32 - x) / step + phase;
+            let dx = (u - u.round()) * step / pitch;
+            let k = (0.24 - (dx * dx + dy * dy).sqrt()).max(0.) * 0.24;
+            let a = p[3];
+            for c in &mut p[..3] {
+                *c += (a - *c) * k;
             }
         }
     }
@@ -331,12 +442,47 @@ fn rail_offset([l, y, r, b]: [f32; 4], canvas: (u32, u32), clock: f64) -> f64 {
     if h <= 0. || w <= 0. || dy <= 0. {
         return 0.;
     }
+    if x < 0. && (0.03..0.15).contains(&(w / h)) && (w - dy).abs() < w * 0.08 {
+        return h * (0.102 + 0.04 * (1. - smooth((clock - 10.) / 15.)));
+    }
     let cap = (0.03..0.125).contains(&(w / h)) && (w - dy).abs() < w * 0.12;
     let side = w.max(dy) > h * 0.15 && (w - dy).abs() < h * 0.15;
     if (cap || side) && (0.14..0.66).contains(&(x / h)) && (-0.1..0.67).contains(&(top / h)) && (-0.37..0.34).contains(&((x - top) / h)) {
         return h * (0.118 - 0.024 * smooth((clock - 50.) / 40.));
     }
     0.
+}
+
+// A larger block already has two side faces. Move it only if both
+// adjacent seams can be identified. In the reverse view the contacting
+// corners are at the lower right of the projected faces.
+fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse: bool, height: f64, clock: f64) {
+    let mut done = Vec::new();
+    let unit = height as f32;
+    for &(i, [l, t, r, b]) in parts {
+        let w = r - l;
+        let min = if reverse { 0.035 } else { 0.15 };
+        if !(min..0.36).contains(&(w / unit)) || (w - (b - t)).abs() > 0.08 * w || done.contains(&i) {
+            continue;
+        }
+        let side = |x: f32, y: f32, sign: f32| {
+            parts.iter().find_map(|&(id, [a, c, d, e])| {
+                let (ax, ay) = if reverse { (d, e) } else { (a, c) };
+                let diff = d - a - (e - c);
+                (id != i && !done.contains(&id) && (ax - x).hypot(ay - y) < w * 0.12 && (diff - sign * w).abs() < w * 0.20).then_some(id)
+            })
+        };
+        let sign = if reverse { 1. } else { -1. };
+        let (Some(first), Some(second)) = (side(r, t, sign), side(l, b, -sign)) else {
+            continue;
+        };
+        let delta = if reverse { -height * 0.102 } else { height * (0.102 + 0.04 * (1. - smooth((clock - 10.) / 15.))) };
+        for id in [i, first, second] {
+            specs[id].transform.position.x += delta;
+            specs[id].transform.position.y += delta;
+            done.push(id);
+        }
+    }
 }
 
 pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
@@ -350,7 +496,11 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
     let layers = || effects.iter().filter(|e| is_layer(e));
     let alternate = layers().zip(specs.iter()).any(|(e, s)| s.enabled && matches!(Panel::read(e, t), Some(Panel::Face)));
     let colors = palette(effects, t);
-    let move_rail = |s: &mut LayerSpec, bounds| {
+    let mut parts = Vec::new();
+    let mut move_rail = |index: usize, s: &mut LayerSpec, bounds: [f32; 4]| {
+        if bounds[0] < canvas.0 as f32 * 0.5 && parts.len() < 256 {
+            parts.push((index, bounds));
+        }
         if !alternate && let Some(clock) = value("fc_badge_clock") {
             let shift = rail_offset(bounds, canvas, clock);
             s.transform.position.x += shift;
@@ -429,14 +579,8 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
         }
         if !e.params.contains_key("fc_vector_outline") {
             let bounds = bbox_of(&xform(&layer_matrix(s)), layer_local_bounds(s), 0.);
-            move_rail(s, bounds);
+            move_rail(index, s, bounds);
             if !e.params.contains_key("fc_fill_link") {
-                backdrop(s, colors, light);
-            }
-            continue;
-        }
-        if alternate && !matches!(kind, Some(Panel::Face)) {
-            if !e.params.contains_key("fc_fill_link") && !e.params.contains_key("fc_mid_link") {
                 backdrop(s, colors, light);
             }
             continue;
@@ -460,12 +604,15 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
                     s.transform.position.x += height * 0.08;
                 }
             } else {
-                move_rail(s, rect);
+                move_rail(index, s, rect);
                 if !e.params.contains_key("fc_fill_link") && !e.params.contains_key("fc_mid_link") {
                     backdrop(s, colors, light);
                 }
             }
         }
+    }
+    if let Some(clock) = value("fc_badge_clock") {
+        align_connected(&parts, specs, alternate, height, clock);
     }
     if !alternate
         && let Some(index) = leading
@@ -560,4 +707,31 @@ fn projected_faces_touch_and_keep_the_cap_color() {
     assert_eq!(at(3, 4)[3], 1.);
     assert!(at(4, 3)[2] > at(3, 4)[2]);
     assert_eq!(at(10, 2)[3], 0.);
+}
+
+#[test]
+fn connected_sides_move_only_as_a_complete_set() {
+    let e = filmcraft_project::graphic::new_text_layer("x", filmcraft_geom::Vec2::new(0., 0.), 20.);
+    let s = super::eval_layer(&e, Tick::ZERO, (1600, 900)).unwrap();
+    let mut layers = vec![s; 3];
+    let original = layers[0].transform.position;
+    let parts = [(0, [100., 300., 300., 500.]), (1, [300., 300., 700., 900.]), (2, [100., 500., 700., 900.])];
+    align_connected(&parts[..2], &mut layers, false, 900., 50.);
+    assert!(layers.iter().all(|l| l.transform.position == original));
+    align_connected(&parts, &mut layers, false, 900., 50.);
+    assert!(layers[0].transform.position.x > original.x);
+    assert!(layers.iter().all(|l| l.transform.position == layers[0].transform.position));
+}
+
+#[test]
+fn dots_keep_coverage_and_clear_pixels() {
+    let mut r = LayerRaster { x: 0, y: 0, img: super::Image::new(300, 260), blend: super::Blend::Normal, encoded_over: false };
+    for pixel in r.img.px.as_chunks_mut::<4>().0.iter_mut().skip(1) {
+        *pixel = [0.1, 0.2, 0.3, 0.5];
+    }
+    stipple(&mut r, [0., 0., 300., 260.]);
+    let pixels = r.img.px.as_chunks::<4>().0;
+    assert_eq!(pixels[0], [0.; 4]);
+    assert!(pixels[1..].iter().all(|c| c[3] == 0.5));
+    assert!(pixels[1..].iter().any(|c| c[0] > 0.1));
 }

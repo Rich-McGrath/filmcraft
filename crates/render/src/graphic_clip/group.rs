@@ -331,6 +331,9 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     }
     estimated_transform(effects, t, canvas, specs);
     corners::place(effects, t, specs);
+    if let Some(percent) = spread.filter(|v| *v > 0.) {
+        fitted_fringe(effects, specs, percent);
+    }
     super::panel::layout(effects, t, canvas, specs);
     let mut carriers = effects.iter().filter(|e| e.params.contains_key("fc_text_group_position") && filmcraft_project::graphic::is_layer(e));
     let Some(carrier) = carriers.next() else { return };
@@ -353,6 +356,32 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
             let p = &mut s.transform.position;
             p.x += delta.x;
             p.y += delta.y;
+        }
+    }
+}
+
+// Registration cancels the original pass displacement as the selector
+// releases. Preserve a thin chromatic edge independently of that motion.
+// Apply it after fitting so the fringe cannot resize or recenter the title.
+fn fitted_fringe(effects: &[EffectInstance], specs: &mut [LayerSpec], percent: f64) {
+    if !percent.is_finite() || percent <= 0. {
+        return;
+    }
+    let strength = percent.clamp(0., 200.) / 100.;
+    for (layer, spec) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs) {
+        if !spec.enabled || !layer.params.contains_key("fc_fitted_width") || !layer.params.contains_key("fc_char_0_0") || spec.transform.rotation != 0. {
+            continue;
+        }
+        let Some(ParamValue::Vec2(v)) = layer.params.get("fc_pass_shift").map(|p| &p.value) else { continue };
+        if v.x == 0. || !(0.0..=0.025).contains(&v.x.hypot(v.y)) {
+            continue;
+        }
+        let Some([_, top, _, bottom]) = super::text_ink_bounds(spec) else { continue };
+        // The stored vector points toward registration, not toward the rim.
+        let edge = (bottom - top) * 0.05 * strength;
+        spec.transform.position.x -= v.x.signum() * edge;
+        if let Some(color) = &mut spec.appearance.fill {
+            corners::soften_fringe(color);
         }
     }
 }
@@ -450,6 +479,33 @@ fn invisible_substitutions_do_not_drive_glitch_separation() {
     // A maps to a space, B to an exclamation mark.
     let spec = filmcraft_project::graphic::eval_layer(&e, Tick::ZERO, (800, 600)).unwrap();
     assert_eq!(registration(&e, Tick::ZERO, &spec, Some(100.)), Some(0.5));
+}
+
+#[test]
+fn settled_fringe_is_symmetric_and_respects_visibility_and_spread() {
+    use filmcraft_project::Param;
+    let mut layer = filmcraft_project::graphic::new_text_layer("ABC", Vec2::new(100., 60.), 50.);
+    layer.params.insert("fc_fitted_width".into(), Param::new(ParamValue::Bool(true)));
+    layer.params.insert("fc_char_0_0".into(), Param::new(ParamValue::Float(0.)));
+    let mut source = filmcraft_project::graphic::eval_layer(&layer, Tick::ZERO, (800, 600)).unwrap();
+    source.appearance.fill = Some([1., 0., 0., 0.8]);
+    let sample = |sign, enabled, spread| {
+        let mut e = layer.clone();
+        e.params.insert("fc_pass_shift".into(), Param::new(ParamValue::Vec2(Vec2::new(sign * 0.005, 0.))));
+        let mut out = source.clone();
+        out.enabled = enabled;
+        fitted_fringe(&[e], std::slice::from_mut(&mut out), spread);
+        out
+    };
+    let left = sample(1., true, 35.);
+    let right = sample(-1., true, 35.);
+    let x = source.transform.position.x;
+    assert!(left.transform.position.x < x && right.transform.position.x > x);
+    assert!((left.transform.position.x + right.transform.position.x - 2. * x).abs() < 0.001);
+    assert_eq!(left.appearance.fill, Some([0.5, 0., 0., 0.8]));
+    assert_eq!(sample(1., false, 35.).transform.position, source.transform.position);
+    assert_eq!(sample(1., true, 0.).transform.position, source.transform.position);
+    assert_eq!(sample(1., true, 0.).appearance.fill, source.appearance.fill);
 }
 
 fn ratio(layer: &EffectInstance, key: &str, base: &str, t: Tick) -> Option<f64> {
