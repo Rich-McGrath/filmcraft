@@ -231,6 +231,24 @@ pub(super) fn read_bytes(s: &Session, path: &str) -> Result<Vec<u8>> {
     s.services.read_file_bounded(path, MAX_BYTES).map_err(|e| EngineError::Other(format!("Cannot read .mogrt ({})", e.kind())))
 }
 
+fn published_items(source: &Template, bound_point: Option<(&str, [f64; 2])>) -> (Vec<Value>, Vec<Value>) {
+    let mut items = Vec::new();
+    let mut controls = Vec::new();
+    for item in &source.items {
+        let mut value = item_json(item);
+        let point = bound_point.filter(|(id, _)| *id == item.id);
+        if let Some((_, xy)) = point {
+            value["kind"] = json!("position");
+            value["default"] = json!(xy);
+        }
+        if !item.hidden && (point.is_some() || matches!(item.role, Role::Editable { .. })) {
+            controls.push(value.clone());
+        }
+        items.push(value);
+    }
+    (items, controls)
+}
+
 pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)> {
     let bytes: Arc<[u8]> = read_bytes(s, path)?.into();
     let mut report = craft_mogrt::read(bytes.clone(), &Default::default()).map_err(|e| EngineError::Other(format!("Cannot read .mogrt: {e}")))?;
@@ -343,6 +361,10 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     };
     let mut text_targets = json!({});
     let mut text_projection = json!({});
+    // Preserve strict diagnostics. Only expose a verified native origin in
+    // the library after its published identity also binds to the timeline.
+    let published = if legacy && point.is_none() && recovered.is_some() { craft_mogrt::composition::published_point(&report) } else { None };
+    let mut bound_point = None;
     let (template, warnings) = if let Some(v) = live {
         issues.push(if premiere { "PremiereRender" } else { "AfterEffectsRender" }.into());
         (v.template, v.warnings)
@@ -352,6 +374,16 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         {
             issues.push("ApproximateGroupPosition".into());
             recovered.warnings.push("The saved position control moves the recovered text as a group. Its original layer binding is unverified.".into());
+        } else if legacy && let Some(relative) = mapping::bind_title_position(source, &mut recovered, published) {
+            if relative {
+                issues.push("RelativeTitleOffset".into());
+                recovered.warnings.push("Title Position is a relative offset in template pixels. The original absolute position is unavailable.".into());
+            } else {
+                bound_point = published;
+                issues.push("NativePublishedPoint".into());
+                issues.push("ApproximateGroupPosition".into());
+                recovered.warnings.push("Title Position uses the published point. Movement of the recovered text group is approximate.".into());
+            }
         }
         if placements > 0 {
             issues.push("StaticTextPlacement".into());
@@ -392,15 +424,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         issues.push("PlacementUnsupported".into());
         (GraphicsTemplate { id, name: source.name.clone(), canvas, duration: duration.unwrap_or(Tick::ZERO), ..Default::default() }, vec![warning.into()])
     };
-    let mut items = Vec::new();
-    let mut controls = Vec::new();
-    for item in &source.items {
-        let value = item_json(item);
-        if !item.hidden && matches!(item.role, Role::Editable { .. }) {
-            controls.push(value.clone());
-        }
-        items.push(value);
-    }
+    let (items, controls) = published_items(source, bound_point);
     let embedded_fonts: Vec<_> = filmcraft_render::graphic_clip::referenced_faces(source).map(|font| font.postscript_name.clone()).collect();
     let mut warnings = warnings;
     if !embedded_fonts.is_empty() && issues.iter().any(|s| matches!(s.as_str(), "PremiereRender" | "AfterEffectsRender")) {

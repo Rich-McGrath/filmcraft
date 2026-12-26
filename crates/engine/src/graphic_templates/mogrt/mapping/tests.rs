@@ -168,6 +168,45 @@ fn recovered_group_point_requires_unambiguous_confirmation_and_preserves_the_ori
 }
 
 #[test]
+fn paired_group_transform_preserves_identity_and_distinguishes_relative_from_absolute() {
+    let Some(bytes) = local_template("01-lower-third.mogrt") else { return };
+    let mut source = craft_mogrt::read(bytes.into(), &Default::default()).unwrap().template;
+    source.items.retain(|i| !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Text(_), .. }));
+    let mut point = source.items[0].clone();
+    point.id = "point".into();
+    point.label = "Title Position".into();
+    point.role = Role::Unknown;
+    let mut scale = point.clone();
+    scale.id = "zoom".into();
+    scale.label = "Title Scale".into();
+    scale.role = Role::Editable { default: DefaultValue::Slider { value: 85., min: Some(0.), max: Some(200.) }, font: None };
+    source.items.extend([point.clone(), scale]);
+    let create = |s: &Template| titles(s, "paired", Tick(TICKS_PER_SECOND), [800, 600]).unwrap().0;
+    for (target, expected, relative) in [(None, [0., 0.], true), (Some(("point", [360., 265.])), [360., 265.], false)] {
+        let mut recovered = create(&source);
+        assert_eq!(bind_title_position(&source, &mut recovered, target), Some(relative));
+        assert!(estimated_controls(&source, &mut recovered.template));
+        let t = &recovered.template;
+        t.validate().unwrap();
+        let control = t.controls.iter().find(|c| c.id == "point").unwrap();
+        assert_eq!(control.name.contains("relative offset"), relative);
+        let params = &t.layers[0].params;
+        assert_eq!(params["fc_text_group_origin"].value, V::Vec2(Vec2::new(expected[0], expected[1])));
+        assert_eq!(params[&control.param].value, params["fc_text_group_origin"].value);
+        assert_eq!(params["fc_title_zoom"].value, V::Float(85.));
+        assert!(t.controls.iter().any(|c| c.id == "zoom" && c.param == "fc_title_zoom"));
+        assert_eq!(bind_title_position(&source, &mut recovered, target), None);
+    }
+    for target in [("other", [360., 265.]), ("point", [f64::NAN, 1.])] {
+        assert_eq!(bind_title_position(&source, &mut create(&source), Some(target)), None);
+    }
+    point.id = "other".into();
+    point.label = " title position ".into();
+    source.items.push(point);
+    assert_eq!(bind_title_position(&source, &mut create(&source), None), None);
+}
+
+#[test]
 fn fractional_frame_clock_preserves_key_landing_and_clip_end() {
     let mut p = Param::new(V::Float(0.));
     let frame = Tick(TICKS_PER_SECOND / 30000 * 1001);

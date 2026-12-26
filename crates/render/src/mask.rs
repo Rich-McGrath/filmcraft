@@ -166,18 +166,32 @@ pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f
         return;
     }
     cross.sort_by(|p, q| p.0.total_cmp(&q.0));
-    let mut ci = 0;
+    // Winding changes only after a crossing. Find each boundary with
+    // the same device-space sample formula, then shade contiguous runs.
+    // This keeps the inner distance loop independent of edge traversal.
+    let mut start = 0;
     let mut wind = 0;
-    for (x, o) in out.iter_mut().enumerate() {
-        let px = px_at(x);
-        while ci < cross.len() && cross[ci].0 < px {
-            wind += cross[ci].1;
-            ci += 1;
+    let shade = |row: &mut [f32], inside: bool| {
+        if inside {
+            for v in row {
+                *v = value(v.sqrt());
+            }
+        } else {
+            for v in row {
+                *v = value(-v.sqrt());
+            }
         }
-        let inside = wind != 0;
-        let d = o.sqrt();
-        *o = value(if inside { d } else { -d });
+    };
+    for (edge, direction) in cross {
+        if edge.is_nan() {
+            break;
+        }
+        let end = start + first_sample(out.len() - start, |i| px_at(start + i) <= edge);
+        shade(&mut out[start..end], wind != 0);
+        start = end;
+        wind += direction;
     }
+    shade(&mut out[start..], wind != 0);
 }
 
 /// Combined coverage of `masks` over a `w`×`h` image, or `None` when there is no active mask

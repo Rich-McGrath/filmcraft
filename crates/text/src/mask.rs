@@ -322,13 +322,57 @@ pub fn blur(m: &Mask, sigma: f32) -> Mask {
     blur_owned(m.clone(), sigma)
 }
 
+// For large shadows, keep the horizontally filtered rows in a ring instead
+// of writing and reading a full-frame scratch plane six times. The source
+// row for y + r + 1 is still intact when we overwrite y. Keep one extra
+// row so the incoming and outgoing samples coexist for the exact same
+// running-sum update as vertical_pass (including f32 rounding).
+fn rolling_blur(m: &mut Mask, r: usize) {
+    let (w, h) = (m.w, m.h);
+    let n = 2 * r + 2;
+    let mut ring = vec![0.; w * n];
+    let mut sums = vec![0.; w];
+    let zeros = vec![0.; w];
+    let norm = 1. / (2 * r + 1) as f32;
+    for _ in 0..3 {
+        sums.fill(0.);
+        let first = (r + 1) * w;
+        horizontal_pass(&m.a[..first], &mut ring[..first], w, r);
+        for row in ring[..first].chunks_exact(w) {
+            for (s, x) in sums.iter_mut().zip(row) {
+                *s += x;
+            }
+        }
+        for y in 0..h {
+            let incoming = y + r + 1;
+            let add = if incoming < h {
+                let start = (incoming % n) * w;
+                horizontal_pass(&m.a[incoming * w..][..w], &mut ring[start..][..w], w, r);
+                &ring[start..][..w]
+            } else {
+                &zeros
+            };
+            let sub = if y >= r { &ring[((y - r) % n) * w..][..w] } else { &zeros };
+            let dst = &mut m.a[y * w..][..w];
+            for x in 0..w {
+                dst[x] = sums[x] * norm;
+                sums[x] += add[x] - sub[x];
+            }
+        }
+    }
+}
+
 /// Reuse the input allocation when the unblurred mask is no longer needed.
-pub fn blur_owned(m: Mask, sigma: f32) -> Mask {
+pub fn blur_owned(mut m: Mask, sigma: f32) -> Mask {
     if sigma < 0.3 || m.w == 0 || m.h == 0 {
         return m;
     }
     // box radius for 3 passes ≈ sigma * sqrt(3)
     let r = ((sigma * sigma + 1.0).sqrt().round() as usize).max(1);
+    if m.a.len() >= 32768 && m.w >= 64 && r < m.h / 4 {
+        rolling_blur(&mut m, r);
+        return m;
+    }
     let mut a = m.a;
     let mut b = vec![0.0f32; a.len()];
     for _ in 0..3 {
@@ -476,6 +520,24 @@ mod tests {
                 box_pass(&src, &mut a, Lines { stride: 1, count: w, lanes: 4, lane_stride: w }, r);
                 horizontal_pass(&src, &mut b, w, r);
                 assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_shadow_matches_full_planes_at_each_border() {
+        for (w, h) in [(67, 77), (512, 257)] {
+            let src = Mask { w, h, a: (0..w * h).map(|i| ((i * 137) % 311) as f32 / 310.).collect() };
+            for r in [1, 3, 8, 16] {
+                let mut actual = src.clone();
+                let mut expected = src.clone();
+                let mut tmp = vec![0.; w * h];
+                for _ in 0..3 {
+                    horizontal_pass(&expected.a, &mut tmp, w, r);
+                    vertical_pass(&tmp, &mut expected.a, w, h, r);
+                }
+                rolling_blur(&mut actual, r);
+                assert!(actual.a == expected.a);
             }
         }
     }
