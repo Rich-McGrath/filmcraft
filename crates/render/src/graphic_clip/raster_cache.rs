@@ -2,7 +2,7 @@
 //! Both classes share the same pixel and entry limits. A short weak history
 //! also catches repeats whose first use was evicted within a single frame.
 use super::LayerRaster;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const LIMIT: usize = 96;
@@ -20,10 +20,31 @@ struct Cache {
     // Oldest first. A miss gets no protection until we see the key again.
     entries: VecDeque<Entry>,
     history: VecDeque<(u64, Weak<LayerRaster>)>,
+    pending: HashMap<u64, Weak<OnceLock<Raster>>>,
     used: usize,
 }
 
 impl Cache {
+    // Frame-server threads may miss simultaneously on the same expensive
+    // layer. Never block a Rayon worker: its pool may be painting that layer.
+    fn pending_job(&mut self, key: u64) -> Option<Arc<OnceLock<Raster>>> {
+        if rayon::current_thread_index().is_some() {
+            return None;
+        }
+        if let Some(job) = self.pending.get(&key).and_then(Weak::upgrade) {
+            return Some(job);
+        }
+        if self.pending.len() >= LIMIT {
+            self.pending.retain(|_, job| job.strong_count() != 0);
+            if self.pending.len() >= LIMIT {
+                return None;
+            }
+        }
+        let job = Arc::new(OnceLock::new());
+        self.pending.insert(key, Arc::downgrade(&job));
+        Some(job)
+    }
+
     fn hit(&mut self, key: u64) -> Option<Raster> {
         let pos = self.entries.iter().rposition(|e| e.key == key)?;
         let mut e = self.entries.remove(pos)?;
@@ -81,17 +102,24 @@ pub(super) fn get_or_render(key: u64, budget: usize, render: impl FnOnce() -> Ra
 }
 
 fn lookup(cache: &Mutex<Cache>, key: u64, budget: usize, render: impl FnOnce() -> Raster) -> Raster {
-    let (reused, live) = {
+    let (reused, live, job) = {
         let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = c.hit(key) {
             return hit;
         }
         let prior = c.history.iter().find(|(k, _)| *k == key);
-        (prior.is_some(), prior.and_then(|(_, weak)| weak.upgrade()))
+        let live = prior.and_then(|(_, weak)| weak.upgrade());
+        let reused = prior.is_some();
+        let job = if live.is_none() { c.pending_job(key) } else { None };
+        (reused, live, job)
     };
-    // Never wait on another renderer inside a Rayon worker. If an evicted
-    // raster is still in a frame being composed, share that immutable Arc.
-    let r = live.map(Some).unwrap_or_else(render);
+    // The weak job entry holds no pixels. Keep our strong reference through
+    // publication, including when a panic leaves another caller to retry.
+    let r = match (live, &job) {
+        (Some(r), _) => Some(r),
+        (_, Some(job)) => job.get_or_init(render).clone(),
+        _ => render(),
+    };
     let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = c.hit(key) {
         return hit;
@@ -109,6 +137,22 @@ mod tests {
 
     fn layer() -> Raster {
         Some(Arc::new(LayerRaster { x: 0, y: 0, img: Image::new(8, 8), encoded_over: false, blend: Blend::Normal }))
+    }
+
+    #[test]
+    fn overlapping_frame_jobs_share_only_the_same_layer() {
+        let mut cache = Cache::default();
+        let first = cache.pending_job(4).unwrap();
+        let second = cache.pending_job(4).unwrap();
+        let other = cache.pending_job(5).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(rayon::join(|| Cache::default().pending_job(4), || ()).0.is_none());
+        let rendered = first.get_or_init(layer);
+        let shared = second.get_or_init(|| panic!("duplicate raster"));
+        assert!(Arc::ptr_eq(rendered.as_ref().unwrap(), shared.as_ref().unwrap()));
+        drop((first, second));
+        assert!(cache.pending_job(4).unwrap().get().is_none());
     }
 
     #[test]
