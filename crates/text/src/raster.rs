@@ -337,6 +337,9 @@ pub fn fill_into(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
     if edges.is_empty() {
         return;
     }
+    if fill_rectangle(&edges, m) {
+        return;
+    }
     edges.sort_by(|a, b| a.ytop.total_cmp(&b.ytop));
     let ymin = edges[0].ytop.floor().max(0.0) as usize;
     let ymax = (edges.iter().map(|e| e.ybot).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(h);
@@ -394,6 +397,42 @@ pub fn fill_into(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
     }
 }
 
+// A rectangular solid uses the same coverage span on each interior
+// scanline. Preserve the five subpixel additions at fractional boundaries.
+fn fill_rectangle(edges: &[Edge], m: &mut Mask) -> bool {
+    let [a, b] = edges else {
+        return false;
+    };
+    if a.slope != 0. || b.slope != 0. || a.ytop != b.ytop || a.ybot != b.ybot || a.dir == b.dir {
+        return false;
+    }
+    let w = m.w;
+    let mut row = vec![0.; w + 1];
+    let mut last = 0;
+    for y in (a.ytop.floor() as usize)..(a.ybot.ceil() as usize).min(m.h) {
+        let n = (0..SUB)
+            .filter(|&k| {
+                let sy = y as f32 + (k as f32 + 0.5) / SUB as f32;
+                sy >= a.ytop && sy < a.ybot
+            })
+            .count();
+        if n == 0 {
+            continue;
+        }
+        if n != last {
+            row.fill(0.);
+            for _ in 0..n {
+                add_span(&mut row, a.x.min(b.x), a.x.max(b.x), 1. / SUB as f32, w);
+            }
+            last = n;
+        }
+        for (out, v) in m.a[y * w..(y + 1) * w].iter_mut().zip(&row) {
+            *out = (*out + v).min(1.);
+        }
+    }
+    true
+}
+
 /// Add coverage `weight` over `[x0, x1)` with fractional ends; returns the touched pixel range.
 fn add_span(row: &mut [f32], x0: f32, x1: f32, weight: f32, w: usize) -> Option<(usize, usize)> {
     let x0 = x0.clamp(0.0, w as f32);
@@ -420,6 +459,17 @@ fn add_span(row: &mut [f32], x0: f32, x1: f32, weight: f32, w: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_rectangle_span_matches_split_edges() {
+        let mut a = Mask::new(32, 22);
+        a.a.fill(0.27);
+        let mut b = a.clone();
+        fill_into(&Path::rect(0.3, -1., 25.8, 18.7), &mut a, 0., 0.);
+        let split = Path::polygon(&[(0.3, -1.), (25.8, -1.), (25.8, 8.), (25.8, 18.7), (0.3, 18.7)]);
+        fill_into(&split, &mut b, 0., 0.);
+        assert_eq!(a.a, b.a);
+    }
 
     #[test]
     fn rectangle_coverage() {

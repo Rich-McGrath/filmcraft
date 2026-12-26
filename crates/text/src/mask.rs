@@ -73,13 +73,17 @@ fn edt(w: usize, h: usize, seed: impl Fn(usize) -> bool) -> Vec<f32> {
     let mut d = vec![0.0f32; n];
     let mut v = vec![0usize; n];
     let mut z = vec![0.0f32; n + 1];
-    for x in 0..w {
-        for y in 0..h {
-            f[y] = g[y * w + x];
-        }
-        edt_1d(&f[..h], &mut d[..h], &mut v[..h], &mut z[..h + 1]);
-        for y in 0..h {
-            g[y * w + x] = d[y];
+    if w > 0 && h <= 4096 {
+        binary_columns(&mut g, w);
+    } else {
+        for x in 0..w {
+            for y in 0..h {
+                f[y] = g[y * w + x];
+            }
+            edt_1d(&f[..h], &mut d[..h], &mut v[..h], &mut z[..h + 1]);
+            for y in 0..h {
+                g[y * w + x] = d[y];
+            }
         }
     }
     for y in 0..h {
@@ -90,6 +94,26 @@ fn edt(w: usize, h: usize, seed: impl Fn(usize) -> bool) -> Vec<f32> {
         }
     }
     g
+}
+
+// The first pass has only binary costs (zero or INF). Count rows to the
+// nearest seed above and below, visiting adjacent columns together. At up
+// to 4096 rows all integer distances and their squares are exact in f32.
+fn binary_columns(g: &mut [f32], w: usize) {
+    let mut distance = vec![INF; w];
+    for row in g.chunks_exact_mut(w) {
+        for (v, d) in row.iter_mut().zip(&mut distance) {
+            *d = (*d + 1.).min(*v);
+            *v = *d;
+        }
+    }
+    distance.fill(INF);
+    for row in g.rchunks_exact_mut(w) {
+        for (v, d) in row.iter_mut().zip(&mut distance) {
+            *d = (*d + 1.).min(*v);
+            *v = if *d == INF { INF } else { *d * *d };
+        }
+    }
 }
 
 /// Approximate signed distance to the shape edge: negative inside, positive outside, with
@@ -132,6 +156,24 @@ fn stroke_pixel(d: f32, c: f32, width: f32, kind: StrokeKind) -> f32 {
 }
 
 fn dense_stroke(m: &Mask, width: f32, kind: StrokeKind) -> Mask {
+    if kind != StrokeKind::Center && !m.a.is_empty() {
+        // An outer stroke includes all full pixels, and an inner stroke
+        // cannot paint empty pixels. Partial coverage supplies its own
+        // distance, so only one of the two transforms can affect the result.
+        let outer = kind == StrokeKind::Outer;
+        let mut a = if outer { edt(m.w, m.h, |i| m.a[i] >= 0.5) } else { edt(m.w, m.h, |i| m.a[i] < 0.5) };
+        for (d, &c) in a.iter_mut().zip(&m.a) {
+            let sd = if c > 0. && c < 1. {
+                0.5 - c
+            } else if outer {
+                (*d - 0.5).max(0.)
+            } else {
+                -(*d - 0.5).max(0.)
+            };
+            *d = stroke_pixel(sd, c, width, kind);
+        }
+        return Mask { w: m.w, h: m.h, a };
+    }
     let sd = signed_distance(m);
     let a = sd.iter().zip(&m.a).map(|(&d, &c)| stroke_pixel(d, c, width, kind)).collect();
     Mask { w: m.w, h: m.h, a }
@@ -181,6 +223,10 @@ fn edge_stroke(m: &Mask, width: f32, kind: StrokeKind) -> Option<Mask> {
         .into_iter()
         .zip(&m.a)
         .map(|(d, &c)| {
+            // Most of a large layer lies outside the narrow band.
+            if d == u16::MAX && (c == 0. || c == 1.) {
+                return if kind == StrokeKind::Outer { c } else { 0. };
+            }
             // Preserve the dense transform's subpixel coverage and operation order.
             let sd = if c > 0. && c < 1. {
                 0.5 - c
@@ -273,6 +319,55 @@ pub fn offset(m: &Mask, dx: i32, dy: i32) -> Mask {
 mod tests {
     use super::*;
     use crate::raster::{Path, fill};
+
+    #[test]
+    fn binary_column_scans_match_parabolic_transform() {
+        let (w, h) = (11, 4096);
+        let mut g = vec![INF; w * h];
+        for y in 0..h {
+            for x in 1..w {
+                if (x == 1 && y == 0) || (x == 2 && y == h - 1) || (x > 2 && (y * 17 + x) % (x * 23) < x) {
+                    g[y * w + x] = 0.;
+                }
+            }
+        }
+        let source = g.clone();
+        binary_columns(&mut g, w);
+        let mut expected = vec![0.; h];
+        let mut v = vec![0; h];
+        let mut z = vec![0.; h + 1];
+        for x in 0..w {
+            let column = source.chunks_exact(w).map(|row| row[x]).collect::<Vec<_>>();
+            edt_1d(&column, &mut expected, &mut v, &mut z);
+            for y in 0..h {
+                assert_eq!(g[y * w + x], expected[y], "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn one_sided_strokes_match_two_distance_fields() {
+        let mut m = Mask::new(259, 137);
+        for (i, c) in m.a.iter_mut().enumerate() {
+            let (x, y) = (i % m.w, i / m.w);
+            *c = if x == y {
+                0.375
+            } else if x < y {
+                1.
+            } else {
+                0.
+            };
+        }
+        let sd = signed_distance(&m);
+        for width in [0., 1.5, 18.25, 64.] {
+            for kind in [StrokeKind::Outer, StrokeKind::Inner] {
+                let actual = dense_stroke(&m, width, kind);
+                for ((&d, &c), &value) in sd.iter().zip(&m.a).zip(&actual.a) {
+                    assert_eq!(value, stroke_pixel(d, c, width, kind));
+                }
+            }
+        }
+    }
 
     #[test]
     fn narrow_strokes_match_full_distance_transform() {

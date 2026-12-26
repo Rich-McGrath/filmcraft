@@ -875,7 +875,12 @@ fn cached(
         384usize << 20
     };
     raster_cache::get_or_render(hs.finish(), budget, || {
-        let mut r = raster_masked(spec, m, cw, ch, masks, glow)?;
+        let mut r = raster_masked(spec, m, cw, ch, masks, glow).or_else(|| {
+            if !matches!(panel, Some(panel::Panel::BackRail(..))) {
+                return None;
+            }
+            Some(LayerRaster { x: 0, y: 0, img: Image::new(1, 1), blend, encoded_over })
+        })?;
         r.blend = blend;
         r.encoded_over = encoded_over;
         if let Some(g) = style {

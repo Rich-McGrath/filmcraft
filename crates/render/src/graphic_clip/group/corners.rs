@@ -60,10 +60,15 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
     }
 }
 
-fn split_ink(width: f32, edge: f32, [mut left, fill, mut right]: [[f32; 4]; 3]) -> LinearGradient {
-    for c in left[..3].iter_mut().chain(&mut right[..3]) {
+pub(super) fn soften_fringe(color: &mut [f32; 4]) {
+    for c in &mut color[..3] {
         *c *= 0.5;
     }
+}
+
+fn split_ink(width: f32, edge: f32, [mut left, fill, mut right]: [[f32; 4]; 3]) -> LinearGradient {
+    soften_fringe(&mut left);
+    soften_fringe(&mut right);
     let stops = vec![(0., left), (edge, left), (edge, fill), (1. - edge, fill), (1. - edge, right), (1., right)];
     let alpha_stops = stops.iter().map(|(t, c)| (*t, c[3])).collect();
     LinearGradient {
