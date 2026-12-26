@@ -460,7 +460,7 @@ impl FilmcraftApp {
             // occupy almost the entire normal plan cache.
             // Fill the native frame pool during HD preparation. Keep the
             // per-repaint submission limit and the disk queue unchanged.
-            let ahead = if hd_preroll { 6 } else { lookahead(w) };
+            let ahead = if hd_preroll { self.frames.hd_stack_ahead(next) } else { lookahead(w) };
             // The in-memory path appends held views directly.
             // Once the next plan is in hand its worker slot can already be
             // refilled, before submitting the GPU composition.

@@ -9,6 +9,8 @@ use filmcraft_project::{
 pub(super) enum Panel {
     Face,
     End,
+    Reveal(u16),
+    Light(u16),
 }
 
 fn active(e: &EffectInstance, t: Tick) -> bool {
@@ -28,7 +30,13 @@ impl Panel {
         if !active(e, t) {
             return None;
         }
-        if e.params.contains_key("fc_badge_face") {
+        let value = |k: &str| e.params.get(k)?.value_at(t).as_f64().filter(|v| v.is_finite());
+        if let Some(clock) = value("fc_reveal_clock") {
+            let reveal = title_progress(clock, value("fc_badge_open")?);
+            (reveal < 1.).then_some(Self::Reveal((reveal * 1000.) as u16))
+        } else if e.params.contains_key("fc_gradient_radius") {
+            Some(Self::Light(value("fc_badge_light")?.clamp(0., 150.) as u16))
+        } else if e.params.contains_key("fc_badge_face") {
             Some(Self::Face)
         } else if e.params.contains_key("fc_badge_end") {
             Some(Self::End)
@@ -40,6 +48,27 @@ impl Panel {
         let [x, y, right, b] = outline(spec, m, masks);
         let (w, h) = (right - x, b - y);
         if w < 1. || h < 1. {
+            return;
+        }
+        if let Self::Reveal(visible) = self {
+            if visible == 0 {
+                r.img.px.fill(0.);
+                return;
+            }
+            let (_, top, _, bottom) = match &spec.content {
+                LayerContent::Text(t) => super::render::layout_path(&super::text_layout(t), m).bounds().unwrap_or((x, y, right, b)),
+                _ => return,
+            };
+            let fraction = f32::from(visible) / 1000.;
+            let edge = bottom - (bottom - top) * fraction * (0.6 + 0.4 * fraction);
+            let rows = ((edge - r.y as f32).round() as usize).min(r.img.h);
+            r.img.px[..rows * r.img.w * 4].fill(0.);
+            return;
+        }
+        if let Self::Light(light) = self {
+            if light != 0 && spec.appearance.gradient.as_ref().is_some_and(|g| g.radial.is_some()) {
+                illuminate(r, [x, y, w, h], f32::from(light) / 100.);
+            }
             return;
         }
         let Some(fill) = spec.appearance.fill else {
@@ -140,6 +169,33 @@ fn backdrop(s: &mut LayerSpec, palette: Option<[[f32; 4]; 2]>, light: f32) {
     }
 }
 
+// A soft key light in the upper third and a darker falloff along the top.
+// Work in premultiplied linear light and preserve the swatch and coverage.
+fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32) {
+    for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
+        let v = (j as f32 + r.y as f32 - y) / h;
+        let falloff = 1. - amount * 0.48 * (1. - v * 10.).clamp(0., 1.);
+        let dy = (v - 0.17) * 5.;
+        for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let dx = ((i as f32 + r.x as f32 - x) / w - 0.20) * 6.;
+            let weight = amount / (1. + dx * dx + dy * dy).powi(2);
+            let a = p[3];
+            for c in &mut p[..3] {
+                *c = ((*c * (1. + weight * 1.6) + weight * a * 0.025) * falloff).min(a);
+            }
+        }
+    }
+}
+
+fn title_progress(time: f64, duration: f64) -> f64 {
+    if duration <= 0. {
+        return 1.;
+    }
+    // Start with the plate, then hand the line back to its native matte.
+    let phase = time / duration;
+    if phase < 1. / 3. { 0.16 * smooth((phase - 0.3125) * 48.) } else { 0.16 + 0.84 * smooth((phase - 1. / 3.) * 4.) }
+}
+
 fn smooth(x: f64) -> f64 {
     let u = x.clamp(0., 1.);
     u * u * (3. - 2. * u)
@@ -179,13 +235,52 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
     let layers = || effects.iter().filter(|e| is_layer(e));
     let alternate = layers().zip(specs.iter()).any(|(e, s)| s.enabled && matches!(Panel::read(e, t), Some(Panel::Face)));
     let colors = palette(effects, t);
-    for (e, s) in layers().zip(specs) {
+    let leading = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, s)| {
+            let LayerContent::Text(text) = &s.content else { return None };
+            (s.enabled && !text.text.trim().is_empty()).then_some((index, f64::from(text.size) * s.transform.scale.y.abs()))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index);
+    for (index, (e, s)) in layers().zip(specs).enumerate() {
         if !s.enabled || !active(e, t) {
             continue;
         }
         if let LayerContent::Text(text) = &s.content {
             if alternate {
                 s.transform.opacity *= smooth((open - 0.52) / 0.43) as f32;
+            } else if let Some(clock) = value("fc_badge_clock") {
+                let progress = title_progress(clock, value("fc_badge_open").unwrap_or_default());
+                // Recover the leading line before the delayed matte opens.
+                // Ease back to the authored transform before the plate settles.
+                if Some(index) != leading {
+                    s.transform.opacity *= smooth((progress - 0.75) / 0.24) as f32;
+                } else if progress > 0. && progress < 1. && clock > 0. && t.0 > 0 {
+                    let lead = (t.0 as f64 / clock) * 4. * (1. - smooth((progress - 0.25) / 0.75));
+                    if let Some(ahead) = super::eval_layer(e, Tick(t.0.saturating_add(lead as i64)), canvas)
+                        && let Some([_, y, _, b]) = super::text_ink_bounds(&ahead)
+                        && b - y > height * 0.06
+                    {
+                        s.transform.opacity = ahead.transform.opacity;
+                    }
+                }
+                if Some(index) == leading
+                    && progress < 1.
+                    && progress > 0.
+                    && let Some([l, y, r, b]) = super::text_ink_bounds(s)
+                    && b - y > height * 0.06
+                {
+                    let influence = 1. - smooth((progress - 0.25) / 0.75);
+                    let center = (l + r) * 0.5;
+                    let available = height * (0.25 + 0.6 * progress);
+                    let scale = 1. - influence * (1. - (available / (r - l)).min(1.));
+                    s.transform.scale.x *= scale;
+                    s.transform.position.x = center + (s.transform.position.x - center) * scale;
+                    s.transform.position.x += (f64::from(canvas.0) * (0.5 + 0.115 * (1. - progress)) - center) * influence;
+                    s.transform.position.y += (height * (0.425 + 0.10 * progress) - b) * influence;
+                }
             }
             if s.appearance.shadow.is_none() {
                 let unit = (text.size * 0.06).clamp(1., 32.);
@@ -254,4 +349,16 @@ fn opening_is_bounded_and_can_be_disabled() {
     assert_eq!(opening(50., 30.), 1.);
     let samples = (0..=50).map(|i| opening(f64::from(i), 30.)).collect::<Vec<_>>();
     assert!(samples.windows(2).all(|p| p[0] <= p[1]));
+}
+
+#[test]
+fn title_gate_tracks_speed_and_can_be_disabled() {
+    assert_eq!(title_progress(0., 0.), 1.);
+    assert_eq!(title_progress(0., 30.), 0.);
+    assert_eq!(title_progress(9.25, 30.), 0.);
+    let frames = (0..=100).map(|i| title_progress(f64::from(i) * 0.2, 30.)).collect::<Vec<_>>();
+    assert!(frames.windows(2).all(|w| w[0] <= w[1]));
+    assert!((0.1..0.25).contains(&title_progress(10., 30.)));
+    assert_eq!(title_progress(20., 30.), 1.);
+    assert_eq!(title_progress(5., 15.), title_progress(10., 30.));
 }

@@ -301,7 +301,9 @@ fn registration(layer: &EffectInstance, t: Tick, spec: &LayerSpec, spread: Optio
     for (a, b) in src.text.chars().zip(result.text.chars()) {
         if !a.is_whitespace() {
             count += 1;
-            changed += i32::from(a != b);
+            // A missing substitution reserves layout space but contributes
+            // no colored ink to the visible separation.
+            changed += i32::from(a != b && !b.is_whitespace());
         }
     }
     let fraction = f64::from(changed) / f64::from(count.max(1));
@@ -360,6 +362,18 @@ fn fitted_pass_cancels_offsets_on_a_wide_canvas_only_after_scrambling() {
     assert_eq!(x(&e), 98.);
     e.params.insert("fc_glitch_spread".into(), Param::new(ParamValue::Float(0.)));
     assert_eq!(x(&e), 96.);
+}
+
+#[test]
+fn invisible_substitutions_do_not_drive_glitch_separation() {
+    use filmcraft_project::Param;
+    let mut e = filmcraft_project::graphic::new_text_layer("AB", Vec2::new(0., 0.), 60.);
+    for (j, v) in [(0, -33.), (1, 0.), (2, 100.), (3, 0.), (4, 100.), (7, 2.)] {
+        e.params.insert(format!("fc_char_0_{j}"), Param::new(ParamValue::Float(v)));
+    }
+    // A maps to a space, B to an exclamation mark.
+    let spec = filmcraft_project::graphic::eval_layer(&e, Tick::ZERO, (800, 600)).unwrap();
+    assert_eq!(registration(&e, Tick::ZERO, &spec, Some(100.)), Some(0.5));
 }
 
 fn ratio(layer: &EffectInstance, key: &str, base: &str, t: Tick) -> Option<f64> {

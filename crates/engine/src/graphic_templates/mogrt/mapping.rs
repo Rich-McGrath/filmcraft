@@ -1528,7 +1528,7 @@ fn mark_badge(template: &mut GraphicsTemplate, source: &Template, key: &str) {
         let mut clock = Param::new(V::Float(0.));
         clock.put_keyframe(Tick::ZERO, V::Float(0.));
         clock.put_keyframe(Tick((template.duration.0 / 2).max(1)), V::Float(50.));
-        l.params.insert("fc_badge_clock".into(), clock);
+        l.params.insert("fc_badge_clock".into(), clock.clone());
         let uid = layer_uid(l);
         for (param, name, value, max) in
             [("fc_badge_open", "Estimated plate opening (%)", 30., 50.), ("fc_badge_light", "Estimated backdrop light (%)", 100., 150.)]
@@ -1543,6 +1543,15 @@ fn mark_badge(template: &mut GraphicsTemplate, source: &Template, key: &str) {
                 min: Some(0.),
                 max: Some(max),
             });
+        }
+        for l in &mut template.layers {
+            if l.effect == graphic::TEXT_LAYER {
+                l.params.insert("fc_reveal_clock".into(), clock.clone());
+                set(l, "fc_badge_open", V::Float(30.));
+            }
+            if l.params.contains_key("fc_gradient_radius") {
+                set(l, "fc_badge_light", V::Float(100.));
+            }
         }
     }
     let mut colors = source.items.iter().filter(|i| !i.hidden && i.label.trim().eq_ignore_ascii_case("Main Color"));
