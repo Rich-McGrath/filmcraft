@@ -864,6 +864,80 @@ fn gradient_overlay_respects_offset_and_preserves_alpha() {
 }
 
 #[test]
+fn unrestricted_character_range_remaps_styles_and_keeps_controls_editable() {
+    let mut e = filmcraft_project::graphic::new_text_layer("AX", Vec2::new(0., 0.), 60.);
+    for (j, v) in [(0, 100.), (1, 0.), (2, 100.), (3, 0.), (4, 100.), (7, 2.)] {
+        e.params.insert(format!("fc_char_0_{j}"), filmcraft_project::Param::new(ParamValue::Float(v)));
+    }
+    let mut spec = super::graphic_specs(std::slice::from_ref(&e), Tick::ZERO, (1920, 1080)).remove(0);
+    let filmcraft_project::graphic::LayerContent::Text(s) = &mut spec.content else { unreachable!() };
+    s.runs.push((1..2, Default::default()));
+    let sample = |e: &EffectInstance| {
+        let filmcraft_project::graphic::LayerContent::Text(s) = super::character_frame(e, Tick::ZERO, &spec).unwrap().content else { unreachable!() };
+        s
+    };
+    let first = sample(&e);
+    assert_eq!(first.text, "¥¼");
+    assert_eq!(first.runs[0].0, 2..4);
+    set(&mut e, "fc_char_0_0", ParamValue::Float(-55.));
+    assert_eq!(sample(&e).text, " !");
+    set(&mut e, "fc_char_0_0", ParamValue::Float(0.));
+    assert_eq!(sample(&e).text, "AX");
+    assert_eq!(e.params["text"].value, ParamValue::Text("AX".into()));
+}
+
+#[test]
+fn shifted_point_text_keeps_character_advances() {
+    let mut e = filmcraft_project::graphic::new_text_layer("WIDE", Vec2::new(0., 0.), 60.);
+    for (j, v) in [(0, 12.), (1, 0.), (2, 100.), (3, 0.), (4, 100.)] {
+        e.params.insert(format!("fc_char_0_{j}"), filmcraft_project::Param::new(ParamValue::Float(v)));
+    }
+    let spec = super::graphic_specs(std::slice::from_ref(&e), Tick::ZERO, (1920, 1080)).remove(0);
+    let filmcraft_project::graphic::LayerContent::Text(src) = &spec.content else { unreachable!() };
+    let filmcraft_project::graphic::LayerContent::Text(dst) = super::character_frame(&e, Tick::ZERO, &spec).unwrap().content else { unreachable!() };
+    let (before, after) = (text_layout(src), text_layout(&dst));
+    assert_ne!(src.text, dst.text);
+    for at in 0..=4 {
+        assert!((before.caret(at).0 - after.caret(at).0).abs() < 0.1);
+    }
+}
+#[test]
+fn unavailable_substitution_keeps_a_blank_cell_and_original_spaces() {
+    let mut e = filmcraft_project::graphic::new_text_layer("A A", Vec2::new(0., 0.), 60.);
+    set(&mut e, "font", ParamValue::Text("Inter".into()));
+    // A + 65470 = U+FFFF, a noncharacter missing from Inter.
+    for (j, v) in [(0, 65470.), (1, 0.), (2, 100.), (3, 0.), (4, 100.), (7, 2.)] {
+        e.params.insert(format!("fc_char_0_{j}"), filmcraft_project::Param::new(ParamValue::Float(v)));
+    }
+    let sample = |e: &EffectInstance| {
+        let spec = super::graphic_specs(std::slice::from_ref(e), Tick::ZERO, (1920, 1080)).remove(0);
+        let filmcraft_project::graphic::LayerContent::Text(s) = super::character_frame(e, Tick::ZERO, &spec).unwrap().content else { unreachable!() };
+        s.text
+    };
+    assert_eq!(sample(&e), "   ");
+    set(&mut e, "fc_char_0_0", ParamValue::Float(1.));
+    assert_eq!(sample(&e), "B B");
+    set(&mut e, "fc_char_0_0", ParamValue::Float(0.));
+    assert_eq!(sample(&e), "A A");
+}
+
+#[test]
+fn hard_character_selector_preserves_gaps() {
+    let mut e = filmcraft_project::graphic::new_text_layer("AB", Vec2::new(0., 0.), 60.);
+    for (j, v) in [(0, 10.), (1, 0.), (2, 40.), (3, 0.), (4, 100.), (6, 0.), (8, 0.)] {
+        e.params.insert(format!("fc_char_0_{j}"), filmcraft_project::Param::new(ParamValue::Float(v)));
+    }
+    let spec = super::graphic_specs(std::slice::from_ref(&e), Tick::ZERO, (1920, 1080)).remove(0);
+    let filmcraft_project::graphic::LayerContent::Text(s) = super::character_frame(&e, Tick::ZERO, &spec).unwrap().content else { unreachable!() };
+    assert_eq!(s.text, "KB");
+    assert_eq!(s.runs[0].1.fill.unwrap()[3], 0.);
+    set(&mut e, "fc_char_0_8", ParamValue::Float(100.));
+    let filmcraft_project::graphic::LayerContent::Text(s) = super::character_frame(&e, Tick::ZERO, &spec).unwrap().content else { unreachable!() };
+    assert_eq!(s.text, "IB");
+    assert!((s.runs[0].1.fill.unwrap()[3] - 0.2).abs() < 1e-5);
+}
+
+#[test]
 fn offset_preserves_edited_text_and_spaces() {
     let mut e = filmcraft_project::graphic::new_text_layer("ABCDEF 1234", Vec2::new(0., 0.), 60.);
     for (j, v) in [5., 0., 100., 0., 100.].into_iter().enumerate() {
