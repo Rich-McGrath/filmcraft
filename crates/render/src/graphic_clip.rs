@@ -27,6 +27,8 @@ use crate::image::Image;
 mod embedded;
 mod group;
 mod native_glow;
+mod radial;
+use radial::{Lighting, Radial};
 mod native_mask;
 mod nested;
 mod panel;
@@ -773,7 +775,7 @@ fn raster_masked(
     cw: usize,
     ch: usize,
     (masks, mask_matrix): (&[native_mask::Sample], &Xform),
-    glow: Option<Glow>,
+    light: Option<Lighting>,
     glyph_mode: GlyphMode,
 ) -> Option<LayerRaster> {
     // The first outline supplies geometry. Its group alpha belongs on
@@ -809,7 +811,7 @@ fn raster_masked(
     // Crop before allocating coverage or shading the full underlying
     // shape. Keep an antialias guard band and original gradient space.
     let uncut = bb;
-    if shape.is_some() && glow.is_none() && ap.strokes.is_empty() {
+    if shape.is_some() && light.is_none() && ap.strokes.is_empty() {
         bb = clipped_shape_window(bb, masks, mask_matrix);
     }
     let mut shadow_dev = (0.0f32, 0.0f32);
@@ -823,10 +825,16 @@ fn raster_masked(
         let grow = sh.size * s + (sh.blur * s).max(support) + 2.0;
         bb = union(bb, [bb[0] + shadow_dev.0 - grow, bb[1] + shadow_dev.1 - grow, bb[2] + shadow_dev.0 + grow, bb[3] + shadow_dev.1 + grow]);
     }
-    let spread = glow.map_or(0., |g| g.spread(s));
+    let spread = light.and_then(|v| v.glow).map_or(0., |g| g.spread(s));
+    let radial = light.and_then(|v| v.radial);
+    if let Some(r) = radial {
+        bb = union(bb, r.bounds(bb));
+    }
     bb = [bb[0] - spread, bb[1] - spread, bb[2] + spread, bb[3] + spread];
     // clip to the canvas, keeping enough margin for blur to read content just outside it
-    let margin = spread + ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
+    let margin = spread
+        + radial.map_or(0., |r| r.pad())
+        + ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
     let (x0, y0, w, h) = raster_window(bb, margin, cw, ch)?;
     let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, mask_matrix, (x0, y0), w, h)?) };
     let mut under = None;
@@ -851,7 +859,7 @@ fn raster_masked(
             && ap.shadow.is_none()
             && ap.gradient.is_none()
             && ap.background.is_none()
-            && glow.is_none()
+            && light.is_none()
         {
             let px = paint_grid(&cover, alpha, color, layer_opacity, sample);
             return Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
@@ -943,7 +951,7 @@ fn raster_masked(
     // not the contour. Retain geometric coverage for those color passes so
     // fading a letter does not also darken its fully covered interior.
     let separate_coverage = glyph_mode == GlyphMode::Displaced && (ap.fill.is_some_and(|c| c[3] < 1.) || run_fills.iter().flatten().any(|c| c[3] < 1.));
-    let img = finish_layer(Image { w, h, px }, cover, clip, under, glow.map(|g| (g, s)), layer_opacity, (glyph_mode, separate_coverage));
+    let img = finish_layer(Image { w, h, px }, cover, clip, under, light.map(|g| (g, s, x0, y0)), layer_opacity, (glyph_mode, separate_coverage));
     Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img })
 }
 
@@ -952,7 +960,7 @@ fn finish_layer(
     mut cover: Mask,
     clip: Option<Mask>,
     under: Option<(Mask, [f32; 4])>,
-    glow: Option<(Glow, f32)>,
+    light: Option<(Lighting, f32, i32, i32)>,
     op: f32,
     (glyph_mode, separate_coverage): (GlyphMode, bool),
 ) -> Image {
@@ -965,8 +973,13 @@ fn finish_layer(
         }
         native_mask::finish(&mut px, &alpha, under);
     }
-    if let Some((g, s)) = glow {
-        g.paint(&mut px, w, h, s);
+    if let Some((light, s, x, y)) = light {
+        if let Some(radial) = light.radial {
+            radial.paint(&mut px, w, h, x, y);
+        }
+        if let Some(g) = light.glow {
+            g.paint(&mut px, w, h, s);
+        }
     }
 
     if op < 1.0 {
@@ -1050,7 +1063,7 @@ fn cached(
     cw: usize,
     ch: usize,
     (masks, mask_matrix): (&[native_mask::Sample], &Xform),
-    glow: Option<Glow>,
+    light: Option<Lighting>,
     (blend, encoded_over, overlay, style, panel, glyph_mode, sweep): PaintPass,
 ) -> Option<Arc<LayerRaster>> {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
@@ -1067,7 +1080,7 @@ fn cached(
     if !masks.is_empty() {
         mask_matrix.map(f32::to_bits).hash(&mut hs);
     }
-    if let Some(g) = glow {
+    if let Some(g) = light {
         format!("{g:?}").hash(&mut hs);
     }
     filmcraft_text::fonts::generation().hash(&mut hs);
@@ -1085,7 +1098,7 @@ fn cached(
         384usize << 20
     };
     raster_cache::get_or_render(hs.finish(), budget, || {
-        let mut r = raster_masked(spec, m, cw, ch, (masks, mask_matrix), glow, glyph_mode).or_else(|| {
+        let mut r = raster_masked(spec, m, cw, ch, (masks, mask_matrix), light, glyph_mode).or_else(|| {
             if !matches!(panel, Some(panel::Panel::BackRail(..))) {
                 return None;
             }
@@ -1901,7 +1914,9 @@ fn layer_at(
     };
     let matrix = xform(&m.then_apply(&space.as_ref().map_or_else(|| layer_matrix(spec), |s| s.transform(spec))));
     let glow = Glow::read(effect, t);
-    let clip = if masks.is_empty() && panel.is_none() && glow.is_none() { space.and_then(|s| s.grid_clip(effect, t, spec)) } else { None };
+    let radial = Radial::read(effect, t, &matrix);
+    let light = (glow.is_some() || radial.is_some()).then_some(Lighting { glow, radial });
+    let clip = if masks.is_empty() && panel.is_none() && light.is_none() { space.and_then(|s| s.grid_clip(effect, t, spec)) } else { None };
     let mask_input = match &clip {
         Some(c) => (c.masks.as_slice(), &c.matrix),
         None => (masks.as_slice(), &matrix),
@@ -1912,7 +1927,7 @@ fn layer_at(
         w,
         h,
         mask_input,
-        glow,
+        light,
         (
             blend,
             encoded,

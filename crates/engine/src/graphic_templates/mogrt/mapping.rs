@@ -54,6 +54,10 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
     let style = input.style_ramp().map(|(stops, settings)| (stops.to_vec(), settings));
     let conditions = input.visibility_conditions().to_vec();
     let characters = input.character_tracks().to_vec();
+    let radial_shadow = input.radial_shadow();
+    let explicit_render = !input.omitted_channels().contains(&"radial_render_estimated");
+    let rebased = input.omitted_channels().contains(&"matte_rebase_estimated");
+    let divisor = input.radial_divisor();
     let mut layer_shadow = input.take_vector_shadow();
     let estimated_shadow = input.omitted_channels().iter().any(|s| matches!(*s, "style_shadow_projected" | "shadow_stack_projected"));
     let overlay = input.vector_overlay();
@@ -101,6 +105,18 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
     };
     for (id, required) in conditions {
         set(&mut l, &format!("fc_requires_{id}"), V::Bool(required));
+    }
+    mark_rebased(&mut l, rebased);
+    if let Some((color, [x, y], opacity, softness, only, distance, influence)) = radial_shadow {
+        set(&mut l, "fc_radial_enabled", V::Bool(explicit_render));
+        set(&mut l, "fc_radial_color", V::Color(color));
+        set(&mut l, "fc_radial_divisor", V::Float(divisor.unwrap_or(1.)));
+        set(&mut l, "fc_radial_light", V::Vec2(Vec2::new(x, y)));
+        set(&mut l, "fc_radial_opacity", V::Float(opacity));
+        set(&mut l, "fc_radial_softness", V::Float(softness));
+        set(&mut l, "fc_radial_only", V::Bool(only));
+        set(&mut l, "fc_radial_distance", V::Float(distance));
+        set(&mut l, "fc_radial_influence", V::Float(influence));
     }
     if let Some(s) = layer_shadow {
         apply_shadow(&mut l, s, estimated_shadow, clock, duration)?;
@@ -1043,6 +1059,20 @@ fn bind_fills(source: &Template, template: &mut GraphicsTemplate) {
         }
     }
 }
+fn mark_rebased(layer: &mut EffectInstance, rebased: bool) {
+    if rebased {
+        set(layer, "fc_rebased_strips", V::Bool(true));
+    }
+}
+fn link_shadow(native: &mut EffectInstance, shadow_id: Option<String>) {
+    if let Some(id) = shadow_id.as_ref().filter(|_| native.params.contains_key("fc_radial_color")) {
+        set(native, "fc_radial_link", V::Text(id.clone()));
+    } else if let Some(id) = shadow_id
+        && native.params.get("shadow").is_some_and(|p| p.value == V::Bool(true))
+    {
+        set(native, "fc_shadow_link", V::Text(id));
+    }
+}
 fn mark_plate(plate: &mut EffectInstance, plates: usize, extended: bool, follows_text: bool) {
     if extended {
         // Keep the identities of older, already editable contours.
@@ -1115,6 +1145,7 @@ pub(super) fn partial_text(
                 .find(|(_, t)| (t.composition, t.layer) == (comp_id, owner) && t.channel == Channel::FillSource { effect: slot, parameter: param })
                 .map(|(id, _)| id.clone())
         };
+        let shadow_id = input.shadow_source().and_then(lookup);
         let fill_id = input.fill_source().and_then(lookup);
         let glow_ids = input.glow_sources().map(|s| s.and_then(lookup));
         if matches!(input.content, Content::Rectangle { .. }) {
@@ -1130,6 +1161,7 @@ pub(super) fn partial_text(
             let links = input.ramp_sources().map(|s| s.and_then(lookup));
             if let Some(mut plate) = build_plate(input, clock, duration, colors) {
                 nested::install(pass, &mut plate);
+                link_shadow(&mut plate, shadow_id);
                 mark_plate(&mut plate, plates, extended, follows_text);
                 if let Some(id) = stroke
                     && plate.params.get("stroke").is_some_and(|p| p.value == V::Bool(true))
@@ -1177,6 +1209,7 @@ pub(super) fn partial_text(
             continue;
         };
         nested::install(pass, &mut native);
+        link_shadow(&mut native, shadow_id);
         let fixed_opacity = !native.params.get("opacity")?.is_animated();
         link_glow(&mut native, glow_ids);
         apply_projection_flags(&mut native, fill_id, sibling_width, estimated_group, text_matte);
@@ -1797,6 +1830,45 @@ fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_pre
                 kind: ControlKind::Slider,
                 min: Some(0.),
                 max: Some(100.),
+            });
+        }
+    }
+    if let Some(layer) = template.layers.iter().find(|l| l.params.contains_key("fc_rebased_strips")) {
+        template.controls.push(TemplateControl {
+            id: "filmcraft.rebased.strips".into(),
+            name: "Preview shapes with estimated matte timing".into(),
+            layer: layer_uid(layer),
+            param: "fc_rebased_strips".into(),
+            kind: ControlKind::Checkbox,
+            min: None,
+            max: None,
+        });
+    }
+    for (i, l) in template.layers.iter().filter(|l| l.params.contains_key("fc_radial_color")).enumerate() {
+        let uid = layer_uid(l);
+        if i == 0 {
+            path_warnings.push("Radial shadow projection and softness are estimated. If the render mode is missing, enable the shadow to preview it.".into());
+        }
+        template.controls.push(TemplateControl {
+            id: format!("filmcraft.radial.enable.{uid}"),
+            name: format!("Radial shadow {} · Enable", i + 1),
+            layer: uid,
+            param: "fc_radial_enabled".into(),
+            kind: ControlKind::Checkbox,
+            min: None,
+            max: None,
+        });
+        for (param, label, upper) in
+            [("fc_radial_opacity", "opacity (%)", 100.), ("fc_radial_distance", "projection", 1000.), ("fc_radial_softness", "softness", 1000.)]
+        {
+            template.controls.push(TemplateControl {
+                id: format!("filmcraft.{param}.{uid}"),
+                name: format!("Radial shadow {} · {label}", i + 1),
+                layer: uid,
+                param: param.into(),
+                kind: ControlKind::Slider,
+                min: Some(0.),
+                max: Some(upper),
             });
         }
     }
