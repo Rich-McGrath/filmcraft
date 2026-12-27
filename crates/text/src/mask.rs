@@ -391,10 +391,89 @@ pub fn offset(m: &Mask, dx: i32, dy: i32) -> Mask {
     o
 }
 
+/// Translate shadow coverage onto an empty plane. As in Mask::add,
+/// normalize each copied sample exactly once before any blur pass.
+/// A spread or clipped shadow already owns its plane and can reuse it.
+pub fn shadow_offset(source: std::borrow::Cow<'_, Mask>, dx: i32, dy: i32) -> Mask {
+    use std::borrow::Cow;
+    let (w, h) = (source.w, source.h);
+    let (x, y) = (dx.unsigned_abs() as usize, dy.unsigned_abs() as usize);
+    if x >= w || y >= h {
+        return Mask::new(w, h);
+    }
+    let (left, right) = if dx > 0 { (x, w) } else { (0, w - x) };
+    let (top, bottom) = if dy > 0 { (y, h) } else { (0, h - y) };
+    let start = (y * w) * usize::from(dy < 0) + x * usize::from(dx < 0);
+    let dest = top * w + left;
+    let len = (bottom - top) * w - x;
+    match source {
+        Cow::Borrowed(m) => {
+            // Assign instead of reading back the cleared destination.
+            let mut out = Mask::new(w, h);
+            for (dst, src) in out.a[dest..dest + len].chunks_mut(w).zip(m.a[start..start + len].chunks(w)) {
+                for (d, s) in dst[..w - x].iter_mut().zip(src) {
+                    *d = if *s == 0. { 0. } else { s.min(1.) };
+                }
+            }
+            out
+        }
+        Cow::Owned(mut m) => {
+            if start != dest {
+                // A single memmove also copies the inter-row gutters.
+                // Clear them below, keeping only the intersection.
+                m.a.copy_within(start..start + len, dest);
+            }
+            m.a[..top * w].fill(0.);
+            m.a[bottom * w..].fill(0.);
+            for row in m.a[top * w..bottom * w].chunks_exact_mut(w) {
+                row[..left].fill(0.);
+                row[right..].fill(0.);
+                for v in &mut row[left..right] {
+                    *v = if *v == 0. { 0. } else { v.min(1.) };
+                }
+            }
+            m
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::raster::{Path, fill};
+
+    #[test]
+    fn owned_and_borrowed_shadow_offsets_match_add_at_all_edges() {
+        use std::borrow::Cow;
+        for (w, h) in [(0, 0), (0, 8), (1, 1), (7, 1), (1, 5), (17, 13)] {
+            let mut m = Mask::new(w, h);
+            for (i, v) in m.a.iter_mut().enumerate() {
+                *v = [-0.0, 0.0, 1.2, 0.25, 0.75, f32::NAN, -0.01, 1.0, 0.9][i % 9];
+            }
+            for dy in -14..=14 {
+                for dx in -18..=18 {
+                    let reference = offset(&m, dx, dy);
+                    for source in [Cow::Borrowed(&m), Cow::Owned(m.clone())] {
+                        let actual = shadow_offset(source, dx, dy);
+                        assert!(actual.a.iter().map(|v| v.to_bits()).eq(reference.a.iter().map(|v| v.to_bits())), "{w}x{h} {dx} {dy}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_spread_reuses_its_plane_and_blurs_identically() {
+        let m = fill(&Path::rect(6.25, 9., 181., 93.75), 270, 150, 0., 0.);
+        for width in [0.1, 1.75, 18.] {
+            let spread = stroke(&m, width, StrokeKind::Outer);
+            let expected = blur_owned(offset(&spread, -8, 9), 2.5);
+            let allocation = spread.a.as_ptr();
+            let shifted = shadow_offset(std::borrow::Cow::Owned(spread), -8, 9);
+            assert_eq!(allocation, shifted.a.as_ptr());
+            assert!(blur_owned(shifted, 2.5) == expected);
+        }
+    }
 
     #[test]
     fn binary_column_scans_match_parabolic_transform() {

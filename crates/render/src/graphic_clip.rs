@@ -236,19 +236,45 @@ fn over_mask(px: &mut [f32], m: &Mask, c: [f32; 4]) {
     });
 }
 
+fn shift_shadow(u: std::borrow::Cow<'_, Mask>, dx: i32, dy: i32, optimize: bool) -> Mask {
+    if optimize { mask::shadow_offset(u, dx, dy) } else { mask::offset(&u, dx, dy) }
+}
+
 // A drop shadow starts on a transparent plane. Avoid loading the
 // destination and multiplying zero by the inverse coverage per channel.
-fn first_shadow(px: &mut [f32], m: &Mask, ink: [f32; 4]) {
+fn first_shadow(px: &mut [f32], m: &Mask, ink: [f32; 4], optimize: bool) {
     if ink[3] <= 0. {
         return;
     }
-    px.as_chunks_mut::<4>().0.par_chunks_mut(16384).zip(m.a.par_chunks(16384)).for_each(|(pixels, alpha)| {
+    let paint = |(pixels, alpha): (&mut [[f32; 4]], &[f32])| {
         for (p, &a) in pixels.iter_mut().zip(alpha) {
             if a > 0. {
                 *p = ink.map(|v| v * a);
             }
         }
-    });
+    };
+    let pixels = px.as_chunks_mut::<4>().0;
+    // HD frames are already processed concurrently. Keep a layer on
+    // its producing worker for up to one megapixel of contiguous paint.
+    if optimize && m.a.len() <= 1024 * 1024 {
+        paint((pixels, &m.a));
+    } else {
+        pixels.par_chunks_mut(16384).zip(m.a.par_chunks(16384)).for_each(paint);
+    }
+}
+
+#[test]
+fn small_shadow_matches_parallel_paint() {
+    let mut m = Mask::new(257, 129);
+    for (i, v) in m.a.iter_mut().enumerate() {
+        *v = [-0.0, 0.25, 0.9, 1.0, f32::NAN, -0.5][i % 6];
+    }
+    let mut serial = vec![0.; 4 * m.a.len()];
+    let mut parallel = serial.clone();
+    let ink = [0.125, 0.23, 0.4, 0.55];
+    first_shadow(&mut serial, &m, ink, true);
+    first_shadow(&mut parallel, &m, ink, false);
+    assert_eq!(serial, parallel);
 }
 
 fn invert_xform(m: &Xform) -> Option<Xform> {
@@ -915,14 +941,17 @@ fn raster_masked(
         if sh.size > 0.0 {
             u = std::borrow::Cow::Owned(mask::stroke(&u, sh.size * s, StrokeKind::Outer));
         }
-        let u = mask::offset(&u, shadow_dev.0.round() as i32, shadow_dev.1.round() as i32);
+        static SHADOW_OPT: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FILMCRAFT_DISABLE_SHADOW_OPT").as_deref() != Some(std::ffi::OsStr::new("1")));
+        let (dx, dy) = (shadow_dev.0.round() as i32, shadow_dev.1.round() as i32);
+        let u = shift_shadow(u, dx, dy, *SHADOW_OPT);
         let blur_time = stage_d::timer(stage_d::Field::Blur);
         let u = mask::blur_owned(u, sh.blur * s / 3.);
         drop(blur_time);
         if clip.is_some() && !sh.only {
             under = Some((u, premul_linear(sh.color)));
         } else {
-            first_shadow(&mut px, &u, premul_linear(sh.color));
+            first_shadow(&mut px, &u, premul_linear(sh.color), *SHADOW_OPT);
         }
         if sh.only {
             let opacity = layer_opacity;
@@ -1885,6 +1914,7 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
 }
 #[derive(Clone, Copy)]
 struct GroupPaint {
+    rail_open: u8,
     band: Option<bands::Layout>,
     single_pass: bool,
     sweep: Option<Sweep>,
@@ -1897,7 +1927,13 @@ impl GroupPaint {
         // Color-separated text already builds up coverage across
         // several passes. Only add weight to an isolated outline.
         let single_pass = spread.is_some() && !layers.any(|(i, s)| s.enabled && s.transform.opacity > 0. && effects[i].params.contains_key("fc_pass_shift"));
-        Self { band: None, single_pass, sweep: Sweep::read(effects, t, canvas, m), displaced: spread.is_some_and(|v| v.is_finite() && v > 0.) }
+        Self {
+            rail_open: panel::rail_open(effects, t),
+            band: None,
+            single_pass,
+            sweep: Sweep::read(effects, t, canvas, m),
+            displaced: spread.is_some_and(|v| v.is_finite() && v > 0.),
+        }
     }
 }
 
@@ -1907,7 +1943,7 @@ fn layer_at(
     spec: &LayerSpec,
     m: &Affine,
     (w, h): (usize, usize),
-    GroupPaint { band, sweep, displaced, single_pass }: GroupPaint,
+    GroupPaint { rail_open, band, sweep, displaced, single_pass }: GroupPaint,
     space: Option<&mut spatial::Space>,
 ) -> Option<Arc<LayerRaster>> {
     // Visibility and opacity are already evaluated by the group layout.
@@ -1937,9 +1973,11 @@ fn layer_at(
     {
         return None;
     }
-    let rail = || panel::Panel::rail(effect, t, spec, &masks, w, h);
+    let rail = || panel::Panel::rail(effect, t, spec, &masks, w, h, rail_open);
     let panel = match panel {
-        Some(panel::Panel::Shade(..)) => rail().filter(|v| matches!(v, panel::Panel::ReverseRail(..))).or(panel),
+        Some(panel::Panel::Shade(..)) => rail()
+            .filter(|v| matches!(v, panel::Panel::ReverseRail(..)) || (rail_open > 0 && matches!(v, panel::Panel::Rail(..) | panel::Panel::BackRail(..))))
+            .or(panel),
         _ => panel.or_else(rail),
     };
     if masks.is_empty() && effect.params.contains_key("fc_native_mask") {
