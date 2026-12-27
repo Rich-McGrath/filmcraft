@@ -13,6 +13,8 @@ mod bank;
 #[cfg(not(target_arch = "wasm32"))]
 mod hd;
 #[cfg(not(target_arch = "wasm32"))]
+mod idle;
+#[cfg(not(target_arch = "wasm32"))]
 mod reuse;
 #[cfg(not(target_arch = "wasm32"))]
 mod spool;
@@ -25,6 +27,8 @@ pub(crate) struct Stack {
     views: Vec<wgpu::TextureView>,
     #[cfg(not(target_arch = "wasm32"))]
     producer: Option<hd::Stream>,
+    #[cfg(not(target_arch = "wasm32"))]
+    idle: idle::Idle,
     holds: HoldWindow,
     // Only when every visible input is invariant for the entire cached span.
     still: bool,
@@ -255,6 +259,29 @@ fn fixed_stack(project: &filmcraft_project::Project, q: &filmcraft_project::Sequ
 }
 
 impl Stack {
+    fn warming(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.idle.active()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    // After a stop or timeout do not let another repaint immediately
+    // schedule the very same range that has just been discarded.
+    fn discard(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let idle = idle::Idle::blocked(self.first, self.end, self.epoch);
+        *self = Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            idle,
+            ..Default::default()
+        };
+    }
+
     pub(crate) fn producing(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -417,10 +444,10 @@ impl FilmcraftApp {
             if c.first.is_some_and(|f| f.revision != self.session.render_revision() || c.epoch != self.session.document_epoch)
                 || (!self.playback.playing && c.touched.is_some_and(|t| t.elapsed().as_secs() >= 60))
             {
-                *c = Stack::default();
+                c.discard();
             }
-            if !self.playback.playing && (c.failed || c.producing()) {
-                *c = Stack::default();
+            if !self.playback.playing && (c.failed || (c.producing() && !c.warming())) {
+                c.discard();
             }
             if !self.playback.playing {
                 c.preparing = false;
@@ -450,6 +477,16 @@ impl FilmcraftApp {
         let q = self.session.active_sequence()?;
         let (w, h) = (q.settings.width, q.settings.height);
         let preroll = self.playback.preroll.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        if c.warming() {
+            if !preroll || c.first != Some(key) || c.end != end || c.epoch != self.session.document_epoch {
+                c.discard();
+            } else {
+                c.idle = idle::Idle::default();
+                c.progress = Some(Instant::now());
+                c.preparing = true;
+            }
+        }
         if !c.contains(key) || c.end != end || c.epoch != self.session.document_epoch {
             let budget = option_env!("FILMCRAFT_STACK_CACHE_MIB")?.parse().ok()?;
             if !preroll || budget == 0 || end <= key.frame {
@@ -481,7 +518,7 @@ impl FilmcraftApp {
                 first: Some(key),
                 #[cfg(not(target_arch = "wasm32"))]
                 producer: if (w, h) == (1920, 1080) && !long && !still {
-                    hd::Stream::start(&self.frames, &self.session.project, key, end, &gpu.render_state.device, &gpu.render_state.queue)
+                    hd::Stream::start(&self.frames, &self.session.project, key, end, &gpu.render_state.device, &gpu.render_state.queue, ctx)
                 } else {
                     None
                 },
@@ -515,9 +552,8 @@ impl FilmcraftApp {
         let hd = cfg!(not(target_arch = "wasm32")) && w == 1920 && !c.on_disk();
         let hd_preroll = hd && preroll;
         #[cfg(not(target_arch = "wasm32"))]
-        if !c.views.is_empty()
-            && let Some(producer) = &mut c.producer
-        {
+        if let Some(producer) = &mut c.producer {
+            c.preparing = preroll;
             let total = (end - first.frame) as usize;
             let before = c.views.len();
             if producer.receive(&mut c.views, total).is_err() {
@@ -546,7 +582,7 @@ impl FilmcraftApp {
         if !c.producing() {
             c.reuse_held(preroll, first.frame, end, &self.session.project, q);
         }
-        let feed = if c.producing() { c.views.is_empty() } else { c.should_feed(preroll) };
+        let feed = !c.producing() && c.should_feed(preroll);
         let started = Instant::now();
         let ready_wait = c.waiting_since.take().filter(|_| gpu.last_key == Some(key)).map_or(Duration::ZERO, |t| started.saturating_duration_since(t));
         let mut submitted = 0;
@@ -571,7 +607,6 @@ impl FilmcraftApp {
             // refilled, before submitting the GPU composition.
             let start = next.frame + i64::from(hd_preroll && plan.is_some());
             let (limit, slots, workers, ready) = plan_window(&self.frames, FrameKey { frame: start, ..next }, end, w, hd_preroll);
-            let limit = if c.producing() { first.frame + 1 } else { limit };
             let upcoming = pending_frames(start, limit, slots, workers, ready, |f| {
                 c.request_plan(preroll, first.frame, f, || held_title_frame(&self.session.project, q, f))
             });
@@ -640,9 +675,6 @@ impl FilmcraftApp {
                 }
             }
             submitted += 1;
-            if c.producing() {
-                break;
-            }
             c.reuse_held(hd_preroll, first.frame, end, &self.session.project, q);
             self.playback.trace_stack(c, end - first.frame);
         }
