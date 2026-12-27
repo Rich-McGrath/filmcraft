@@ -1359,12 +1359,23 @@ fn rail_offset([l, y, r, b]: [f32; 4], canvas: (u32, u32), clock: f64) -> f64 {
 // A larger block already has two side faces. Move it only if both
 // adjacent seams can be identified. In the reverse view the contacting
 // corners are at the lower right of the projected faces.
-fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse: bool, height: f64, clock: f64) -> Vec<usize> {
+fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse: bool, height: f64, clock: f64, amount: f64) -> Vec<usize> {
     let mut done = Vec::new();
+    if amount <= 0. {
+        return done;
+    }
     let unit = height as f32;
     for &(i, [l, t, r, b]) in parts {
         let w = r - l;
-        let min = if reverse { 0.035 } else { 0.15 };
+        // A cap entering through the top edge can be smaller than the
+        // near bank's blocks. Require the same pair of adjoining seams.
+        let min = if reverse {
+            0.035
+        } else if t < 0. && l > unit {
+            0.10
+        } else {
+            0.15
+        };
         if !(min..0.36).contains(&(w / unit)) || (w - (b - t)).abs() > 0.08 * w || done.contains(&i) {
             continue;
         }
@@ -1422,8 +1433,8 @@ fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse
         // correction to the whole extrusion, preserving its diagonal.
         let (dx, dy) = if reverse { (-height * 0.112, -height * 0.085) } else { (delta, delta) };
         for id in family {
-            specs[id].transform.position.x += dx;
-            specs[id].transform.position.y += dy;
+            specs[id].transform.position.x += dx * amount;
+            specs[id].transform.position.y += dy * amount;
             done.push(id);
         }
     }
@@ -1749,25 +1760,40 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
     // Determine seam membership in original coordinates so individual
     // cap offsets cannot separate a surface from its attached sides.
     let left: Vec<_> = parts.iter().copied().filter(|(_, rect)| rect[0] < canvas.0 as f32 * 0.5).collect();
-    let aligned = align_connected(&left, specs, alternate, height, clock);
+    let aligned = align_connected(&left, specs, alternate, height, clock, 1.);
     // The reverse view brings the near bank in from the left as the
     // plate opens. Pan all faces together to preserve their shared seams.
     let pan = reverse_entry(height, clock, duration);
+    let join = 1. - reverse_approach(1., clock, duration);
     if alternate {
         let approach = reverse_approach(height, clock, duration);
+        // The far bank can also contain an assembled extrusion. Its
+        // clipped sides may start on the other side of the canvas centre.
+        // Match them by diagonal, excluding the two panning banks and
+        // anything already registered to the near cap. Only a confirmed
+        // assembly takes the reverse inset instead of the isolated beam
+        // extension. Its horizontal motion already comes from the layers.
+        let far: Vec<_> =
+            parts.iter().copied().filter(|&(id, [l, t, r, b])| !aligned.contains(&id) && f64::from(l + r - t - b) * 0.5 >= 0.37 * height).collect();
+        // Blend from the independent entry paths to the assembled
+        // extrusion as the vertical approach completes. Use its own
+        // easing for both the shared inset and the retiring extension.
+        let assembled = align_connected(&far, specs, true, height, clock, join);
         for (id, bounds) in parts {
             // Translate connected surfaces together, including clipped
             // sides whose projected aspect differs from the square cap.
             // Full-canvas paint and the radial backing remain stationary.
             let [l, t, r, b] = bounds.map(f64::from);
-            if approach > 0.
-                && (aligned.contains(&id) || ((0.03..2.5).contains(&((r - l) / height)) && b > t && ((r - l) - (b - t)).abs() < 0.25 * height))
-                && specs[id].appearance.gradient.as_ref().is_none_or(|g| g.radial.is_none())
-            {
-                specs[id].transform.position.y -= approach;
+            let linked = if assembled.contains(&id) { join } else { 0. };
+            if approach > 0. && specs[id].appearance.gradient.as_ref().is_none_or(|g| g.radial.is_none()) {
+                let follows = aligned.contains(&id) || ((0.03..2.5).contains(&((r - l) / height)) && b > t && ((r - l) - (b - t)).abs() < 0.25 * height);
+                specs[id].transform.position.y -= approach * if follows { 1. } else { linked };
             }
             if aligned.contains(&id) {
                 specs[id].transform.position.x -= pan;
+                continue;
+            }
+            if linked == 1. {
                 continue;
             }
             let offset = reverse_bank_offset(bounds, height, pan);
@@ -1783,18 +1809,73 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
                 // Continue along the vertical axis so the end of the beam
                 // crosses the light instead of terminating above it.
                 let end = f64::from(bounds[3]) / height;
-                specs[id].transform.position.y += height * 0.16 * smooth((end - 0.64) / 0.08) * smooth((0.96 - end) / 0.08);
+                specs[id].transform.position.y += height * 0.16 * smooth((end - 0.64) / 0.08) * smooth((0.96 - end) / 0.08) * (1. - linked);
             }
         }
     } else {
+        // A connected block beyond the reach of the isolated cap motion
+        // can straddle the top edge. Include its offscreen cap when
+        // matching the visible sides, without moving independent beams.
+        let far: Vec<_> = parts
+            .iter()
+            .copied()
+            .filter(|&(_, [l, t, r, b])| l >= canvas.0 as f32 * 0.5 && f64::from(l + r - t - b) * 0.5 > f64::from(canvas.0) * 0.5 + 0.34 * height)
+            .collect();
+        let assembled = align_connected(&far, specs, false, height, clock, join);
         for (id, bounds) in parts {
             if !aligned.contains(&id) {
-                let shift = rail_offset(bounds, canvas, clock) + incoming_cap(bounds, canvas, clock, duration);
+                let remaining = if assembled.contains(&id) { 1. - join } else { 1. };
+                let shift = remaining * (rail_offset(bounds, canvas, clock) + incoming_cap(bounds, canvas, clock, duration));
                 specs[id].transform.position.x += shift;
                 specs[id].transform.position.y += shift;
             }
         }
     }
+}
+
+#[test]
+fn clipped_far_cap_keeps_both_beam_faces_on_the_same_diagonal() {
+    let e = filmcraft_project::graphic::new_text_layer("x", filmcraft_geom::Vec2::new(0., 0.), 20.);
+    let s = super::eval_layer(&e, Tick::ZERO, (1600, 900)).unwrap();
+    let original = s.transform.position;
+    let mut layers = vec![s; 4];
+    let parts = vec![(0, [1300., -60., 1410., 50.]), (1, [1410., -60., 1740., 380.]), (2, [1300., 50., 1740., 380.]), (3, [1360., 160., 1400., 200.])];
+    let independent = rail_offset(parts[3].1, (1600, 900), 45.);
+    place_rails(&mut layers, parts, (1600, 900), false, 900., 45., 30.);
+    let delta = bank_offset(900., 45.);
+    assert!(layers[..3].iter().all(|s| s.transform.position.x == original.x + delta && s.transform.position.y == original.y + delta));
+    assert_eq!(layers[3].transform.position.x, original.x + independent);
+    assert_eq!(layers[3].transform.position.y, original.y + independent);
+}
+
+#[test]
+fn far_reverse_bank_shares_the_inset_without_the_near_banks_pan() {
+    let e = filmcraft_project::graphic::new_text_layer("x", filmcraft_geom::Vec2::new(0., 0.), 20.);
+    let s = super::eval_layer(&e, Tick::ZERO, (1600, 900)).unwrap();
+    let original = s.transform.position;
+    let parts = vec![(0, [1310., 450., 1440., 580.]), (1, [760., 0., 1440., 450.]), (2, [760., 0., 1310., 580.]), (3, [1100., 130., 1160., 190.])];
+    let project = |clock, count| {
+        let mut layers = vec![s.clone(); 4];
+        place_rails(&mut layers, parts[..count].to_vec(), (1600, 900), true, 900., clock, 30.);
+        layers
+    };
+    let settled = project(30., 4);
+    assert!(settled[0].transform.position.x < original.x && settled[0].transform.position.y < original.y);
+    assert!(settled[..3].iter().all(|v| v.transform.position == settled[0].transform.position));
+    assert_eq!(settled[3].transform.position, original);
+    let entering = project(10., 4);
+    assert_eq!(entering[0].transform.position, project(10., 2)[0].transform.position);
+    assert_eq!(entering[0].transform.position.x, original.x);
+    let middle = project(12.5, 4);
+    assert!(middle[..3].iter().all(|v| v.transform.position.x == (original.x + settled[0].transform.position.x) * 0.5));
+    assert_eq!(project(15., 4)[0].transform.position, settled[0].transform.position);
+    assert!(entering[0].transform.position.y < settled[0].transform.position.y);
+    // One side alone must preserve the isolated beam's extension. The
+    // cap falls inside the outer diagonal, so its own Y motion is nonzero.
+    let isolated = project(30., 1)[0].transform.position;
+    assert_eq!(isolated.x, original.x);
+    assert!(isolated.y > original.y);
+    assert_eq!(project(30., 2)[0].transform.position, isolated);
 }
 
 // A diagonal extrusion has nearly square projected sides. Select
@@ -2112,7 +2193,7 @@ fn compound_diagonal_moves_with_cap_and_leaves_adjacent_shapes_alone() {
     let original = spec.transform.position;
     let mut layers = vec![spec; 3];
     let parts = [(0, [150., 370., 430., 650.]), (1, [151., 372., 800., 1020.]), (2, [150., 370., 950., 470.])];
-    assert_eq!(align_connected(&parts, &mut layers, false, 900., 50.), [0, 1]);
+    assert_eq!(align_connected(&parts, &mut layers, false, 900., 50., 1.), [0, 1]);
     assert_eq!(layers[0].transform.position, layers[1].transform.position);
     assert_eq!(layers[2].transform.position, original);
 }
@@ -2138,7 +2219,7 @@ fn clipped_reverse_faces_and_duplicate_paints_keep_their_seams() {
         (4, [120., 710., 220., 810.]),
         (5, [30., 150., 120., 810.]),
     ];
-    let moved = align_connected(&parts, &mut layers, true, 900., 50.);
+    let moved = align_connected(&parts, &mut layers, true, 900., 50., 1.);
     assert_eq!(moved.len(), 5);
     assert!(layers[0].transform.position.x < original.x && layers[0].transform.position.y < original.y);
     assert!(layers[..5].iter().all(|s| s.transform.position == layers[0].transform.position));
@@ -2152,9 +2233,9 @@ fn connected_sides_move_only_as_a_complete_set() {
     let mut layers = vec![s; 3];
     let original = layers[0].transform.position;
     let parts = [(0, [100., 300., 300., 500.]), (1, [300., 300., 700., 900.]), (2, [100., 500., 700., 900.])];
-    align_connected(&parts[..2], &mut layers, false, 900., 50.);
+    align_connected(&parts[..2], &mut layers, false, 900., 50., 1.);
     assert!(layers.iter().all(|l| l.transform.position == original));
-    align_connected(&parts, &mut layers, false, 900., 50.);
+    align_connected(&parts, &mut layers, false, 900., 50., 1.);
     assert!(layers[0].transform.position.x > original.x);
     assert!(layers.iter().all(|l| l.transform.position == layers[0].transform.position));
 }

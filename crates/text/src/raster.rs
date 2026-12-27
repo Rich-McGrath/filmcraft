@@ -310,6 +310,17 @@ struct Edge {
 /// Fill `path` into `m`, adding coverage (saturating at 1) — the union of what was there and the
 /// path for disjoint content.
 pub fn fill_into(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
+    scan_into::<SUB>(path, m, dx, dy);
+}
+
+/// Give fitted glyphs and their displaced copies the same finer vertical
+/// coverage at fractional baselines. Split each scan interval in three,
+/// preserving its centre sample and the total weight of the row.
+pub fn fill_fitted_glyph(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
+    scan_into::<{ SUB * 3 }>(path, m, dx, dy);
+}
+
+fn scan_into<const SAMPLES: usize>(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
     let (w, h) = (m.w, m.h);
     if w == 0 || h == 0 {
         return;
@@ -337,7 +348,7 @@ pub fn fill_into(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
     if edges.is_empty() {
         return;
     }
-    if fill_rectangle(&edges, m) {
+    if SAMPLES == SUB && fill_rectangle(&edges, m) {
         return;
     }
     edges.sort_by(|a, b| a.ytop.total_cmp(&b.ytop));
@@ -347,12 +358,12 @@ pub fn fill_into(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
     let mut active: Vec<usize> = Vec::new();
     let mut xs: Vec<(f32, i32)> = Vec::new();
     let mut row = vec![0.0f32; w + 1];
-    let weight = 1.0 / SUB as f32;
+    let weight = 1.0 / SAMPLES as f32;
     for y in ymin..ymax {
         let mut lo = usize::MAX;
         let mut hi = 0usize;
-        for k in 0..SUB {
-            let sy = y as f32 + (k as f32 + 0.5) / SUB as f32;
+        for k in 0..SAMPLES {
+            let sy = y as f32 + (k as f32 + 0.5) / SAMPLES as f32;
             while next < edges.len() && edges[next].ytop <= sy {
                 active.push(next);
                 next += 1;

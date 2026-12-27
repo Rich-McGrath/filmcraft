@@ -376,6 +376,10 @@ impl Transfer {
 
 fn stop_interval<T>(stops: &[(f32, T)], t: f32) -> (&T, &T, f32) {
     let i = stops.partition_point(|(p, _)| *p <= t).clamp(1, stops.len() - 1);
+    stop_pair(stops, i, t)
+}
+
+fn stop_pair<T>(stops: &[(f32, T)], i: usize, t: f32) -> (&T, &T, f32) {
     let (lo, a) = &stops[i - 1];
     let (hi, b) = &stops[i];
     let u = if hi > lo {
@@ -388,21 +392,71 @@ fn stop_interval<T>(stops: &[(f32, T)], t: f32) -> (&T, &T, f32) {
     (a, b, u)
 }
 
-fn path_ramp(g: &filmcraft_project::graphic::VectorGradient) -> impl Fn(f32, f32) -> [f32; 4] + Sync + '_ {
+// Adjacent pixels of a gradient usually share a stop interval. The
+// first and last pairs also cover samples beyond the ends of the ramp.
+// Keep the upper end exclusive to match partition_point at hard stops.
+fn scan_stops<T>(stops: &[(f32, T)], t: f32, right: &mut usize) {
+    if stops.len() > 2 && !((*right == 1 || stops[*right - 1].0 <= t) && (*right + 1 == stops.len() || t < stops[*right].0)) {
+        *right = stops.partition_point(|(p, _)| *p <= t).clamp(1, stops.len() - 1);
+    }
+}
+
+fn path_ramp(g: &filmcraft_project::graphic::VectorGradient) -> impl Fn(f32, f32, &mut [usize; 2]) -> [f32; 4] + Sync + '_ {
     let table = Transfer::shared();
     // Shape gradients interpolate encoded samples (AEP fixture 481).
     // Convert the result before compositing into the linear framebuffer.
     let [dx, dy] = g.axis;
     let inv = 1. / (dx * dx + dy * dy);
-    move |x: f32, y: f32| {
+    let aligned = g.stops.len() == g.alpha_stops.len() && g.stops.iter().zip(&g.alpha_stops).all(|(c, a)| c.0.to_bits() == a.0.to_bits());
+    move |x: f32, y: f32, pair: &mut [usize; 2]| {
         let (x, y) = (x - g.origin[0], y - g.origin[1]);
         let t = if g.radial { ((x * x + y * y) * inv).sqrt() } else { (x * dx + y * dy) * inv };
-        let (a, b, u) = stop_interval(&g.stops, t);
+        scan_stops(&g.stops, t, &mut pair[0]);
+        let (a, b, u) = stop_pair(&g.stops, pair[0], t);
         let at = |j: usize| a[j] * (1. - u) + b[j] * u;
-        let (left, right, f) = stop_interval(&g.alpha_stops, t);
+        let (left, right, f) = if aligned {
+            (&g.alpha_stops[pair[0] - 1].1, &g.alpha_stops[pair[0]].1, u)
+        } else {
+            scan_stops(&g.alpha_stops, t, &mut pair[1]);
+            stop_pair(&g.alpha_stops, pair[1], t)
+        };
         let alpha = (left * (1. - f) + right * f) * g.opacity;
         let color = |j| Transfer::sample(&table.decode, at(j).clamp(0., 1.)) * alpha;
         [color(0), color(1), color(2), alpha]
+    }
+}
+
+#[test]
+fn gradient_scan_matches_independent_stop_searches() {
+    use filmcraft_project::graphic::VectorGradient;
+    let table = Transfer::shared();
+    for radial in [false, true] {
+        for positions in [vec![0., 1.], vec![0., 0.25, 0.25, 1.]] {
+            for alpha in [positions.clone(), vec![0., 0.125, 0.625, 0.875], vec![0., 1.]] {
+                let g = VectorGradient {
+                    origin: [1., 2.],
+                    axis: [8., 0.],
+                    radial,
+                    stops: positions.iter().enumerate().map(|(i, &t)| (t, [0.2 * i as f32, 1. - t, 0.34, 1.])).collect(),
+                    alpha_stops: alpha.iter().enumerate().map(|(i, &t)| (t, 0.25 * i as f32)).collect(),
+                    opacity: 0.83,
+                };
+                let sample = path_ramp(&g);
+                let mut pair = [1; 2];
+                // Cross the hard edge in both directions, then jump over
+                // several intervals as happens between covered pixels.
+                for i in (-1024..1024).chain((-1024..1024).rev()).chain([300, -160, 128, 0, 950]) {
+                    let dx = i as f32 / 64.;
+                    let t = if radial { dx.abs() / 8. } else { dx / 8. };
+                    let (a, b, u) = stop_interval(&g.stops, t);
+                    let (left, right, v) = stop_interval(&g.alpha_stops, t);
+                    let opacity = (left * (1. - v) + right * v) * g.opacity;
+                    let rgb = |j: usize| Transfer::sample(&table.decode, (a[j] * (1. - u) + b[j] * u).clamp(0., 1.)) * opacity;
+                    let expected = [rgb(0), rgb(1), rgb(2), opacity];
+                    assert_eq!(sample(dx + 1., 2., &mut pair).map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
     }
 }
 
@@ -431,20 +485,24 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
     // Gradients do more work per pixel than solid ink.
     paint_rows(px, msk, 64 * 1024, |row, dest, mrow| {
         let py = origin.1 as f32 + row as f32 + 0.5;
+        let mut pair = [1; 2];
         for (col, (p, &cov)) in dest.as_chunks_mut::<4>().0.iter_mut().zip(mrow).enumerate() {
             if cov <= 0.0 {
                 continue;
             }
             let (lx, ly) = apply(inv, origin.0 as f32 + col as f32 + 0.5, py);
-            let t = match grad.radial {
-                Some([x, y, r]) => {
-                    let (dx, dy) = (lx - lb[0] - x, ly - lb[1] - y);
-                    (dx * dx + dy * dy).sqrt() / r
-                }
-                None => ((((lx - cx) * ax + (ly - cy) * ay) / half) + center) * 0.5,
-            }
-            .clamp(0., 1.);
-            let c = path.as_ref().map_or_else(|| ramp(t), |f| f(lx, ly));
+            let c = if let Some(f) = &path {
+                f(lx, ly, &mut pair)
+            } else {
+                let t = match grad.radial {
+                    Some([x, y, r]) => {
+                        let (dx, dy) = (lx - lb[0] - x, ly - lb[1] - y);
+                        (dx * dx + dy * dy).sqrt() / r
+                    }
+                    None => ((((lx - cx) * ax + (ly - cy) * ay) / half) + center) * 0.5,
+                };
+                ramp(t.clamp(0., 1.))
+            };
             let k = 1.0 - c[3] * cov;
             for i in 0..4 {
                 p[i] = c[i] * cov + p[i] * k;
@@ -550,6 +608,19 @@ fn fitted_coverage_retains_solid_and_empty_pixels() {
     assert!(ramp.a[32] > 0.125 && ramp.a[224] < 0.875);
 }
 
+// The base outline and any animated colour runs must use the same
+// coverage grid, even when an opacity selector splits a word into runs.
+fn fill_fitted_outline(path: &filmcraft_text::Path, cover: &mut Mask, mode: GlyphMode, (x, y): (i32, i32)) {
+    if mode == GlyphMode::Normal {
+        fill_into(path, cover, -x as f32, -y as f32);
+        return;
+    }
+    filmcraft_text::raster::fill_fitted_glyph(path, cover, -x as f32, -y as f32);
+    if mode == GlyphMode::SinglePass {
+        fitted_coverage(cover);
+    }
+}
+
 /// Solid fill, one mask per distinct colour when text runs carry their own.
 fn paint_solid(
     px: &mut [f32],
@@ -574,10 +645,7 @@ fn paint_solid(
             for r in runs {
                 path.extend(&render::layout_path_run(layout, m, Some(r)));
             }
-            fill_into(&path, &mut m_run, -origin.0 as f32, -origin.1 as f32);
-            if mode == GlyphMode::SinglePass {
-                fitted_coverage(&mut m_run);
-            }
+            fill_fitted_outline(&path, &mut m_run, mode, origin);
         } else {
             for r in runs {
                 render::draw_run(layout, m, &mut m_run, origin, Some(r));
@@ -794,18 +862,16 @@ fn grid_sampler(
         }
     };
     let (horizontal, vertical) = (line(1), line(0));
-    // Unrotated grids need only one integration per row and column.
-    let strips = (inv[1] == 0. && inv[2] == 0. && size.0.max(size.1) <= 65536).then(|| {
-        let cols = (0..size.0).map(|x| 1. - vertical(apply(&inv, origin.0 as f32 + x as f32 + 0.5, 0.).0)).collect::<Vec<_>>();
-        let rows = (0..size.1).map(|y| 1. - horizontal(apply(&inv, 0., origin.1 as f32 + y as f32 + 0.5).1)).collect::<Vec<_>>();
-        (cols, rows)
-    });
+    // A shear leaves one family of parallel lines axis-aligned. Integrate
+    // that family only once per row or column even when the other moves.
+    let bounded = size.0.max(size.1) <= 65536;
+    let cols = (bounded && inv[2] == 0.).then(|| (0..size.0).map(|x| 1. - vertical(apply(&inv, origin.0 as f32 + x as f32 + 0.5, 0.).0)).collect::<Vec<_>>());
+    let rows = (bounded && inv[1] == 0.).then(|| (0..size.1).map(|y| 1. - horizontal(apply(&inv, 0., origin.1 as f32 + y as f32 + 0.5).1)).collect::<Vec<_>>());
     move |x: usize, y: usize| {
-        if let Some((cols, rows)) = &strips {
-            return 1. - rows[y] * cols[x];
-        }
         let (u, v) = apply(&inv, origin.0 as f32 + x as f32 + 0.5, origin.1 as f32 + y as f32 + 0.5);
-        1. - (1. - horizontal(v)) * (1. - vertical(u))
+        let h = rows.as_ref().map_or_else(|| 1. - horizontal(v), |r| r[y]);
+        let v = cols.as_ref().map_or_else(|| 1. - vertical(u), |c| c[x]);
+        1. - h * v
     }
 }
 
@@ -829,11 +895,22 @@ fn paint_grid<'a>(
         let start = y * w;
         let alpha = &clip.a[start..start + w];
         let coverage = cover(y);
-        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            if alpha[x] > 0. && coverage[x] > 0. {
-                let a = coverage[x] * sample(x, y);
-                if a > 0. {
-                    *p = ink.map(|c| c * a * alpha[x] * opacity.min(1.));
+        // A moving matte may reveal only a small region of a full HD
+        // grid. Test whole spans of exact zeroes before touching pixels.
+        const BLOCK: usize = 32;
+        for (index, pixels) in row.as_chunks_mut::<4>().0.chunks_mut(BLOCK).enumerate() {
+            let left = index * BLOCK;
+            let span = &alpha[left..left + pixels.len()];
+            if span.len() == BLOCK && span.iter().fold(0u32, |bits, a| bits | a.to_bits()) == 0 {
+                continue;
+            }
+            for (offset, p) in pixels.iter_mut().enumerate() {
+                let x = left + offset;
+                if alpha[x] > 0. && coverage[x] > 0. {
+                    let a = coverage[x] * sample(x, y);
+                    if a > 0. {
+                        *p = ink.map(|c| c * a * alpha[x] * opacity.min(1.));
+                    }
                 }
             }
         }
@@ -972,13 +1049,12 @@ fn raster_masked(
     let subpixel = glyph_mode != GlyphMode::Normal && text.as_deref().is_some_and(|l| l.glyphs.len() <= 128 && l.lines.len() == 1);
     let mut cover = if subpixel && let Some(l) = text.as_deref() {
         let path = render::layout_path(l, m);
-        layer_cover(None, Some(&path), m, (x0, y0), (w, h))
+        let mut mask = Mask::new(w, h);
+        fill_fitted_outline(&path, &mut mask, glyph_mode, (x0, y0));
+        mask
     } else {
         layer_cover(text.as_deref(), shape.as_ref(), m, (x0, y0), (w, h))
     };
-    if subpixel && glyph_mode == GlyphMode::SinglePass {
-        fitted_coverage(&mut cover);
-    }
     drop(coverage_time);
     if let Some(grid) = &ap.grid {
         let _grid = stage_d::timer(stage_d::Field::Grid);

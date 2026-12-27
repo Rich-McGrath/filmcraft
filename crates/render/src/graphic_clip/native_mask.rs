@@ -654,6 +654,7 @@ impl Sample {
 fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), mask: &mut Mask, budget: &mut EdgeBudget) -> Option<()> {
     use crate::mask::FlatMask;
     use rayon::prelude::*;
+    let _distance = super::stage_d::timer(super::stage_d::Field::EdgeDistance);
     let (w, h) = (mask.w, mask.h);
     let scale = filmcraft_text::raster::xform_scale(m);
     if !scale.is_finite() || scale <= 0. || scale > 1_000_000. || w > 32768 || h > 32768 {

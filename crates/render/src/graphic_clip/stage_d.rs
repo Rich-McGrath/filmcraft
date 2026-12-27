@@ -33,9 +33,10 @@ pub(super) enum Field {
     RasterKey,
     Area,
     MaskReused,
+    EdgeDistance,
 }
 use Field::*;
-const N: usize = MaskReused as usize + 1;
+const N: usize = EdgeDistance as usize + 1;
 struct Sink {
     file: Mutex<std::fs::File>,
     keys: RandomState,
@@ -48,7 +49,7 @@ static LOG: LazyLock<Option<Sink>> = LazyLock::new(|| {
     }
     p.push(".csv");
     let mut f = std::fs::File::create_new(p).ok()?;
-    writeln!(f,"layer,elapsed_us,miss,mask_us,grid_us,shadow_us,stroke_us,fill_us,finish_us,panel_us,sweep_us,replaced_mask,character,panel_type,mask_count,visible,coverage_us,blur_us,glow_us,radial_us,probe_us,mask_key,shadow_key,raster_key,area,mask_reused,tick,start_us").ok()?;
+    writeln!(f,"layer,elapsed_us,miss,mask_us,grid_us,shadow_us,stroke_us,fill_us,finish_us,panel_us,sweep_us,replaced_mask,character,panel_type,mask_count,visible,coverage_us,blur_us,glow_us,radial_us,probe_us,mask_key,shadow_key,raster_key,area,mask_reused,edge_distance_us,tick,start_us").ok()?;
     Some(Sink { file: Mutex::new(f), keys: RandomState::new(), start: Instant::now() })
 });
 thread_local! {static ROW:Cell<[u64;N]>=const{Cell::new([0;N])};}

@@ -2,6 +2,62 @@ use super::*;
 use filmcraft_project::{Param, ParamValue, graphic_design::CharStyle};
 
 #[test]
+fn fitted_outlines_preserve_area_and_resolve_subscan_baseline_motion() {
+    let dy = 1. / (3 * filmcraft_text::raster::SUB) as f32;
+    let path = filmcraft_text::Path::rect(3., 4. + dy, 5., 6. + dy);
+    let mut precise = Mask::new(4, 5);
+    filmcraft_text::raster::fill_fitted_glyph(&path, &mut precise, -2., -3.);
+    assert!((precise.a.iter().sum::<f32>() - 4.).abs() < 1e-5);
+    assert!((precise.a[5] - (1. - dy)).abs() < 1e-5);
+    assert!((precise.a[13] - dy).abs() < 1e-5);
+    for mode in [GlyphMode::Fitted, GlyphMode::Displaced] {
+        let mut plane = Mask::new(4, 5);
+        fill_fitted_outline(&path, &mut plane, mode, (2, 3));
+        assert_eq!(plane.a, precise.a);
+    }
+    let mut isolated = Mask::new(4, 5);
+    fill_fitted_outline(&path, &mut isolated, GlyphMode::SinglePass, (2, 3));
+    fitted_coverage(&mut precise);
+    assert_eq!(isolated.a, precise.a);
+    let mut ordinary = Mask::new(4, 5);
+    fill_fitted_outline(&path, &mut ordinary, GlyphMode::Normal, (2, 3));
+    assert_eq!(ordinary.a[13], 0.);
+}
+
+#[test]
+fn horizontal_displacement_preserves_the_fitted_baseline() {
+    let path = filmcraft_text::Path::rect(1.25, 1.08, 3.75, 3.08);
+    let mut main = Mask::new(6, 5);
+    let mut shifted = Mask::new(6, 5);
+    fill_fitted_outline(&path, &mut main, GlyphMode::Fitted, (0, 0));
+    fill_fitted_outline(&path, &mut shifted, GlyphMode::Displaced, (-1, 0));
+    filter_displaced_plane::<1>(&mut shifted.a, 6, 5);
+    for (a, b) in main.a.chunks_exact(6).zip(shifted.a.chunks_exact(6)) {
+        assert!((a.iter().sum::<f32>() - b.iter().sum::<f32>()).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn isolated_run_fade_changes_opacity_without_moving_or_recoloring_the_outline() {
+    let (_, mut spec) = selector("H", 0., 100., 100.);
+    let paint = [0.4, 0.75, 0.9, 1.];
+    spec.appearance.fill = Some(paint);
+    let render = |s: &LayerSpec| {
+        let m = &[1., 0., 0., 1., 200., 200.25];
+        raster_masked(s, m, 400, 400, (&[], m), None, GlyphMode::SinglePass).unwrap()
+    };
+    let full = render(&spec);
+    let LayerContent::Text(text) = &mut spec.content else { unreachable!() };
+    text.runs.push((0..1, CharStyle { fill: Some([paint[0], paint[1], paint[2], 0.5]), ..Default::default() }));
+    let faded = render(&spec);
+    assert_eq!((full.x, full.y, full.img.w, full.img.h), (faded.x, faded.y, faded.img.w, faded.img.h));
+    assert!(full.img.px.iter().any(|v| *v > 0.));
+    for (a, b) in full.img.px.iter().zip(&faded.img.px) {
+        assert!((a * 0.5 - b).abs() < 1e-5);
+    }
+}
+
+#[test]
 fn displaced_filter_preserves_premultiplied_color_and_coverage() {
     let mut image = Image::new(5, 5);
     let center = 12 * 4;
