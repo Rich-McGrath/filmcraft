@@ -397,6 +397,55 @@ pub fn fill_into(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
     }
 }
 
+fn covered_samples(y: usize, top: f32, bottom: f32) -> usize {
+    (0..SUB)
+        .filter(|&k| {
+            let sy = y as f32 + (k as f32 + 0.5) / SUB as f32;
+            sy >= top && sy < bottom
+        })
+        .count()
+}
+
+/// Read-only coverage of an axis-aligned solid, with one span per
+/// subpixel count instead of a full plane. Other paths require fill_into.
+pub struct RectangleRows {
+    counts: Vec<usize>,
+    spans: [Vec<f32>; SUB + 1],
+}
+
+impl RectangleRows {
+    pub fn new(path: &Path, w: usize, h: usize, dx: f32, dy: f32) -> Option<Self> {
+        let [points] = path.contours.as_slice() else { return None };
+        let &[(l, t), (r, u), (s, b), (q, v)] = points.as_slice() else { return None };
+        if t != u || r != s || b != v || l != q || w == 0 || w > 65536 || h > 65536 {
+            return None;
+        }
+        let (l, r, t, b) = (l + dx, r + dx, t + dy, b + dy);
+        if ![l, r, t, b].into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let mut spans: [Vec<f32>; SUB + 1] = Default::default();
+        let counts = (0..h)
+            .map(|y| {
+                let n = covered_samples(y, t.min(b), t.max(b));
+                if spans[n].is_empty() {
+                    spans[n].resize(w, 0.);
+                    for _ in 0..n {
+                        add_span(&mut spans[n], l.min(r), l.max(r), 1. / SUB as f32, w);
+                    }
+                    spans[n].iter_mut().for_each(|x| *x = x.min(1.));
+                }
+                n
+            })
+            .collect();
+        Some(Self { counts, spans })
+    }
+
+    pub fn row(&self, y: usize) -> &[f32] {
+        &self.spans[self.counts[y]]
+    }
+}
+
 // A rectangular solid uses the same coverage span on each interior
 // scanline. Preserve the five subpixel additions at fractional boundaries.
 fn fill_rectangle(edges: &[Edge], m: &mut Mask) -> bool {
@@ -410,12 +459,7 @@ fn fill_rectangle(edges: &[Edge], m: &mut Mask) -> bool {
     let mut row = vec![0.; w + 1];
     let mut last = 0;
     for y in (a.ytop.floor() as usize)..(a.ybot.ceil() as usize).min(m.h) {
-        let n = (0..SUB)
-            .filter(|&k| {
-                let sy = y as f32 + (k as f32 + 0.5) / SUB as f32;
-                sy >= a.ytop && sy < a.ybot
-            })
-            .count();
+        let n = covered_samples(y, a.ytop, a.ybot);
         if n == 0 {
             continue;
         }
@@ -459,6 +503,18 @@ fn add_span(row: &mut [f32], x0: f32, x1: f32, weight: f32, w: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangle_rows_match_clipped_fractional_and_reversed_solids() {
+        for p in [Path::rect(-3., -2., 80., 90.), Path::rect(12.34, 10.77, 1.06, 0.89), Path::rect(3.1, 1.8, 3.3, 2.01), Path::rect(13., -4., 3., -1.)] {
+            let full = fill(&p, 14, 13, -0.125, 0.25);
+            let rows = RectangleRows::new(&p, 14, 13, -0.125, 0.25).unwrap();
+            for (y, row) in full.a.chunks(14).enumerate() {
+                assert_eq!(row, rows.row(y));
+            }
+        }
+        assert!(RectangleRows::new(&Path::polygon(&[(1., 0.), (5., 0.), (6., 4.), (2., 4.)]), 9, 9, 0., 0.).is_none());
+    }
 
     #[test]
     fn repeated_rectangle_span_matches_split_edges() {

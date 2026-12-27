@@ -12,6 +12,8 @@ pub(super) fn old_carrier(e: &EffectInstance, s: &LayerSpec) -> bool {
 pub(super) struct Layout {
     pub size: (f32, f32),
     pub refit: bool,
+    pub side: f32,
+    pub ink: [f64; 4],
 }
 
 pub(super) fn layout(effects: &[EffectInstance], layers: &[(usize, LayerSpec)]) -> Option<Layout> {
@@ -51,8 +53,8 @@ pub(super) fn layout(effects: &[EffectInstance], layers: &[(usize, LayerSpec)]) 
     // Aligned outer passes already carry chromatic fringes and compound
     // opacity. Keep them in place until row fitting moves their intercepts.
     let span = bounds[3] - bounds[1];
-    let extent = if refit { (span + 1.5 * side).max(width * 0.5) } else { span + 2. * side };
-    Some(Layout { size: ((width + 2. * side) as f32, extent as f32), refit })
+    let extent = if refit { (span + 2. * side).max(width * 0.5) } else { span + 2. * side };
+    Some(Layout { size: ((width + 2. * side) as f32, extent as f32), refit, side: side as f32, ink: bounds })
 }
 
 // A pass may have several projections (inside the text block and

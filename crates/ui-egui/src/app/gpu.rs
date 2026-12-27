@@ -98,6 +98,7 @@ impl FilmcraftApp {
         };
         g.texture = Some(id);
         g.last_key = Some(key);
+        g.stack.bound_preroll = None;
         g.size = size;
         Some((id, size))
     }

@@ -30,6 +30,7 @@ mod native_glow;
 mod radial;
 use radial::{Lighting, Radial};
 mod bands;
+mod diagonal;
 mod mask_reuse;
 mod native_mask;
 mod nested;
@@ -219,12 +220,32 @@ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
-/// Over-composite `c` (premultiplied) through `m` into `px` (premultiplied RGBA, same size).
-fn over_mask(px: &mut [f32], m: &Mask, c: [f32; 4]) {
-    if c[3] <= 0.0 || m.w == 0 {
+// Many frames can be in progress at once. Avoid sending each small
+// fill to the shared pool and waiting for it before the next layer.
+// For larger fills split at row boundaries, keeping the same pixel math.
+fn paint_rows(px: &mut [f32], mask: &Mask, local_pixels: usize, paint: impl Fn(usize, &mut [f32], &[f32]) + Sync) {
+    static LEGACY: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FILMCRAFT_LEGACY_PAINT_ROWS").as_deref() == Some(std::ffi::OsStr::new("1")));
+    let w = mask.w;
+    if w == 0 {
         return;
     }
-    px.par_chunks_mut(4 * m.w).zip(m.a.par_chunks(m.w)).for_each(|(row, mrow)| {
+    if !*LEGACY && mask.a.len() <= local_pixels {
+        for (y, (row, coverage)) in px.chunks_mut(4 * w).zip(mask.a.chunks(w)).enumerate() {
+            paint(y, row, coverage);
+        }
+    } else {
+        let rows = if *LEGACY { 1 } else { 16384_usize.div_ceil(w) };
+        px.par_chunks_mut(4 * w).zip(mask.a.par_chunks(w)).with_min_len(rows).enumerate().for_each(|(y, (row, coverage))| paint(y, row, coverage));
+    }
+}
+
+/// Over-composite `c` (premultiplied) through `m` into `px` (premultiplied RGBA, same size).
+fn over_mask(px: &mut [f32], m: &Mask, c: [f32; 4]) {
+    if c[3] <= 0.0 {
+        return;
+    }
+    paint_rows(px, m, 256 * 1024, |_, row, mrow| {
         for (p, &a) in row.as_chunks_mut::<4>().0.iter_mut().zip(mrow) {
             if a > 0.0 {
                 let k = 1.0 - c[3] * a;
@@ -396,7 +417,6 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
     let (ax, ay) = (cos, sin);
     let corners = [(lb[0], lb[1]), (lb[2], lb[1]), (lb[0], lb[3]), (lb[2], lb[3])];
     let half = corners.iter().map(|(x, y)| ((x - cx) * ax + (y - cy) * ay).abs()).fold(1e-3_f32, f32::max);
-    let w = msk.w;
     let linear = linear_ramp(grad.start, grad.end);
     let table = grad.encoded.then(Transfer::shared);
     let ramp = |t: f32| {
@@ -408,9 +428,9 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
     };
     let path = grad.vector.as_ref().filter(|g| g.stops.len() >= 2 && g.alpha_stops.len() >= 2).map(path_ramp);
     let center = 1.0 - grad.offset / 50.0;
-    px.par_chunks_mut(4 * w).enumerate().for_each(|(row, dest)| {
+    // Gradients do more work per pixel than solid ink.
+    paint_rows(px, msk, 64 * 1024, |row, dest, mrow| {
         let py = origin.1 as f32 + row as f32 + 0.5;
-        let mrow = &msk.a[row * w..(row + 1) * w];
         for (col, (p, &cov)) in dest.as_chunks_mut::<4>().0.iter_mut().zip(mrow).enumerate() {
             if cov <= 0.0 {
                 continue;
@@ -431,6 +451,38 @@ fn over_linear_gradient(px: &mut [f32], msk: &Mask, grad: &LinearGradient, lb: [
             }
         }
     });
+}
+
+#[test]
+fn local_fills_match_parallel_rows_over_partial_coverage() {
+    let mut mask = Mask::new(513, 519);
+    for (i, c) in mask.a.iter_mut().enumerate() {
+        *c = [0., 1., 0.17, 0.65, 0.95][i % 5];
+    }
+    let grad = LinearGradient {
+        start: [0.9, 0.1, 0.3, 0.4],
+        end: [0.2, 0.7, 0.4, 0.9],
+        angle: 46.,
+        offset: 22.,
+        radial: Some([200., 180., 260.]),
+        encoded: true,
+        vector: None,
+    };
+    let paint = |m: &Mask, top: i32| {
+        let mut px = vec![0.125; 4 * m.a.len()];
+        over_mask(&mut px, m, [0.3, 0.2, 0.1, 0.75]);
+        over_linear_gradient(&mut px, m, &grad, [0., 0., 500., 500.], &[1., 0.2, -0.1, 1., 3., 6.], (-17, top));
+        px
+    };
+    let full = paint(&mask, 0);
+    for y in [0, 173, 470] {
+        let mut strip = Mask::new(mask.w, 49);
+        let range = y * mask.w..(y + strip.h) * mask.w;
+        strip.a.copy_from_slice(&mask.a[range.clone()]);
+        let local = paint(&strip, y as i32);
+        assert!(local.iter().any(|v| *v > 0.125));
+        assert!(local == full[4 * range.start..4 * range.end]);
+    }
 }
 
 /// The style runs that own at least one glyph or decoration (run 0, the base style, always counts).
@@ -750,9 +802,15 @@ fn grid_sampler(
 // A solid clipped grid does not need an intermediate line mask. Skip
 // fully masked pixels and keep the same rounding order as over_mask,
 // native_mask::finish and the final opacity pass.
-fn paint_grid(cover: &Mask, clip: &Mask, color: [f32; 4], opacity: f32, sample: impl Fn(usize, usize) -> f32 + Sync) -> Vec<f32> {
-    let w = cover.w;
-    let mut out = vec![0.; cover.a.len() * 4];
+fn paint_grid<'a>(
+    cover: impl Fn(usize) -> &'a [f32] + Sync,
+    clip: &Mask,
+    color: [f32; 4],
+    opacity: f32,
+    sample: impl Fn(usize, usize) -> f32 + Sync,
+) -> Vec<f32> {
+    let w = clip.w;
+    let mut out = vec![0.; clip.a.len() * 4];
     let ink = premul_linear(color);
     if w == 0 || ink[3] <= 0. {
         return out;
@@ -760,7 +818,7 @@ fn paint_grid(cover: &Mask, clip: &Mask, color: [f32; 4], opacity: f32, sample: 
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         let start = y * w;
         let alpha = &clip.a[start..start + w];
-        let coverage = &cover.a[start..start + w];
+        let coverage = cover(y);
         for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if alpha[x] > 0. && coverage[x] > 0. {
                 let a = coverage[x] * sample(x, y);
@@ -881,6 +939,22 @@ fn raster_masked(
     stage_d::record(stage_d::Field::Area, (w * h) as u64);
     let clip = if masks.is_empty() || grid_pass.is_some() { None } else { Some(mask_reuse::compute(masks, mask_matrix, window)?) };
     let coverage_time = stage_d::timer(stage_d::Field::Coverage);
+    if let Some((grid, color)) = grid_pass {
+        // Large clipped grids often span the entire monitor. Share identical
+        // coverage rows, retaining normal path rasterization for tilted art.
+        let rows = filmcraft_text::raster::RectangleRows::new(shape.as_ref()?, w, h, -(x0 as f32), -(y0 as f32));
+        let plane = rows.is_none().then(|| layer_cover(None, shape.as_ref(), m, (x0, y0), (w, h)));
+        let cover = |y| match &rows {
+            Some(rows) => rows.row(y),
+            None => &plane.as_ref().unwrap().a[y * w..(y + 1) * w],
+        };
+        drop(coverage_time);
+        let alpha = mask_reuse::grid(masks, mask_matrix, window)?;
+        let _grid = stage_d::timer(stage_d::Field::Grid);
+        let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
+        let px = paint_grid(cover, &alpha, color, layer_opacity, sample);
+        return Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
+    }
     let mut under = None;
     // Fitted animated rows use their outline centers for reflow. The
     // ordinary glyph cache snaps baselines to whole pixels, which loses
@@ -896,13 +970,6 @@ fn raster_masked(
         fitted_coverage(&mut cover);
     }
     drop(coverage_time);
-    if let Some((grid, color)) = grid_pass {
-        let alpha = mask_reuse::grid(masks, mask_matrix, window)?;
-        let _grid = stage_d::timer(stage_d::Field::Grid);
-        let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
-        let px = paint_grid(&cover, &alpha, color, layer_opacity, sample);
-        return Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
-    }
     if let Some(grid) = &ap.grid {
         let _grid = stage_d::timer(stage_d::Field::Grid);
         let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
@@ -1541,7 +1608,13 @@ fn paint_rasters(
         .collect();
     let _nested = stage_d::span(-3, t.0);
     passes.apply(&mut rasters, w, h);
-    nested::compose(rasters, w, h)
+    let result = nested::compose(rasters, w, h);
+    if let Some(layout) = layout
+        && let Some(raster) = diagonal::project(effects, layers, t, layout, m, (w, h), &result)
+    {
+        return vec![raster];
+    }
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -1963,12 +2036,12 @@ fn layer_at(
     } else {
         native_mask::at_skipping(effect, t, spec, space.as_ref().map_or(&[], |s| s.skip.as_slice()))?
     };
-    if let Some(bands::Layout { size: (width, height), refit }) = band
+    if let Some(bands::Layout { size: (width, height), refit, side, .. }) = band
         && !native_mask::fit_band(
             &mut masks,
             width / spec.transform.scale.x.abs() as f32,
             height / spec.transform.scale.y.abs() as f32,
-            refit && !passes::legacy(),
+            (refit && !passes::legacy()).then_some(side / spec.transform.scale.x.abs() as f32),
         )
     {
         return None;

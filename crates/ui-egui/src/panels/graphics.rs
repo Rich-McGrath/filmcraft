@@ -97,13 +97,19 @@ pub fn is_graphic_clip(app: &FilmcraftApp, c: ClipId) -> bool {
     app.session.active_sequence().is_some_and(|q| filmcraft_engine::graphics::is_graphic(&app.session, q, c))
 }
 
+// Selection tests, overlays and hit testing only need the id. A full clip
+// snapshot would also copy every animated layer's parameter and keyframe.
+fn selected_graphic_id(app: &FilmcraftApp) -> Option<ClipId> {
+    app.session.state.selection.iter().copied().find(|c| is_graphic_clip(app, *c))
+}
+
 /// The selected graphic clip, if any.
 pub fn selected_graphic(app: &FilmcraftApp) -> Option<(ClipId, TrackItem)> {
-    let q = app.session.active_sequence()?;
-    app.session.state.selection.iter().copied().find(|c| is_graphic_clip(app, *c)).and_then(|c| q.find_item(c).map(|(_, it)| (c, it.clone())))
+    let id = selected_graphic_id(app)?;
+    app.session.active_sequence()?.find_item(id).map(|(_, it)| (id, it.clone()))
 }
 
 /// Whether the Properties panel should show the graphic editor.
 pub fn graphic_selected(app: &FilmcraftApp) -> bool {
-    selected_graphic(app).is_some()
+    selected_graphic_id(app).is_some()
 }

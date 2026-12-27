@@ -28,15 +28,45 @@ impl Sweep {
     }
 
     pub(in crate::graphic_clip) fn paint(self, r: &mut LayerRaster) {
+        self.paint_rows(r, true);
+    }
+
+    fn paint_rows(self, r: &mut LayerRaster, reuse: bool) {
         let m = self.inverse.map(f32::from_bits);
         let edge = f32::from(self.edge) / 2048.;
         let gain = f32::from(self.light) / 100.;
         let (w, h) = (self.canvas.0 as f32, self.canvas.1 as f32);
+        if r.img.w == 0 {
+            return;
+        }
+        let aligned = reuse && m[1] == 0. && m[2] == 0. && r.img.w <= 65536;
+        let mut strip = None;
         for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
             let y = r.y as f32 + j as f32 + 0.5;
             let start = apply(&m, r.x as f32 + 0.5, y);
             let end = apply(&m, (r.x as f32 + r.img.w as f32) - 0.5, y);
             if start.1.max(end.1) < h * (edge - 0.16) || start.0.max(end.0) < 0.4 * w {
+                continue;
+            }
+            // A straight sweep has constant height across each row and
+            // the same clipped columns on every row. Keep the original
+            // sample positions, including for reversed and scaled views.
+            if aligned {
+                let dy = start.1 / h - edge;
+                if dy < -0.16 || start.1 > h {
+                    continue;
+                }
+                let (first, weights) = strip.get_or_insert_with(|| {
+                    let at = |i: usize| apply(&m, r.x as f32 + i as f32 + 0.5, y).0 / w;
+                    let first = (0..r.img.w).find(|&i| (0.4..=1.).contains(&at(i))).unwrap_or(r.img.w);
+                    let weights = (first..r.img.w).map(at).take_while(|u| (0.4..=1.).contains(u)).map(|u| falloff(u, gain)).collect::<Vec<_>>();
+                    (first, weights)
+                });
+                for (p, &fade) in row.as_chunks_mut::<4>().0[*first..].iter_mut().zip(weights.iter()) {
+                    if p[3] > 0. {
+                        shade(p, dy, fade);
+                    }
+                }
                 continue;
             }
             for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -58,12 +88,19 @@ impl Sweep {
 // The angled faces catch a bright rim. Above it lies a narrow shadow.
 // Retain the swatch hue and the original premultiplied coverage.
 fn graze(p: &mut [f32; 4], u: f32, dy: f32, gain: f32) {
+    shade(p, dy, falloff(u, gain));
+}
+
+fn falloff(u: f32, gain: f32) -> f32 {
+    let side = ((u - 0.4) * 2.4).clamp(0., 1.);
+    side * side * (3. - 2. * side) * gain
+}
+
+fn shade(p: &mut [f32; 4], dy: f32, fade: f32) {
     let a = p[3];
     if a <= 0. {
         return;
     }
-    let side = ((u - 0.4) * 2.4).clamp(0., 1.);
-    let fade = side * side * (3. - 2. * side) * gain;
     let lit = ((dy + 0.002) * 250.).clamp(0., 1.);
     // Shadow the backing but preserve highlights on broad pale faces.
     // A compact penumbra avoids a dark stripe across the entire bevel.
@@ -79,6 +116,26 @@ fn graze(p: &mut [f32; 4], u: f32, dy: f32, gain: f32) {
     let tint = [0.02 * cool + 0.43 * warm + 0.25 * accent, 0.24 * cool + 0.44 * warm, 0.56 * cool + 0.45 * warm];
     for (v, reflection) in p[..3].iter_mut().zip(tint) {
         *v = (*v * shadow + a * reflection * bounce).min(a);
+    }
+}
+
+#[test]
+fn axis_aligned_sweep_matches_transformed_samples_bitwise() {
+    use super::super::{Blend, Image};
+    let mut img = Image::new(221, 90);
+    for (i, p) in img.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *p = [[0.; 4], [0.35, 0.11, 0.02, 0.4], [0.03, 0.1, 0.5, 0.8]][i % 3];
+    }
+    for m in [[1_f32, 0., 0., 1., 0., 0.], [-0.7, 0., 0., 0.9, 141.25, 3.], [1.2, 0., 0., -1., -8., 80.]] {
+        let sweep = Sweep { inverse: m.map(f32::to_bits), canvas: (184, 72), edge: 1731, light: 119 };
+        let paint = |reuse| {
+            let mut r = LayerRaster { x: -9, y: -2, img: img.clone(), blend: Blend::Normal, encoded_over: false };
+            sweep.paint_rows(&mut r, reuse);
+            r.img
+        };
+        let expected = paint(false);
+        assert_ne!(expected, img);
+        assert!(expected.px.iter().zip(paint(true).px).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }
 

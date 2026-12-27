@@ -163,13 +163,23 @@ pub fn f32_to_f16(v: f32) -> u16 {
         let round = (m >> 12) & 1;
         return sign | (((m >> 13) + round) as u16);
     }
-    let m = mant >> 13;
-    let round_bits = mant & 0x1fff;
-    let mut h = (sign as u32) | ((e as u32) << 10) | m;
-    if round_bits > 0x1000 || (round_bits == 0x1000 && (m & 1) == 1) {
-        h += 1;
+    // A round-to-even bias keeps ordinary texels branch-free, including
+    // a carry through the mantissa into the next exponent.
+    let rounded = (mant + 0xfff + ((mant >> 13) & 1)) >> 13;
+    sign | (((e as u16) << 10) + rounded as u16)
+}
+
+#[test]
+fn upload_rounding_preserves_ties_and_exponent_carries() {
+    for h in 0x400u16..0x7c00 {
+        let start = f16_to_f32(h).to_bits();
+        for sign in [0u16, 0x8000] {
+            for (extra, expected) in [(0, h), (4095, h), (4096, h + (h & 1)), (4097, h + 1), (8191, h + 1)] {
+                let v = f32::from_bits((start + extra) | ((sign as u32) << 16));
+                assert_eq!(f32_to_f16(v), expected | sign);
+            }
+        }
     }
-    h as u16
 }
 
 /// IEEE half → f32 (the inverse of [`f32_to_f16`]), for reading `Rgba16Float` textures back.
@@ -922,6 +932,18 @@ impl GpuCompositor {
     /// result is identical; only the upload work on this thread differs).
     pub fn composite_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> (wgpu::TextureView, (u32, u32)) {
         self.render_plan(plan, prep, true, true)
+    }
+
+    /// Resolve a preview into a fresh texture that later composites will leave intact.
+    /// The returned view keeps the texture alive. The ordinary preview and
+    /// [`read_output`](Self::read_output) keep their previous picture.
+    pub fn composite_prepared_owned(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> (wgpu::TextureView, (u32, u32)) {
+        // The monitor may still be sampling the reusable target while we
+        // build a stack. Resolve directly into each stack entry, without a copy.
+        let ordinary = self.output.take();
+        let picture = self.composite_prepared(plan, prep);
+        self.output = ordinary;
+        picture
     }
 
     fn render_plan(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>, clear: bool, resolve: bool) -> (wgpu::TextureView, (u32, u32)) {

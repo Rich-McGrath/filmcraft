@@ -116,7 +116,11 @@ fn prepare_picture(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, mv
     // while playing, which way: frames on the other side of the playhead are not due yet
     let dir = playing.then(|| play_direction(speed));
     let stacked = if playing && which == Which::Program && use_gpu { app.prepare_stack(ctx, key, rate.frame_at(duration)) } else { None };
-    if playing && stacked.is_none() {
+    // A cold start can still be waiting for the foreground plan. The HD
+    // producer owns its following frames and the decision to end preroll.
+    let preparing_hd =
+        which == Which::Program && use_gpu && app.playback.preroll.is_some() && app.gpu.as_ref().is_some_and(|g| g.stack.producing() && g.stack.contains(key));
+    if playing && stacked.is_none() && !preparing_hd {
         if which == Which::Program
             && let Some(trace) = &mut app.playback.startup
         {

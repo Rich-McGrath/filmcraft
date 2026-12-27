@@ -178,9 +178,51 @@ fn tracks(json: &str) -> Option<std::sync::Arc<Vec<Track>>> {
     c.push_back((json.to_owned(), data.clone()));
     Some(data)
 }
-// Measure the displacement of the longest animated inner plate relative
-// to its parked endpoint. Mirrored tracks have opposite travel directions.
-pub(super) fn plate_offset(layer: &EffectInstance, t: Tick) -> Option<f64> {
+
+#[derive(Clone, Copy)]
+pub(super) enum PlateMotion {
+    // Remaining fraction of a full crossing between opposite corners.
+    Crossing(f64),
+    // Displacement of a single plate relative to its parked endpoint.
+    Inset(f64),
+}
+
+// A pair of opposed wipes can carry the same motion in two scales. When
+// the projected edge is unavailable the reader can retain a full-width
+// rectangle instead. Read the closing plate before the handoff and the
+// opening plate afterwards. Require evidence that their widths really
+// are complementary at the handoff. This also works in reverse on exit.
+fn crossing(plates: &[Track], t: Tick) -> Option<f64> {
+    let [a, b] = plates else { return None };
+    for plate in plates {
+        if plate.mode != Mode::Subtract || plate.inverted || plate.keys.first()?.vertices.len() != 4 {
+            return None;
+        }
+    }
+    let width = |v: &[[f32; 6]]| {
+        let (l, r) = v.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), p| (l.min(p[0]), r.max(p[0])));
+        r - l
+    };
+    let at = |plate: &Track, tick| plate.sample(tick).map(|s| width(&s.vertices));
+    let start = a.keys.first()?.tick.max(b.keys.first()?.tick);
+    let end = a.keys.last()?.tick.min(b.keys.last()?.tick);
+    let middle = start.midpoint(end);
+    let (x, y) = (at(a, middle)?, at(b, middle)?);
+    let (opening, closing, full, base) = if x > y { (a, b, x, y) } else { (b, a, y, x) };
+    if start >= end || base < 1. || full <= 2. * base || [a, b].iter().any(|p| at(p, start).is_none_or(|w| (w / base - 1.).abs() > 0.001)) {
+        return None;
+    }
+    let handoff = opening.keys.iter().find(|k| k.tick >= start && k.tick <= middle && width(&k.vertices) >= full * 0.5)?;
+    let sum = width(&handoff.vertices) / full + at(closing, handoff.tick)? / base;
+    if (sum - 1.).abs() > 0.001 {
+        return None;
+    }
+    let fraction = at(opening, t.0)? / full;
+    let remaining = if fraction >= 0.5 { 1. - fraction } else { at(closing, t.0)? / base };
+    (0.0..=1.).contains(&remaining).then_some(f64::from(remaining))
+}
+
+pub(super) fn plate_offset(layer: &EffectInstance, t: Tick) -> Option<PlateMotion> {
     if !layer.params.contains_key("fc_cutout_band") || layer.params.get("fc_rebased_strips")?.value_at(t) != ParamValue::Bool(true) {
         return None;
     }
@@ -190,7 +232,13 @@ pub(super) fn plate_offset(layer: &EffectInstance, t: Tick) -> Option<f64> {
         return None;
     }
     let data = tracks(json)?;
-    let track = data.get(1..=n as usize)?.iter().max_by_key(|v| v.keys.len())?;
+    let plates = data.get(1..=n as usize)?;
+
+    if let Some(travel) = crossing(plates, t) {
+        return Some(PlateMotion::Crossing(travel));
+    }
+    // Unpaired plates keep their previous bounded inset.
+    let track = plates.iter().max_by_key(|v| v.keys.len())?;
     let center = |vertices: &[[f32; 6]]| {
         let (l, r) = vertices.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), v| (l.min(v[0]), r.max(v[0])));
         (l + r) * 0.5
@@ -204,7 +252,36 @@ pub(super) fn plate_offset(layer: &EffectInstance, t: Tick) -> Option<f64> {
     let middle = track.keys.first()?.tick.midpoint(track.keys.last()?.tick);
     let rest = center(&track.sample(middle)?.vertices);
     let now = center(&track.sample(t.0)?.vertices);
-    Some(f64::from(((now - rest) / (hi - lo)).abs().min(0.5)))
+    Some(PlateMotion::Inset(f64::from(((now - rest) / (hi - lo)).abs().min(0.5))))
+}
+
+#[test]
+fn complementary_wipes_ignore_the_stored_rectangle_and_reverse_on_exit() {
+    let track = |widths: [f32; 7], sign: f32| Track {
+        mode: Mode::Subtract,
+        inverted: false,
+        keys: widths
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| Key {
+                tick: i as i64 * 20,
+                vertices: [[0., 0.], [sign * w, 0.], [sign * w, 8.], [0., 8.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]).to_vec(),
+                opacity: 1.,
+                feather: 0.,
+                expansion: 0.,
+            })
+            .collect(),
+    };
+    let mut pair = [track([16., 12., 8., 16., 8., 12., 16.], -1.), track([16., 16., 32., 64., 32., 16., 16.], 1.)];
+    let start = crossing(&pair, Tick(0)).unwrap();
+    let early = crossing(&pair, Tick(20)).unwrap();
+    let late = crossing(&pair, Tick(50)).unwrap();
+    assert!(start > early && early > 0.5 && late < 0.5 && late > crossing(&pair, Tick(60)).unwrap());
+    pair.reverse();
+    assert_eq!(crossing(&pair, Tick(100)), Some(early));
+    assert_eq!(crossing(&pair, Tick(70)), Some(late));
+    pair[1].keys[2].vertices = pair[1].keys[0].vertices.clone();
+    assert!(crossing(&pair, Tick(20)).is_none());
 }
 
 pub(super) fn at(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec) -> Option<Vec<Sample>> {
@@ -253,10 +330,92 @@ pub(super) fn at_skipping(layer: &EffectInstance, t: Tick, spec: &super::LayerSp
     Some(samples)
 }
 
+// Reconstruct the short displacement around the two opposed cutouts.
+// Require two matching side pulses with a reversed order on the way out.
+// The middle stroke is independent and must never trigger the slide.
+pub(super) fn slide(layer: &EffectInstance, t: Tick) -> Option<(f64, f64)> {
+    if !layer.params.contains_key("fc_cutout_band") || layer.params.get("fc_rebased_strips")?.value_at(t) != ParamValue::Bool(true) {
+        return None;
+    }
+    let ParamValue::Text(json) = &layer.params.get("fc_native_mask")?.value else { return None };
+    let ParamValue::Choice(n @ 1..=15) = layer.params.get("fc_inner_subtractors")?.value else { return None };
+    if json.len() > 1 << 20 {
+        return None;
+    }
+    let all = tracks(json)?;
+    let [base, rest @ ..] = all.as_slice() else { return None };
+    let outer = rest.get(n as usize..)?;
+    if outer.len() != 3 || base.keys.len() != 1 {
+        return None;
+    }
+    let (l, top, r, b) = base.sample(t.0)?.path(&[1., 0., 0., 1., 0., 0.]).bounds()?;
+    if r - l <= 1. || b - top <= 0. {
+        return None;
+    }
+    let cy = (top + b) * 0.5;
+    let mut pulses = [Vec::new(), Vec::new()];
+    for strip in outer {
+        if strip.mode != Mode::Subtract || strip.inverted || strip.keys.len() > 32 {
+            return None;
+        }
+        for k in &strip.keys {
+            if k.opacity <= 0. || k.vertices.len() != 4 {
+                continue;
+            }
+            let mut xs = k
+                .vertices
+                .iter()
+                .zip(k.vertices.iter().cycle().skip(1))
+                .filter(|(a, z)| (a[1] > cy) != (z[1] > cy))
+                .map(|(a, z)| a[0] + (z[0] - a[0]) * (cy - a[1]) / (z[1] - a[1]));
+            let (Some(a), Some(z)) = (xs.next(), xs.next()) else {
+                continue;
+            };
+            let pos = ((a + z) - (l + r)) * 0.5 / (r - l);
+            if !(0.1..0.4).contains(&pos.abs()) || (a - z).abs() > (r - l) * 0.25 || xs.next().is_some() {
+                continue;
+            }
+            pulses[usize::from(pos < 0.)].push((k.tick, f64::from(pos.abs())));
+        }
+    }
+    let [(a, x), (d, z)] = pulses[0].as_slice() else { return None };
+    let [(b, y), (c, w)] = pulses[1].as_slice() else { return None };
+    if [y, w, z].iter().any(|&&v| (v - x).abs() > 0.01) {
+        return None;
+    }
+    let phase = slide_phase(t.0, [*a, *b, *c, *d])?;
+    Some((phase, (x + y + w + z) * 0.25))
+}
+
+fn slide_phase(t: i64, [a, b, c, d]: [i64; 4]) -> Option<f64> {
+    if !(a < b && b < c && c < d) {
+        return None;
+    }
+    // Ingress starts one pulse interval before the leading cut and
+    // finishes at the handoff. On egress the motion follows the cut.
+    let u = if t <= b { (a as f64 - t as f64) / (b as f64 - a as f64) } else { (t as f64 - d as f64) / (d as f64 - c as f64) - 1. };
+    let phase = (u + 0.5) / 1.5;
+    (phase > 0. && phase <= 1. + 1e-6).then_some(phase.min(1.))
+}
+
+#[test]
+fn slide_clock_follows_both_mask_pulses_and_unequal_retiming() {
+    let pulse = [120, 140, 400, 440];
+    assert_eq!(slide_phase(99, pulse), None);
+    assert_eq!(slide_phase(100, pulse), Some(1.));
+    assert_eq!(slide_phase(120, pulse), Some(1. / 3.));
+    assert_eq!(slide_phase(130, pulse), None);
+    assert_eq!(slide_phase(440, pulse), None);
+    assert_eq!(slide_phase(480, pulse), Some(1. / 3.));
+    assert_eq!(slide_phase(520, pulse), Some(1.));
+    assert_eq!(slide_phase(521, pulse), None);
+    assert_eq!(slide_phase(120, [120, 120, 400, 440]), None);
+}
+
 // Cropping a diagonal at the new row bounds leaves horizontal ends.
 // Slide each end of a straight rectangular strip along the long axis.
-// Keep its midline intercept, width, angle and any existing short ends.
-fn shorten_strip(v: &mut [[f32; 6]], cy: f32, height: f32) {
+// Preserve the outer intercept, angle and any existing short ends.
+fn shorten_strip(v: &mut [[f32; 6]], cy: f32, height: f32, intercept: f32, side: f32) {
     if v.len() != 4 || v.iter().any(|p| p[2..].iter().any(|x| x.abs() > 0.001)) {
         return;
     }
@@ -268,14 +427,37 @@ fn shorten_strip(v: &mut [[f32; 6]], cy: f32, height: f32) {
     if y.abs() < height || w.abs() * 2. >= height || (x + a).abs() + (y + b).abs() > 0.05 || (x * u + y * w).abs() > 0.01 * x.hypot(y) * u.hypot(w) {
         return;
     }
+    // An edited diagonal can retain a narrower cap than the fitted
+    // square. Preserve the outer edge on a side cut. A centered cut
+    // has no preferred side, so expand equally along the cap vector.
+    // Reject unrelated scales and axial strokes.
+    let scale = side / u.abs();
+    let grow = if (1.0..=1.5).contains(&scale) && w.abs() > 0.5 * u.abs() && w.abs() < 2. * u.abs() { scale - 1. } else { 0. };
+    if grow > 0. {
+        let share = if intercept.abs() <= side {
+            0.5
+        } else if u * intercept < 0. {
+            1.
+        } else {
+            0.
+        };
+        for (first, portion) in [(k, share - 1.), (k + 2, share)] {
+            for index in [first, (first + 1) % 4] {
+                v[index][0] += portion * u * grow;
+                v[index][1] += portion * w * grow;
+            }
+        }
+    }
+    let half = (height - w.abs() * grow) * 0.5;
+    let (top, bottom) = (cy - half, cy + half);
     for i in [(k + 1) % 4, (k + 3) % 4] {
         let j = (i + 1) % 4;
         let low = v[i][1].min(v[j][1]);
         let high = v[i][1].max(v[j][1]);
         let dy = if high < cy {
-            (cy - height * 0.5 - low).max(0.)
+            (top - low).max(0.)
         } else if low > cy {
-            (cy + height * 0.5 - high).min(0.)
+            (bottom - high).min(0.)
         } else {
             0.
         };
@@ -288,13 +470,28 @@ fn shorten_strip(v: &mut [[f32; 6]], cy: f32, height: f32) {
 #[test]
 fn refit_preserves_diagonal_caps() {
     let mut v = [[8., -10.], [10., -8.], [-8., 10.], [-10., 8.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]);
-    shorten_strip(&mut v, 0., 12.);
+    shorten_strip(&mut v, 0., 12., 0., 0.);
     assert_eq!(v.map(|p| [p[0], p[1]]), [[4., -6.], [6., -4.], [-4., 6.], [-6., 4.]]);
+}
+
+#[test]
+fn fitted_matte_caps_widen_inwards_independent_of_winding() {
+    let source = [[8., -10.], [10., -8.], [-8., 10.], [-10., 8.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]);
+    let mut centered = source;
+    shorten_strip(&mut centered, 0., 13., 0., 3.);
+    assert_eq!(centered.map(|p| [p[0], p[1]]), [[3., -6.], [6., -3.], [-3., 6.], [-6., 3.]]);
+    let mut right = source;
+    shorten_strip(&mut right, 0., 13., 4., 3.);
+    assert_eq!(right.map(|p| [p[0], p[1]]), [[2., -6.], [5., -3.], [-4., 6.], [-7., 3.]]);
+    let mut left = source;
+    left.reverse();
+    shorten_strip(&mut left, 0., 13., -4., 3.);
+    assert_eq!(left.map(|p| [p[0], p[1]]), [[-5., 3.], [-2., 6.], [7., -3.], [4., -6.]]);
 }
 
 // Refit the narrow carrier to both rows. Translate each diagonal by
 // its intercept on the carrier midline, preserving its angle and width.
-pub(super) fn fit_band(samples: &mut [Sample], width: f32, height: f32, refit: bool) -> bool {
+pub(super) fn fit_band(samples: &mut [Sample], width: f32, height: f32, refit_side: Option<f32>) -> bool {
     let Some((base, cuts)) = samples.split_first_mut() else { return false };
     if !base.outline || cuts.is_empty() || cuts.iter().any(|s| s.mode != Mode::Add) {
         return false;
@@ -319,8 +516,8 @@ pub(super) fn fit_band(samples: &mut [Sample], width: f32, height: f32, refit: b
             s.opacity = 0.;
             continue;
         }
-        if refit {
-            shorten_strip(&mut s.vertices, cy, height);
+        if let Some(side) = refit_side {
+            shorten_strip(&mut s.vertices, cy, height, (left + right) * 0.5 - cx, side);
         }
         let dx = ((left + right) * 0.5 - cx) * (sx - 1.);
         for v in &mut s.vertices {
@@ -417,8 +614,8 @@ fn estimated_cutout_requires_opaque_containment_and_small_outer_overlap() {
     assert!(masks[1].mode == Mode::Add);
     let a = coverage(&masks[1..], &[1., 0., 0., 1., 0., 0.], (0, 0), 10, 10).unwrap();
     assert_eq!(a.a.iter().sum::<f32>(), 10.);
-    assert!(!fit_band(&mut masks, 5., 500., true));
-    assert!(fit_band(&mut masks, 5., 30., true));
+    assert!(!fit_band(&mut masks, 5., 500., Some(0.)));
+    assert!(fit_band(&mut masks, 5., 30., Some(0.)));
     assert_eq!(masks[0].vertices[0][..2], [2.5, -10.]);
     assert_eq!(masks[1].vertices[0][..2], [6.5, 0.]);
     assert_eq!(masks[1].vertices[1][0] - masks[1].vertices[0][0], 2.);
@@ -454,9 +651,10 @@ impl Sample {
 /// existing scanline mask engine can work directly on the tight device raster.
 /// For stretched or skewed layers, map samples back to a uniformly scaled
 /// coordinate space instead, so horizontal and vertical radii remain correct.
-fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w: usize, h: usize, budget: &mut EdgeBudget) -> Option<Vec<f32>> {
+fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), mask: &mut Mask, budget: &mut EdgeBudget) -> Option<()> {
     use crate::mask::FlatMask;
     use rayon::prelude::*;
+    let (w, h) = (mask.w, mask.h);
     let scale = filmcraft_text::raster::xform_scale(m);
     if !scale.is_finite() || scale <= 0. || scale > 1_000_000. || w > 32768 || h > 32768 {
         return None;
@@ -475,7 +673,9 @@ fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w:
         pts.pop();
     }
     if pts.len() < 3 {
-        return Some(vec![0.; w * h]);
+        mask.a.clear();
+        mask.a.resize(w * h, 0.);
+        return Some(());
     }
     if !pts.iter().flatten().all(|p| p.is_finite()) {
         return None;
@@ -499,17 +699,19 @@ fn edge_coverage(sample: &Sample, path: &Path, m: &Xform, origin: (i32, i32), w:
         budget.comparisons = budget.comparisons.checked_sub(rows.checked_mul(w)?)?;
         budget.distances = budget.distances.checked_sub(rows.checked_mul(cols)?)?;
     }
-    let mut plane = vec![0.; w * h];
-    plane.par_chunks_mut(w).enumerate().for_each(|(row, line)| {
+    // Each scanline overwrites the full row, including saturated runs.
+    // Reuse a prior mask's allocation without clearing its contents.
+    mask.a.resize(w * h, 0.);
+    mask.a.par_chunks_mut(w).with_min_len(8).enumerate().for_each_init(crate::mask::Scanline::default, |scratch, (row, line)| {
         let y = row as f32 + 0.5;
-        crate::mask::mask_row(&flat, y * rise, y * drift, step, line);
+        crate::mask::mask_row(&flat, y * rise, y * drift, step, line, scratch);
         if uniform {
             // A single additive mask starts at zero. Keep coverage's clamp
             // without allocating and combining a temporary row.
             line.iter_mut().for_each(|v| *v = v.clamp(0., 1.));
         }
     });
-    Some(plane)
+    Some(())
 }
 
 // Shared by every mask on a layer. Bounding-box checks are cheaper
@@ -553,7 +755,7 @@ fn transformed_mask_scanlines_match_point_samples() {
         for row in 0..24 {
             let y = row as f32 + 0.5;
             let mut pixels = [0.; 32];
-            mask_row(&rotated, y * rise, y * drift, step, &mut pixels);
+            mask_row(&rotated, y * rise, y * drift, step, &mut pixels, &mut crate::mask::Scanline::default());
             for (x, p) in pixels.iter().enumerate() {
                 let (u, v) = apply(&inv, x as f32 + 0.5, y);
                 let reference = coverage_at(std::slice::from_ref(&flat), u, v).unwrap();
@@ -584,13 +786,13 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
         if edges.checked_mul(h)? > 64usize << 20 {
             return None;
         }
-        let mut out = if first.feather != 0. || first.expansion != 0. {
-            Mask { w, h, a: edge_coverage(first, &path, m, origin, w, h, &mut distance_budget)? }
+        let mut out = Mask { w, h, a: Vec::new() };
+        if first.feather != 0. || first.expansion != 0. {
+            edge_coverage(first, &path, m, origin, &mut out, &mut distance_budget)?;
         } else {
-            let mut out = Mask::new(w, h);
+            out.a.resize(area, 0.);
             fill_into(&path, &mut out, -(origin.0 as f32), -(origin.1 as f32));
-            out
-        };
+        }
         if first.opacity != 1. || first.inverted || matches!(first.mode, Mode::Subtract) {
             out.a.par_chunks_mut(16384).for_each(|chunk| {
                 for v in chunk {
@@ -621,8 +823,7 @@ pub(super) fn coverage(samples: &[Sample], m: &Xform, origin: (i32, i32), w: usi
             scratch.a.resize(area, 0.);
             fill_into(&path, &mut scratch, -(origin.0 as f32), -(origin.1 as f32));
         } else {
-            drop(std::mem::take(&mut scratch.a));
-            scratch.a = edge_coverage(sample, &path, m, origin, w, h, &mut distance_budget)?;
+            edge_coverage(sample, &path, m, origin, &mut scratch, &mut distance_budget)?;
         }
         combine(&mut out.a, &mut scratch.a, sample, &mut child)?;
     }
@@ -681,6 +882,28 @@ fn combine(out: &mut [f32], scratch: &mut Vec<f32>, sample: &Sample, child: &mut
 /// the clipped silhouette, can extend beyond the original mask.
 pub(super) fn finish(px: &mut [f32], mask: &Mask, shadow: Option<(Mask, [f32; 4])>) {
     use rayon::prelude::*;
+    // Apply the shadow behind the clipped pixel while its four channels
+    // are still hot. Compute coverage first, including the source alpha.
+    if let Some((sh, c)) = &shadow
+        && sh.a.len() == mask.a.len()
+    {
+        let paint = |pixels: &mut [[f32; 4]], alpha: &[f32], shade: &[f32]| {
+            for ((p, &a), &s) in pixels.iter_mut().zip(alpha).zip(shade) {
+                p.iter_mut().for_each(|v| *v *= a);
+                let k = (1. - p[3]) * s;
+                for i in 0..4 {
+                    p[i] += c[i] * k;
+                }
+            }
+        };
+        let pixels = px.as_chunks_mut::<4>().0;
+        if pixels.len() <= 1 << 20 {
+            paint(pixels, &mask.a, &sh.a);
+        } else {
+            pixels.par_chunks_mut(16384).zip(mask.a.par_chunks(16384)).zip(sh.a.par_chunks(16384)).for_each(|((px, a), s)| paint(px, a, s));
+        }
+        return;
+    }
     px.par_chunks_mut(4 * 16384).zip(mask.a.par_chunks(16384)).for_each(|(pixels, alpha)| {
         for (p, &a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
             p.iter_mut().for_each(|v| *v *= a);
@@ -692,6 +915,31 @@ pub(super) fn finish(px: &mut [f32], mask: &Mask, shadow: Option<(Mask, [f32; 4]
             for i in 0..4 {
                 p[i] += c[i] * k
             }
+        }
+    }
+}
+
+#[test]
+fn clipped_shadow_matches_two_pass_paint_bitwise_at_both_worker_sizes() {
+    let color = [0.13, 0.29, 0.07, 0.6];
+    let source = [0.28_f32, 0.1, -0., 0.7];
+    for (w, h) in [(7, 3), (4097, 257)] {
+        let mut mask = Mask::new(w, h);
+        let mut shadow = Mask::new(w, h);
+        let mut px = source.repeat(w * h);
+        let shadow_at = |i: usize| (i % 13) as f32 / 12.;
+        for (i, (m, s)) in mask.a.iter_mut().zip(&mut shadow.a).enumerate() {
+            *m = (i % 6) as f32 / 5.;
+            *s = shadow_at(i);
+        }
+        finish(&mut px, &mask, Some((shadow, color)));
+        for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+            let mut expected = source.map(|v| v * mask.a[i]);
+            let k = (1. - expected[3]) * shadow_at(i);
+            for j in 0..4 {
+                expected[j] += color[j] * k;
+            }
+            assert_eq!(p.map(f32::to_bits), expected.map(f32::to_bits));
         }
     }
 }

@@ -120,9 +120,16 @@ fn first_sample(mut end: usize, before: impl Fn(usize) -> bool) -> usize {
     start
 }
 
+/// A worker can reuse the same storage across rows and mask layers.
+#[derive(Default)]
+pub(crate) struct Scanline {
+    crossings: Vec<(f32, i32)>,
+    bands: Vec<(usize, usize)>,
+}
+
 /// Coverage of one mask for row `y` into `out` (length = width). Reference per-row algorithm:
 /// winding from the row's sorted edge crossings, distance only against edges within the band.
-pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f32]) {
+pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f32], scratch: &mut Scanline) {
     let n = m.pts.len();
     let b = band(m);
     let value = |sd: f32| {
@@ -134,14 +141,14 @@ pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f
         return;
     }
     // crossings of the scanline with the polygon edges (x, direction)
-    let mut cross: Vec<(f32, i32)> = Vec::new();
+    let Scanline { crossings: cross, bands } = scratch;
+    cross.clear();
+    bands.clear();
     // Accumulate distances in the output itself. The sample positions are
     // monotone even when a sheared row has a large negative origin. Search
     // those exact positions rather than rounding inverse-mapped endpoints.
     let px_at = |x: usize| left + (x as f32 + 0.5) * step;
     let b2 = b * b;
-    out.fill(b2);
-    let mut touched = false;
     for i in 0..n {
         let a = m.pts[i];
         let c = m.pts[(i + 1) % n];
@@ -154,44 +161,79 @@ pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f
             let lo = first_sample(out.len(), |x| px_at(x) < x0);
             let hi = first_sample(out.len(), |x| px_at(x) <= x1);
             if lo < hi {
-                touched = true;
+                if bands.is_empty() {
+                    out.fill(b2);
+                }
+                // Very detailed paths can touch most of the row. Keep a
+                // bounded interval list and shade the whole row on overflow.
+                if bands.len() < 16 {
+                    bands.push((lo, hi));
+                } else {
+                    bands[0] = (0, out.len());
+                }
                 for (i, d2) in out[lo..hi].iter_mut().enumerate() {
                     *d2 = d2.min(seg_dist2(px_at(lo + i), py, a, c));
                 }
             }
         }
     }
-    if !touched && cross.is_empty() {
+    if bands.is_empty() && cross.is_empty() {
         out.fill(value(-b2.sqrt()));
         return;
     }
     cross.sort_by(|p, q| p.0.total_cmp(&q.0));
+    bands.sort_unstable();
     // Winding changes only after a crossing. Find each boundary with
     // the same device-space sample formula, then shade contiguous runs.
     // This keeps the inner distance loop independent of edge traversal.
     let mut start = 0;
     let mut wind = 0;
-    let shade = |row: &mut [f32], inside: bool| {
-        if inside {
-            for v in row {
-                *v = value(v.sqrt());
+    // Only edge intervals can differ from the initial distance. Copy the
+    // saturated value over the gaps, carrying a straddling interval across
+    // winding changes. Overlapping intervals must be shaded only once.
+    let mut band_index = 0;
+    let width = out.len();
+    let mut shade = |mut x: usize, end: usize, inside: bool| {
+        let saturated = value(if inside { b2.sqrt() } else { -b2.sqrt() });
+        while let Some(&(lo, hi)) = bands.get(band_index) {
+            if lo >= end {
+                break;
             }
-        } else {
-            for v in row {
-                *v = value(-v.sqrt());
+            if x < lo {
+                out[x..lo].fill(saturated);
+                x = lo;
             }
+            if x < hi {
+                let stop = end.min(hi);
+                let row = &mut out[x..stop];
+                if inside {
+                    for v in row {
+                        *v = value(v.sqrt());
+                    }
+                } else {
+                    for v in row {
+                        *v = value(-v.sqrt());
+                    }
+                }
+                x = stop;
+            }
+            if hi > end {
+                break;
+            }
+            band_index += 1;
         }
+        out[x..end].fill(saturated);
     };
-    for (edge, direction) in cross {
+    for &(edge, direction) in cross.iter() {
         if edge.is_nan() {
             break;
         }
-        let end = start + first_sample(out.len() - start, |i| px_at(start + i) <= edge);
-        shade(&mut out[start..end], wind != 0);
+        let end = start + first_sample(width - start, |i| px_at(start + i) <= edge);
+        shade(start, end, wind != 0);
         start = end;
         wind += direction;
     }
-    shade(&mut out[start..], wind != 0);
+    shade(start, width, wind != 0);
 }
 
 /// Combined coverage of `masks` over a `w`×`h` image, or `None` when there is no active mask
@@ -203,15 +245,17 @@ pub fn coverage(masks: &[FlatMask], w: usize, h: usize) -> Option<Vec<f32>> {
     if w == 0 {
         return Some(acc);
     }
-    acc.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let mut tmp = vec![0.0f32; w];
-        for m in masks.iter().filter(|m| m.mode != MaskMode::None) {
-            mask_row(m, y as f32 + 0.5, 0., 1., &mut tmp);
-            for (a, v) in row.iter_mut().zip(&tmp) {
-                *a = m.mode.combine(*a, *v).clamp(0.0, 1.0);
+    acc.par_chunks_mut(w).enumerate().for_each_init(
+        || (vec![0.0f32; w], Scanline::default()),
+        |(tmp, scratch), (y, row)| {
+            for m in masks.iter().filter(|m| m.mode != MaskMode::None) {
+                mask_row(m, y as f32 + 0.5, 0., 1., tmp, scratch);
+                for (a, v) in row.iter_mut().zip(tmp.iter()) {
+                    *a = m.mode.combine(*a, *v).clamp(0.0, 1.0);
+                }
             }
-        }
-    });
+        },
+    );
     Some(acc)
 }
 
@@ -376,10 +420,33 @@ mod tests {
             };
             let mut row = vec![0.; 3840];
             for (left, step, y) in [(-15.5, 1., 0.5), (-500., 1.4, 1079.75), (1900., 0.03125, 1080.), (20., 1., 2159.5), (0., 1., -500.)] {
-                mask_row(&m, y, left, step, &mut row);
+                mask_row(&m, y, left, step, &mut row, &mut Scanline::default());
                 for (i, &actual) in row.iter().enumerate() {
                     let x = left + (i as f32 + 0.5) * step;
                     assert_eq!(actual, coverage_at(std::slice::from_ref(&m), x, y).unwrap(), "x={x} y={y} feather={feather}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reused_scanlines_match_point_coverage_across_overlapping_bands_and_empty_rows() {
+        let mut scratch = Scanline::default();
+        let mut row = [f32::NAN; 257];
+        for count in [24, 6, 4] {
+            let m = FlatMask {
+                pts: (0..count).map(|i| [8. + i as f32 * 9., if i % 2 == 0 { 2. } else { 32. }]).collect(),
+                expansion: -2.,
+                feather: 12.,
+                opacity: 0.75,
+                inverted: true,
+                mode: MaskMode::Add,
+            };
+            for y in [9.5, 17.5, 32., 64., 4.] {
+                mask_row(&m, y, -2., 1., &mut row, &mut scratch);
+                for (x, v) in row.iter().enumerate() {
+                    let expected = coverage_at(std::slice::from_ref(&m), x as f32 - 1.5, y).unwrap();
+                    assert_eq!(v.to_bits(), expected.to_bits(), "vertex count {count} at {x}, {y}");
                 }
             }
         }

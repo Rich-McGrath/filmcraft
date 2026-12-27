@@ -442,6 +442,15 @@ impl PlanCache {
         })
     }
 
+    // Once the ordered HD consumer has a strong reference it no longer
+    // needs the cache to protect this plan. Evict it before future plans,
+    // leaving it available for normal LRU promotion if another view asks.
+    fn for_stack(&mut self, key: &FrameKey) -> Option<Arc<GpuPlan>> {
+        let (plan, used, _) = self.map.get_mut(key)?;
+        *used = 0;
+        Some(plan.clone())
+    }
+
     fn insert(&mut self, k: FrameKey, p: GpuPlan) {
         self.clock += 1;
         let b = p.bytes();
@@ -653,6 +662,58 @@ pub struct FrameServer {
     pub services: Arc<dyn Services>,
     pub previews: Arc<PreviewStore>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
+}
+
+// An ordered HD preview owns its results until presentation. Do not let
+// its stream of single-use float frames displace the monitor's plan cache.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PreviewPlanner {
+    pool: Arc<MediaPool>,
+    services: Arc<dyn Services>,
+    previews: Arc<PreviewStore>,
+    raw16: bool,
+    project: Arc<Project>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreviewPlanner {
+    pub(crate) fn new(server: &FrameServer, project: Arc<Project>) -> Self {
+        Self {
+            pool: server.pool.clone(),
+            services: server.services.clone(),
+            previews: server.previews.clone(),
+            raw16: server.shared.raw16.load(Ordering::Relaxed),
+            project,
+        }
+    }
+
+    pub(crate) fn frame(&self, key: FrameKey, time: Tick, cancel: Arc<AtomicBool>) -> Option<GpuPlan> {
+        let Target::SequencePlan(seq, caps) = key.target else { return None };
+        let job = Job {
+            key,
+            time,
+            cancel: cancel.clone(),
+            queued: Instant::now(),
+            prefetch: true,
+            catch_up: None,
+            scale: 1.,
+            project: self.project.clone(),
+            prio: 1,
+            view: 0,
+        };
+        filmcraft_media::cancel::with_cancel(&cancel, || {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let _ = filmcraft_media::pending::take();
+            let (plan, _) = plan_job(&job, seq, caps, &self.pool, &self.services, &self.previews);
+            if filmcraft_media::pending::take() || cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let prepared = filmcraft_gpu::prepare_with(&plan, self.raw16);
+            Some(GpuPlan { plan, prepared })
+        })
+    }
 }
 
 struct FrameRequest<'a> {
@@ -967,6 +1028,10 @@ impl FrameServer {
 
     pub fn get_plan(&self, k: &FrameKey) -> Option<Arc<GpuPlan>> {
         self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).get(k)
+    }
+
+    pub(crate) fn hd_stack_plan(&self, key: &FrameKey) -> Option<Arc<GpuPlan>> {
+        self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).for_stack(key)
     }
 
     /// Whether the exact frame (image or plan) is ready.
@@ -2616,6 +2681,23 @@ mod tests {
 mod plan_budget_tests {
     use super::{FrameKey, GpuPlan, PlanCache, Target};
     use filmcraft_render::plan::{DeviceCaps, FramePlan};
+
+    #[test]
+    fn upcoming_plans_survive_eviction_before_an_already_consumed_hd_plan() {
+        let key =
+            |frame| FrameKey { target: Target::SequencePlan(filmcraft_project::ItemId(1), DeviceCaps::NONE), frame, size: 1000, revision: 7, draft: false };
+        let plan = || GpuPlan { plan: FramePlan::Layers { width: 1, height: 1, layers: vec![] }, prepared: Default::default() };
+        let mut cache = PlanCache::default();
+        // The next picture finished out of order, before the one being submitted.
+        for f in (0..PlanCache::MAX as i64).rev() {
+            cache.insert(key(f), plan());
+        }
+        let consumed = cache.for_stack(&key(0)).unwrap();
+        cache.insert(key(PlanCache::MAX as i64), plan());
+        assert!(cache.get(&key(0)).is_none());
+        assert!(cache.get(&key(PlanCache::MAX as i64 - 1)).is_some());
+        assert_eq!(std::sync::Arc::strong_count(&consumed), 1);
+    }
 
     #[test]
     fn larger_hd_worker_pool_requires_both_cpu_and_cache_headroom() {

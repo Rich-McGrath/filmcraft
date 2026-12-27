@@ -5,10 +5,13 @@ use crate::{
     frames::{FrameKey, Target},
 };
 use eframe::wgpu;
+use std::time::Duration;
 use web_time::Instant;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod bank;
+#[cfg(not(target_arch = "wasm32"))]
+mod hd;
 #[cfg(not(target_arch = "wasm32"))]
 mod reuse;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +23,8 @@ pub(crate) struct Stack {
     end: i64,
     epoch: u64,
     views: Vec<wgpu::TextureView>,
+    #[cfg(not(target_arch = "wasm32"))]
+    producer: Option<hd::Stream>,
     holds: HoldWindow,
     // Only when every visible input is invariant for the entire cached span.
     still: bool,
@@ -32,6 +37,10 @@ pub(crate) struct Stack {
     catching_up: bool,
     pub(crate) max_lag: i64,
     repaint: Option<Instant>,
+    // A ready, ordered HD plan left in the cache when a batch yielded.
+    waiting_since: Option<Instant>,
+    // Only set after registering this stack's own immutable first picture.
+    pub(crate) bound_preroll: Option<FrameKey>,
     slow: Option<Instant>,
     failed: bool,
     progress: Option<Instant>,
@@ -80,6 +89,7 @@ fn has_stack(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick) -> bool 
 fn hd_span(w: u32, h: u32, frames: i64, budget: u64) -> bool {
     (w, h) == (1920, 1080) && fits(frames, w, h, budget.min(2048))
 }
+
 fn dense_title(q: &filmcraft_project::Sequence, at: filmcraft_time::Tick) -> bool {
     q.video_tracks
         .iter()
@@ -159,10 +169,17 @@ fn lookahead(width: u32) -> i64 {
     if width == 1920 { 4 } else { 2 }
 }
 
+// Limit the number of concurrent missing plans without reducing the
+// cache window or changing the worker pool used by the other monitors.
+fn hd_plan_workers(workers: usize, limit: Option<usize>) -> usize {
+    workers.clamp(6, 10).min(limit.filter(|&n| n > 0).unwrap_or(usize::MAX))
+}
+
 fn plan_window(frames: &crate::frames::FrameServer, start: FrameKey, end: i64, width: u32, hd: bool) -> (i64, usize, usize, [bool; 12]) {
     if hd {
+        static LIMIT: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| std::env::var("FILMCRAFT_HD_PLAN_WORKERS").ok()?.parse().ok());
         let (slots, ready) = frames.hd_stack_window(start);
-        (end, slots, frames.workers().clamp(6, 10), ready)
+        (end, slots, hd_plan_workers(frames.workers(), *LIMIT), ready)
     } else {
         let n = lookahead(width);
         (end.min(start.frame.saturating_add(n)), n as usize, n as usize, [false; 12])
@@ -193,10 +210,13 @@ fn wake_waiting_preview(ctx: &egui::Context, hd: bool) {
 }
 
 // An HD worker can finish several pictures between monitor repaints.
-// Drain only ready consecutive plans, bounded by one lookahead window
-// and a short UI time slice. Always allow the first plan.
-fn can_feed(hd_preroll: bool, submitted: i64, elapsed: std::time::Duration) -> bool {
-    submitted == 0 || (hd_preroll && submitted < lookahead(1920) && elapsed < std::time::Duration::from_millis(6))
+// A plan left waiting between passes can cost far more than its submission.
+// Use a third of the observed delay for the next batch, capped below
+// a 30 fps frame. Keep the normal slice on a miss or a fast repaint.
+// Never wait for a plan or submit more than a single lookahead window.
+fn can_feed(hd_preroll: bool, submitted: i64, elapsed: Duration, ready_wait: Duration) -> bool {
+    let slice = (ready_wait / 3).clamp(Duration::from_millis(6), Duration::from_millis(24));
+    submitted == 0 || (hd_preroll && submitted < lookahead(1920) && elapsed < slice)
 }
 fn fixed_layer(e: &filmcraft_project::EffectInstance) -> bool {
     !e.is_animated()
@@ -235,6 +255,17 @@ fn fixed_stack(project: &filmcraft_project::Project, q: &filmcraft_project::Sequ
 }
 
 impl Stack {
+    pub(crate) fn producing(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.producer.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     // Advance bounded runs of already known pictures without scheduling
     // redundant decodes. A miss needs the authoritative plan from the worker.
     #[cfg(not(target_arch = "wasm32"))]
@@ -373,6 +404,10 @@ impl Stack {
                 end == self.end || (self.streaming && key.frame < end)
             })
     }
+
+    pub(crate) fn resident(&self, key: FrameKey, epoch: u64) -> bool {
+        self.epoch == epoch && !self.failed && !self.on_disk() && self.ready(key)
+    }
 }
 
 impl FilmcraftApp {
@@ -384,11 +419,13 @@ impl FilmcraftApp {
             {
                 *c = Stack::default();
             }
-            if !self.playback.playing && c.failed {
+            if !self.playback.playing && (c.failed || c.producing()) {
                 *c = Stack::default();
             }
             if !self.playback.playing {
                 c.preparing = false;
+                c.waiting_since = None;
+                c.bound_preroll = None;
                 c.recovering = None;
                 c.catching_up = false;
             }
@@ -442,6 +479,12 @@ impl FilmcraftApp {
             };
             *c = Stack {
                 first: Some(key),
+                #[cfg(not(target_arch = "wasm32"))]
+                producer: if (w, h) == (1920, 1080) && !long && !still {
+                    hd::Stream::start(&self.frames, &self.session.project, key, end, &gpu.render_state.device, &gpu.render_state.queue)
+                } else {
+                    None
+                },
                 still,
                 end,
                 epoch: self.session.document_epoch,
@@ -471,17 +514,49 @@ impl FilmcraftApp {
         };
         let hd = cfg!(not(target_arch = "wasm32")) && w == 1920 && !c.on_disk();
         let hd_preroll = hd && preroll;
-        c.reuse_held(preroll, first.frame, end, &self.session.project, q);
-        let feed = c.should_feed(preroll);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !c.views.is_empty()
+            && let Some(producer) = &mut c.producer
+        {
+            let total = (end - first.frame) as usize;
+            let before = c.views.len();
+            if producer.receive(&mut c.views, total).is_err() {
+                // Resume ordinary plan scheduling on a failed worker. Never
+                // mark a partially generated span complete.
+                c.producer = None;
+                if !preroll {
+                    *c = Stack { failed: true, ..Default::default() };
+                    return None;
+                }
+            } else {
+                if before != c.views.len() {
+                    c.progress = Some(Instant::now());
+                    if preroll {
+                        self.ui.status = format!("Preparing HD preview  {}/{}", c.views.len(), total);
+                    }
+                }
+                if preroll {
+                    ctx.request_repaint_after(Duration::from_millis(45));
+                }
+                if c.views.len() == total {
+                    c.producer = None;
+                }
+            }
+        }
+        if !c.producing() {
+            c.reuse_held(preroll, first.frame, end, &self.session.project, q);
+        }
+        let feed = if c.producing() { c.views.is_empty() } else { c.should_feed(preroll) };
         let started = Instant::now();
+        let ready_wait = c.waiting_since.take().filter(|_| gpu.last_key == Some(key)).map_or(Duration::ZERO, |t| started.saturating_duration_since(t));
         let mut submitted = 0;
-        while feed && first.frame + (c.count() as i64) < end && can_feed(hd_preroll, submitted, started.elapsed()) {
+        while feed && first.frame + (c.count() as i64) < end && can_feed(hd_preroll, submitted, started.elapsed(), ready_wait) {
             if !preroll && !c.streaming {
                 return None;
             }
             let next = FrameKey { frame: first.frame + c.count() as i64, ..first };
             let rate = self.session.sequence_rate();
-            let plan = self.frames.get_plan(&next);
+            let plan = if hd_preroll { self.frames.hd_stack_plan(&next) } else { self.frames.get_plan(&next) };
             if plan.is_some()
                 && let Some(trace) = &mut self.playback.startup
             {
@@ -496,6 +571,7 @@ impl FilmcraftApp {
             // refilled, before submitting the GPU composition.
             let start = next.frame + i64::from(hd_preroll && plan.is_some());
             let (limit, slots, workers, ready) = plan_window(&self.frames, FrameKey { frame: start, ..next }, end, w, hd_preroll);
+            let limit = if c.producing() { first.frame + 1 } else { limit };
             let upcoming = pending_frames(start, limit, slots, workers, ready, |f| {
                 c.request_plan(preroll, first.frame, f, || held_title_frame(&self.session.project, q, f))
             });
@@ -564,8 +640,17 @@ impl FilmcraftApp {
                 }
             }
             submitted += 1;
+            if c.producing() {
+                break;
+            }
             c.reuse_held(hd_preroll, first.frame, end, &self.session.project, q);
             self.playback.trace_stack(c, end - first.frame);
+        }
+        if hd_preroll && submitted > 0 {
+            let next = FrameKey { frame: first.frame + c.count() as i64, ..first };
+            if next.frame < end && self.frames.is_ready(&next) && std::env::var_os("FILMCRAFT_HD_LEGACY_PREROLL").is_none() {
+                c.waiting_since = Some(Instant::now());
+            }
         }
         let index = (key.frame - first.frame) as usize;
         let mut view = c.views.get(if c.still { 0 } else { index }).cloned();
@@ -604,6 +689,11 @@ impl FilmcraftApp {
             }
         }
         let view = &view?;
+        // A paused monitor can have the same key but point at the mutable
+        // compositor output. Only reuse our own already bound HD copy.
+        if hd_preroll && c.bound_preroll == Some(key) && gpu.last_key == Some(key) && gpu.texture.is_some() {
+            return gpu.texture;
+        }
         let mut renderer = gpu.render_state.renderer.write();
         let dev = &gpu.render_state.device;
         let id = match gpu.texture {
@@ -616,6 +706,7 @@ impl FilmcraftApp {
         gpu.texture = Some(id);
         gpu.size = (w, h);
         gpu.last_key = Some(key);
+        c.bound_preroll = hd_preroll.then_some(key);
         Some(id)
     }
 }
@@ -623,6 +714,17 @@ impl FilmcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hd_worker_cap_restricts_missing_work_without_losing_cached_slots() {
+        let mut ready = [false; 12];
+        ready[0] = true;
+        ready[2] = true;
+        let pending = |limit| pending_frames(5, 15, 6, hd_plan_workers(8, limit), ready, |_| true).collect::<Vec<_>>();
+        assert_eq!(pending(Some(2)), [6, 8]);
+        assert_eq!(pending(Some(0)), pending(None));
+        assert_eq!(pending(Some(usize::MAX)), pending(None));
+        assert_eq!(pending(None), [6, 8, 9, 10]);
+    }
     #[test]
     fn hd_refills_behind_out_of_order_plans_without_overbooking_memory() {
         let mut ready = [false; 12];
@@ -636,13 +738,23 @@ mod tests {
     }
     #[test]
     fn hd_batches_are_bounded_and_other_playback_keeps_one_submission() {
-        use std::time::Duration;
-        assert!(can_feed(true, 0, Duration::from_millis(50)));
-        assert!(can_feed(true, 3, Duration::from_millis(5)));
-        assert!(!can_feed(true, 4, Duration::ZERO));
-        assert!(!can_feed(true, 1, Duration::from_millis(6)));
-        assert!(can_feed(false, 0, Duration::ZERO));
-        assert!(!can_feed(false, 1, Duration::ZERO));
+        assert!(can_feed(true, 0, Duration::from_millis(50), Duration::ZERO));
+        assert!(can_feed(true, 3, Duration::from_millis(5), Duration::ZERO));
+        assert!(!can_feed(true, 4, Duration::ZERO, Duration::ZERO));
+        assert!(!can_feed(true, 1, Duration::from_millis(6), Duration::ZERO));
+        assert!(can_feed(false, 0, Duration::ZERO, Duration::ZERO));
+        assert!(!can_feed(false, 1, Duration::ZERO, Duration::ZERO));
+    }
+    #[test]
+    fn ready_plans_can_drain_after_a_slow_repaint_without_unbounded_ui_work() {
+        let elapsed = Duration::from_millis(10);
+        let waited = Duration::from_millis(80);
+        assert!(!can_feed(true, 2, elapsed, elapsed));
+        assert!(can_feed(true, 2, elapsed, waited));
+        assert!(!can_feed(true, lookahead(1920), elapsed, waited));
+        assert!(can_feed(true, 3, elapsed * 2, waited));
+        assert!(!can_feed(true, 2, Duration::from_millis(24), Duration::from_secs(1)));
+        assert!(!can_feed(false, 1, elapsed, waited));
     }
     #[test]
     fn lookahead_skips_holds_but_always_requests_the_first_picture() {

@@ -8,11 +8,12 @@ use craft::ui::canvas_controls::SelectionOutline;
 use craft::ui::contract::{Bind, BodyCx, Props as _, Show as _};
 use craft::ui::runtime::env::Env;
 
-use super::canvas::{canvas_target, screen_scale, sp, to_canvas, visible_layers};
+use super::canvas::{canvas_target, screen_scale, sp, to_canvas};
 use super::handles::{is_paragraph, props_for};
 use super::layer_identity::layer_display_name_view;
 use super::text_of;
-use super::{FilmcraftApp, LayerContent, LayerView, Pos2, Rect, Tool, Value, json, pos2, selected_graphic};
+use super::tools::program_layers;
+use super::{FilmcraftApp, LayerContent, LayerView, Pos2, Rect, Tool, Value, json, pos2, selected_graphic_id};
 use crate::panels::monitor::Which;
 use crate::panels::monitor_view;
 
@@ -72,27 +73,28 @@ pub(crate) fn canvas_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui, body: &
     let tool = app.ui.tool;
     let shown = matches!(tool, Tool::Selection | Tool::Type | Tool::VerticalType | Tool::Rectangle | Tool::Ellipse | Tool::Pen);
     let reach = if matches!(tool, Tool::Selection | Tool::Type | Tool::VerticalType) { TransformReach::Box } else { TransformReach::Shown };
-    let views = visible_layers(app, doc, frame);
-    let sel_clip = selected_graphic(app).map(|(c, _)| c);
+    let views = program_layers(app, doc, frame);
+    let sel_clip = selected_graphic_id(app);
     let sel_layers = app.session.state.graphic_layers.clone();
     let typed = app.ui.gfx_edit.as_ref().map(|e| (e.clip, e.layer));
     let rect = ui.max_rect();
-    for v in &views {
+    for v in views.iter() {
         let key = format!("program.layer.{}.{}", v.clip.0, v.layer);
-        let name = layer_display_name_view(app, v);
-        let quad = v.quad().map(|p| space.view.to_screen(point(p)));
-        let has_box = shown && Some(v.clip) == sel_clip && typed != Some((v.clip.0, v.layer)) && sel_layers.contains(&v.layer);
+        let active = shown && Some(v.clip) == sel_clip;
+        let editing = active && typed == Some((v.clip.0, v.layer));
+        let has_box = active && !editing && sel_layers.contains(&v.layer);
         // A layer with a transform box is that part itself (same key); the others are display parts.
         if !has_box {
+            let quad = v.quad().map(|p| space.view.to_screen(point(p)));
             body.display_part(key.clone(), Rect::from_points(&quad));
         }
-        if !shown || Some(v.clip) != sel_clip {
+        if !editing && !has_box {
             continue;
         }
-        let layer = SelectedLayer { view: v, key, name, reach, rect };
-        if typed == Some((v.clip.0, v.layer)) {
+        let layer = SelectedLayer { view: v, key, name: layer_display_name_view(app, v), reach, rect };
+        if editing {
             layer.show_typed(ui);
-        } else if sel_layers.contains(&v.layer) {
+        } else {
             layer.show_box(app, ui);
             layer.show_corners(app, ui);
         }
