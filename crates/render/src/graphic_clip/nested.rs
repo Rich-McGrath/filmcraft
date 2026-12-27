@@ -16,7 +16,7 @@ pub(super) struct Clip {
 }
 
 type Group = (u64, f64, Option<Clip>);
-type Input = (Vec<Group>, Raster);
+pub(super) type Input = (Vec<Group>, Raster);
 const MAX_DEPTH: usize = 8;
 
 // Backdrop-dependent passes have already inherited group opacity. Clip

@@ -1083,7 +1083,10 @@ fn link_shadow(native: &mut EffectInstance, shadow_id: Option<String>) {
         set(native, "fc_shadow_link", V::Text(id));
     }
 }
-fn mark_plate(plate: &mut EffectInstance, plates: usize, extended: bool, follows_text: bool) {
+fn mark_plate(plate: &mut EffectInstance, plates: usize, extended: bool, follows_text: bool, glyph_matte: bool) {
+    if glyph_matte {
+        set(plate, "fc_nested_ink", V::Bool(true));
+    }
     if extended {
         // Keep the identities of older, already editable contours.
         // Fresh IDs are otherwise allocated from the lowest free slot.
@@ -1180,6 +1183,7 @@ pub(super) fn partial_with_trace(
             let extended = hints.contains(&"vector_extended_outline");
             let follows_text = hints.contains(&"vector_rect_preview")
                 && (hints.contains(&"vector_rect_measured") || input.matte_omissions().contains(&"matte_nested_ink_bounds"));
+            let glyph_matte = input.matte_omissions().contains(&"matte_nested_ink_bounds");
             let mid = input.midtone().and_then(|(src, c, w)| Some((lookup(src)?, c, w)));
             let stroke = input.stroke_source().and_then(lookup);
             let overlay = input.overlay_source().and_then(lookup);
@@ -1187,7 +1191,7 @@ pub(super) fn partial_with_trace(
             if let Some(mut plate) = build_plate(input, clock, duration, colors) {
                 nested::install(pass, &mut plate);
                 link_shadow(&mut plate, shadow_id);
-                mark_plate(&mut plate, plates, extended, follows_text);
+                mark_plate(&mut plate, plates, extended, follows_text, glyph_matte);
                 if let Some(id) = stroke
                     && plate.params.get("stroke").is_some_and(|p| p.value == V::Bool(true))
                 {

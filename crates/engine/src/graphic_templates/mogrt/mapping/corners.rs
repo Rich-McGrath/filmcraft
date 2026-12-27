@@ -116,14 +116,26 @@ pub(super) fn bind_bands(t: &mut GraphicsTemplate) -> bool {
             return false;
         }
         for j in pending.drain(..) {
-            plan.push((j, id.to_owned(), color));
+            plan.push((j, i, id.to_owned(), color));
         }
     }
     if !pending.is_empty() || !shared || !ornament {
         return false;
     }
-    for (j, id, color) in plan {
+    // The same swatch may appear under multiple composition instances.
+    // Match the ink receiver only in the immediate parent of this frame.
+    for (j, frame, id, color) in plan {
+        let pass = V::Choice(frame as u32);
+        if let Some((parent, _)) = link(&t.layers[frame], "fc_nested_path").and_then(|s| s.rsplit_once('/')) {
+            let parent = parent.to_owned();
+            for l in &mut t.layers {
+                if l.params.contains_key("fc_nested_ink") && link(l, "fc_nested_path") == Some(parent.as_str()) && link(l, "fc_fill_link") == Some(&id) {
+                    set(l, "fc_glyph_pass", pass.clone());
+                }
+            }
+        }
         let l = &mut t.layers[j];
+        set(l, "fc_glyph_pass", pass);
         set(l, "fc_band_link", V::Text(id));
         set(l, "fc_band_color", V::Color(color));
         set(l, "fc_cutout_band", V::Bool(true));
@@ -179,7 +191,18 @@ fn cutouts_need_shared_frame_paint_and_keep_the_square_control_independent() {
     assert!(!bind_bands(&mut t));
     assert_eq!(t, before);
     t.layers.pop();
+    set(&mut t.layers[4], "fc_nested_path", V::Text("1/2/3".into()));
+    let mut receiver = shape();
+    set(&mut receiver, "fc_fill_link", V::Text("rim".into()));
+    set(&mut receiver, "fc_nested_ink", V::Bool(true));
+    set(&mut receiver, "fc_nested_path", V::Text("1/2".into()));
+    t.layers.push(receiver.clone());
+    set(&mut receiver, "fc_nested_path", V::Text("1/20".into()));
+    t.layers.push(receiver);
     assert!(bind_bands(&mut t));
+    assert_eq!(t.layers[3].params["fc_glyph_pass"].value, V::Choice(4));
+    assert_eq!(t.layers[5].params["fc_glyph_pass"].value, V::Choice(4));
+    assert!(!t.layers[6].params.contains_key("fc_glyph_pass"));
     assert_eq!(t.layers[0], corner);
     assert_eq!(link(&t.layers[1], "fc_fill_link"), Some("ornament"));
     assert_eq!(t.layers[1].params["fc_band_color"].value, V::Color([1., 0., 0., 1.]));

@@ -30,9 +30,11 @@ mod native_glow;
 mod radial;
 use radial::{Lighting, Radial};
 mod bands;
+mod mask_reuse;
 mod native_mask;
 mod nested;
 mod panel;
+mod passes;
 mod raster_cache;
 mod spatial;
 mod stage_d;
@@ -838,10 +840,20 @@ fn raster_masked(
         + radial.map_or(0., |r| r.pad())
         + ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
     let (x0, y0, w, h) = raster_window(bb, margin, cw, ch)?;
-    stage_d::window(masks, mask_matrix, (x0, y0, w, h));
-    let mask_time = stage_d::timer(stage_d::Field::Mask);
-    let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, mask_matrix, (x0, y0), w, h)?) };
-    drop(mask_time);
+    // Only plain grid passes leave the mask untouched and return before
+    // shadows or finishing. Geometry and paint still belong to each pass.
+    let grid_pass = ap.grid.as_ref().zip(ap.fill).filter(|_| {
+        !masks.is_empty()
+            && shape.is_some()
+            && ap.strokes.is_empty()
+            && ap.shadow.is_none()
+            && ap.gradient.is_none()
+            && ap.background.is_none()
+            && light.is_none()
+    });
+    let window = (x0, y0, w, h);
+    stage_d::record(stage_d::Field::Area, (w * h) as u64);
+    let clip = if masks.is_empty() || grid_pass.is_some() { None } else { Some(mask_reuse::compute(masks, mask_matrix, window)?) };
     let coverage_time = stage_d::timer(stage_d::Field::Coverage);
     let mut under = None;
     // Fitted animated rows use their outline centers for reflow. The
@@ -858,20 +870,16 @@ fn raster_masked(
         fitted_coverage(&mut cover);
     }
     drop(coverage_time);
+    if let Some((grid, color)) = grid_pass {
+        let alpha = mask_reuse::grid(masks, mask_matrix, window)?;
+        let _grid = stage_d::timer(stage_d::Field::Grid);
+        let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
+        let px = paint_grid(&cover, &alpha, color, layer_opacity, sample);
+        return Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
+    }
     if let Some(grid) = &ap.grid {
         let _grid = stage_d::timer(stage_d::Field::Grid);
         let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
-        if let (Some(alpha), Some(color)) = (&clip, ap.fill)
-            && shape.is_some()
-            && ap.strokes.is_empty()
-            && ap.shadow.is_none()
-            && ap.gradient.is_none()
-            && ap.background.is_none()
-            && light.is_none()
-        {
-            let px = paint_grid(&cover, alpha, color, layer_opacity, sample);
-            return Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
-        }
         cover.a.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             for (x, c) in row.iter_mut().enumerate() {
                 if *c > 0. {
@@ -1470,13 +1478,10 @@ fn paint_rasters(
     h: usize,
     layers: &[(usize, LayerSpec)],
 ) -> Vec<Arc<LayerRaster>> {
+    let _mask_window = mask_reuse::Frame::begin();
     let paint = GroupPaint::read(effects, t, canvas, m, layers.iter().map(|(i, s)| (*i, s)));
     let layout = bands::layout(effects, layers);
-    let mut strips = Vec::new();
-    let mut indices = Vec::new();
-    let mut carriers = Vec::new();
-    let mut active = Vec::new();
-    let mut count = 0;
+    let mut passes = passes::Collector::new(effects, layout);
     let mut rasters: Vec<_> = layers
         .iter()
         .filter_map(|(i, spec)| {
@@ -1498,51 +1503,15 @@ fn paint_rasters(
             if band && layout.is_none() {
                 return None;
             }
-            let raster = layer_at(e, t, spec, m, (w, h), GroupPaint { band: if band { layout.map(|v| v.size) } else { None }, ..paint }, space.as_mut())?;
+            let raster = layer_at(e, t, spec, m, (w, h), GroupPaint { band: if band { layout } else { None }, ..paint }, space.as_mut())?;
             stage_d::record(stage_d::Field::Visible, 1);
             let group = path.into_iter().enumerate().map(|(i, (id, alpha))| (id, alpha, space.as_mut().and_then(|s| s.clips[i].take()))).collect::<Vec<_>>();
             let item = if passthrough(e, t, spec) { (Vec::new(), nested::clip_leaf(raster, &group)?) } else { (group, raster) };
-            if layout.is_some() && band {
-                if let Some(link) = e.params.get("fc_band_link") {
-                    active.push(&link.value);
-                }
-                strips.push(item);
-                None
-            } else {
-                if layout.is_some() && e.params.contains_key("fc_text_instance") && matches!(spec.content, LayerContent::Text(_)) {
-                    indices.push(count);
-                }
-                if layout.is_some_and(|v| v.refit)
-                    && bands::old_carrier(e, spec)
-                    && let Some(link) = e.params.get("fc_fill_link")
-                {
-                    carriers.push((count, &link.value));
-                }
-                count += 1;
-                Some(item)
-            }
+            passes.collect(e, spec, item, band)
         })
         .collect();
     let _nested = stage_d::span(-3, t.0);
-    if !strips.is_empty()
-        && let Some(&start) = indices.first()
-        && indices.last() == Some(&(start + indices.len() - 1))
-    {
-        let range = start..start + indices.len();
-        let text = nested::compose(rasters[range.clone()].to_vec(), w, h);
-        let bands = nested::compose(strips, w, h);
-        if let Some(r) = bands::knockout(&text, &bands, w, h) {
-            rasters.splice(range, [(Vec::new(), r)]);
-            // The old projection and the refitted matte are two views of
-            // one paint pass. Only retire the matching fallback after the
-            // replacement has successfully produced coverage.
-            for (i, link) in carriers.into_iter().rev() {
-                if active.contains(&link) {
-                    rasters.remove(if i < start { i } else { i + 1 - indices.len() });
-                }
-            }
-        }
-    }
+    passes.apply(&mut rasters, w, h);
     nested::compose(rasters, w, h)
 }
 
@@ -1916,7 +1885,7 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
 }
 #[derive(Clone, Copy)]
 struct GroupPaint {
-    band: Option<(f32, f32)>,
+    band: Option<bands::Layout>,
     single_pass: bool,
     sweep: Option<Sweep>,
     displaced: bool,
@@ -1952,13 +1921,19 @@ fn layer_at(
     let mut masks = if matches!(panel, Some(panel::Panel::Reveal(1..=750)))
         && matches!(spec.content, LayerContent::Text(_))
         && effect.params.contains_key("fc_native_mask")
+        && (passes::legacy() || effect.params.contains_key("fc_fit_text_matte"))
     {
         Vec::new()
     } else {
         native_mask::at_skipping(effect, t, spec, space.as_ref().map_or(&[], |s| s.skip.as_slice()))?
     };
-    if let Some((width, height)) = band
-        && !native_mask::fit_band(&mut masks, width / spec.transform.scale.x.abs() as f32, height / spec.transform.scale.y.abs() as f32)
+    if let Some(bands::Layout { size: (width, height), refit }) = band
+        && !native_mask::fit_band(
+            &mut masks,
+            width / spec.transform.scale.x.abs() as f32,
+            height / spec.transform.scale.y.abs() as f32,
+            refit && !passes::legacy(),
+        )
     {
         return None;
     }
