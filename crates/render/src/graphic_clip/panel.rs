@@ -1331,6 +1331,10 @@ fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, open:
 // A perspective rail is made of an axis-aligned end and two diagonal
 // faces. Translate the entire family along its vanishing axis, keeping
 // the authored paint order so the foreground can still cross the trim.
+fn bank_offset(height: f64, clock: f64) -> f64 {
+    height * (0.102 + 0.04 * (1. - smooth((clock - 10.) / 15.)))
+}
+
 fn rail_offset([l, y, r, b]: [f32; 4], canvas: (u32, u32), clock: f64) -> f64 {
     let (width, h) = (f64::from(canvas.0), f64::from(canvas.1));
     let (x, top, w, dy) = (f64::from(l) - width * 0.5, f64::from(y), f64::from(r - l), f64::from(b - y));
@@ -1338,7 +1342,7 @@ fn rail_offset([l, y, r, b]: [f32; 4], canvas: (u32, u32), clock: f64) -> f64 {
         return 0.;
     }
     if x < 0. && (0.03..0.15).contains(&(w / h)) && (w - dy).abs() < w * 0.08 {
-        return h * (0.102 + 0.04 * (1. - smooth((clock - 10.) / 15.)));
+        return bank_offset(h, clock);
     }
     let cap = (0.03..0.125).contains(&(w / h)) && (w - dy).abs() < w * 0.12;
     let side = w.max(dy) > h * 0.15 && (w - dy).abs() < h * 0.15;
@@ -1413,7 +1417,7 @@ fn align_connected(parts: &[(usize, [f32; 4])], specs: &mut [LayerSpec], reverse
         if family.len() == caps {
             continue;
         }
-        let delta = height * (0.102 + 0.04 * (1. - smooth((clock - 10.) / 15.)));
+        let delta = bank_offset(height, clock);
         // Reverse-view caps have a wider horizontal inset. Apply the
         // correction to the whole extrusion, preserving its diagonal.
         let (dx, dy) = if reverse { (-height * 0.112, -height * 0.085) } else { (delta, delta) };
@@ -1640,6 +1644,27 @@ fn reverse_entry(height: f64, clock: f64, duration: f64) -> f64 {
     height * 1.1 * (1. - smooth((clock / duration - 0.33) / 0.56))
 }
 
+// The reverse bank descends from above as the plate unfolds.
+// The horizontal pan alone can bring its near faces across the lit
+// backing before the leading edge has reached the canvas. Complete
+// the vertical approach between the start and midpoint of the reveal.
+fn reverse_approach(height: f64, clock: f64, duration: f64) -> f64 {
+    if duration <= 0. {
+        return 0.;
+    }
+    height * (1. - smooth(clock / duration * 6. - 2.))
+}
+
+#[test]
+fn reverse_approach_hands_off_to_the_plate_at_the_editable_opening() {
+    assert_eq!(reverse_approach(900., 10., 30.), 900.);
+    assert_eq!(reverse_approach(900., 12.5, 30.), 450.);
+    assert_eq!(reverse_approach(1800., 25., 60.), 900.);
+    assert_eq!(reverse_approach(900., 15., 30.), 0.);
+    assert_eq!(reverse_approach(900., 30., 30.), 0.);
+    assert_eq!(reverse_approach(900., 0., 0.), 0.);
+}
+
 #[test]
 fn reverse_bank_enters_with_the_opening_control() {
     assert!(reverse_entry(900., 10., 30.) > 600.);
@@ -1680,6 +1705,46 @@ fn reverse_banks_share_offsets_across_a_diagonal_but_not_the_canvas() {
     assert_eq!(shift([900., 20., 1350., 470.]), 0.);
 }
 
+// The nearest square can be larger than the assembled blocks while
+// entering from below. Its two adjoining faces are still offscreen,
+// so seam matching alone leaves it in front of the receding bank.
+// Follow the bank along its diagonal until the opening takes over.
+fn incoming_cap([l, t, r, b]: [f32; 4], canvas: (u32, u32), clock: f64, duration: f64) -> f64 {
+    let h = canvas.1 as f32;
+    let side = r - l;
+    if duration <= 0.
+        || h <= 0.
+        || !(0.36..0.66).contains(&(side / h))
+        || (side - (b - t)).abs() > 0.08 * side
+        || l < 0.
+        || l >= t
+        || l >= canvas.0 as f32 * 0.5
+        || t < h * 0.5
+        || t >= h
+    {
+        return 0.;
+    }
+    let visible = smooth(f64::from((b / h - 0.8) / 0.2));
+    let entering = 1. - smooth((clock / duration - 1. / 3.) * 3.);
+    bank_offset(f64::from(h), clock) * visible * entering
+}
+
+#[test]
+fn entering_near_cap_moves_with_the_bank_only_while_its_sides_are_clipped() {
+    let canvas = (1600, 900);
+    let cap = [250., 590., 650., 990.];
+    let small = [150., 420., 200., 470.];
+    assert_eq!(incoming_cap(cap, canvas, 10., 30.), rail_offset(small, canvas, 10.));
+    let half = incoming_cap(cap, canvas, 15., 30.);
+    assert!(half > 0. && half < bank_offset(900., 15.));
+    assert_eq!(incoming_cap(cap, canvas, 15., 30.) / bank_offset(900., 15.), incoming_cap(cap, canvas, 10., 20.) / bank_offset(900., 10.));
+    assert_eq!(incoming_cap(cap, canvas, 25., 30.), 0.);
+    assert_eq!(incoming_cap(cap, canvas, 0., 0.), 0.);
+    for bounds in [small, [100., 100., 500., 500.], [100., 580., 700., 980.], [950., 590., 1350., 990.], [0., 0., 1600., 900.]] {
+        assert_eq!(incoming_cap(bounds, canvas, 10., 30.), 0.);
+    }
+}
+
 fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (u32, u32), alternate: bool, height: f64, clock: f64, duration: f64) {
     // Determine seam membership in original coordinates so individual
     // cap offsets cannot separate a surface from its attached sides.
@@ -1689,7 +1754,18 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
     // plate opens. Pan all faces together to preserve their shared seams.
     let pan = reverse_entry(height, clock, duration);
     if alternate {
+        let approach = reverse_approach(height, clock, duration);
         for (id, bounds) in parts {
+            // Translate connected surfaces together, including clipped
+            // sides whose projected aspect differs from the square cap.
+            // Full-canvas paint and the radial backing remain stationary.
+            let [l, t, r, b] = bounds.map(f64::from);
+            if approach > 0.
+                && (aligned.contains(&id) || ((0.03..2.5).contains(&((r - l) / height)) && b > t && ((r - l) - (b - t)).abs() < 0.25 * height))
+                && specs[id].appearance.gradient.as_ref().is_none_or(|g| g.radial.is_none())
+            {
+                specs[id].transform.position.y -= approach;
+            }
             if aligned.contains(&id) {
                 specs[id].transform.position.x -= pan;
                 continue;
@@ -1713,7 +1789,7 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
     } else {
         for (id, bounds) in parts {
             if !aligned.contains(&id) {
-                let shift = rail_offset(bounds, canvas, clock);
+                let shift = rail_offset(bounds, canvas, clock) + incoming_cap(bounds, canvas, clock, duration);
                 specs[id].transform.position.x += shift;
                 specs[id].transform.position.y += shift;
             }

@@ -137,11 +137,23 @@ pub(super) fn knockout(
         .par_chunks_mut(4 * width)
         .enumerate()
         .map_init(
-            || (super::Image::new(width, 1), LayerRaster { x: 0, y: 0, img: super::Image::new(width, 1), blend: Blend::Normal, encoded_over: false }),
-            |(matte, line), (index, ink)| {
+            || {
+                (
+                    super::Image::new(width, 1),
+                    LayerRaster { x: 0, y: 0, img: super::Image::new(width, 1), blend: Blend::Normal, encoded_over: false },
+                    vec![[1.0_f32, 1., 0.]; if passes.len() == 3 { width } else { 0 }],
+                )
+            },
+            |(matte, line, joint), (index, ink)| {
                 matte.px.fill(0.);
+                joint.fill([1., 1., 0.]);
                 for pass in &passes {
                     pass.union_row(&mut line.img.px, x, y + index as i32);
+                    for ([all, low, high], sample) in joint.iter_mut().zip(line.img.px.as_chunks::<4>().0) {
+                        *all *= sample[3];
+                        *low = low.min(sample[3]);
+                        *high = high.max(sample[3]);
+                    }
                     line.blend = pass.fragments[0].blend;
                     line.encoded_over = pass.fragments[0].encoded_over;
                     super::composite_row(&mut matte.px, line, 0, 0, 0..width as i32);
@@ -149,14 +161,23 @@ pub(super) fn knockout(
                 // Exclusive coverage: a fully opaque band punches through the
                 // glyph, and fractional alpha retains the corresponding fade.
                 let mut painted = false;
-                for (p, s) in ink.as_chunks_mut::<4>().0.iter_mut().zip(matte.px.as_chunks::<4>().0) {
+                for (i, (p, s)) in ink.as_chunks_mut::<4>().0.iter_mut().zip(matte.px.as_chunks::<4>().0).enumerate() {
                     if s[3] <= 0. {
                         continue;
                     }
                     painted = true;
                     let a = p[3];
+                    // A glyph under three coinciding color passes is
+                    // fully knocked out only where all three paints cut
+                    // it. The common coverage is their product. Keep
+                    // the uncovered text and restore the difference
+                    // with the combined, premultiplied strip paint.
+                    // Taper to ordinary knockout at a partially shared
+                    // edge so a trace of one pass cannot light the pixel.
+                    let [common, low, high] = joint.get(i).copied().unwrap_or_default();
+                    let restore = if high > 0. { (low / high) * a * (s[3] - common).max(0.) / s[3] } else { 0. };
                     for c in 0..4 {
-                        p[c] = p[c] * (1. - s[3]) + s[c] * (1. - a);
+                        p[c] = p[c] * (1. - s[3]) + s[c] * (1. - a + restore);
                     }
                 }
                 painted
@@ -189,6 +210,25 @@ mod tests {
         let passes = [(3, red.clone()), (2, red.clone()), (2, red), (1, blue)];
         let out = knockout(&[text], &passes, &[], 2, 1).unwrap();
         assert_eq!(&out.img.px[..4], &[0.375, 0., 0.5, 0.875]);
+    }
+    #[test]
+    fn coincident_half_coverage_knocks_out_each_pass_independently() {
+        let text = raster(0, &[1., 1., 1., 1.]);
+        let strip = raster(0, &[0.5, 0., 0., 0.5]);
+        let paints = [(1, strip.clone()), (2, strip.clone()), (3, strip)];
+        let out = knockout(&[text], &paints, &[], 1, 1).unwrap();
+        assert_eq!(out.img.px, [0.875, 0.125, 0.125, 0.875]);
+    }
+    #[test]
+    fn shared_edge_is_continuous_as_one_strip_enters() {
+        let pixel = |alpha| {
+            let text = raster(0, &[1.; 4]);
+            let strip = raster(0, &[0.5, 0., 0., 0.5]);
+            let paints = [(1, strip.clone()), (2, strip), (3, raster(0, &[alpha, 0., 0., alpha]))];
+            knockout(&[text], &paints, &[], 1, 1).unwrap().img.px[3]
+        };
+        assert!((pixel(0.0001) - pixel(0.)).abs() < 0.001);
+        assert!(pixel(0.25) > pixel(0.) && pixel(0.25) < pixel(0.5));
     }
     #[test]
     fn extension_requires_a_matching_active_pass_and_clips_to_view() {

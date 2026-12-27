@@ -179,6 +179,59 @@ fn dense_stroke(m: &Mask, width: f32, kind: StrokeKind) -> Mask {
     Mask { w: m.w, h: m.h, a }
 }
 
+// Pack the binary side of each edge. Repeat the last sample in a partial
+// word so the right border of the canvas does not introduce an edge.
+fn pack_row(row: &[f32], words: &mut [u16]) {
+    let pack = |chunk: &[f32; 16]| chunk.iter().enumerate().fold(0, |bits, (i, &c)| bits | (u16::from(c >= 0.5) << i));
+    let (blocks, tail) = row.as_chunks::<16>();
+    for (word, block) in words.iter_mut().zip(blocks) {
+        *word = pack(block);
+    }
+    if let Some(&last) = tail.last() {
+        let mut block = [last; 16];
+        block[..tail.len()].copy_from_slice(tail);
+        words[blocks.len()] = pack(&block);
+    }
+}
+
+// Compare 16 pixels with their four neighbors at once. Keep only three
+// packed rows and visit boundary seeds in the original scanline order.
+fn boundary_seeds(m: &Mask, kind: StrokeKind, mut visit: impl FnMut(usize, usize, bool) -> Option<()>) -> Option<()> {
+    let mut current = vec![0u16; m.w.div_ceil(16)];
+    pack_row(&m.a[..m.w], &mut current);
+    let mut above = current.clone();
+    let mut below = vec![0; current.len()];
+    for y in 0..m.h {
+        if y + 1 < m.h {
+            pack_row(&m.a[(y + 1) * m.w..][..m.w], &mut below);
+        } else {
+            below.copy_from_slice(&current);
+        }
+        for (i, &word) in current.iter().enumerate() {
+            let left = (word << 1) | if i == 0 { word & 1 } else { current[i - 1] >> 15 };
+            let right = (word >> 1) | if i + 1 == current.len() { word & 0x8000 } else { current[i + 1] << 15 };
+            let edges = (word ^ left) | (word ^ right) | (word ^ above[i]) | (word ^ below[i]);
+            let mut seeds = match kind {
+                StrokeKind::Outer => edges & word,
+                StrokeKind::Inner => edges & !word,
+                StrokeKind::Center => edges,
+            };
+            while seeds != 0 {
+                let bit = seeds.trailing_zeros();
+                let x = i * 16 + bit as usize;
+                if x >= m.w {
+                    break;
+                }
+                visit(x, y, word & (1 << bit) != 0)?;
+                seeds &= seeds - 1;
+            }
+        }
+        std::mem::swap(&mut above, &mut current);
+        std::mem::swap(&mut current, &mut below);
+    }
+    Some(())
+}
+
 // The nearest pixel of opposite coverage must touch the boundary in
 // at least one cardinal direction. Outside the stroke radius only the
 // sign matters. Store squared distances in the narrow band around those
@@ -191,34 +244,20 @@ fn edge_stroke(m: &Mask, width: f32, kind: StrokeKind) -> Option<Mask> {
     let radius = reach.ceil() as usize + 1;
     let mut budget = m.a.len().saturating_mul(12) / ((2 * radius + 1) * (2 * radius + 1));
     let mut distances = vec![u16::MAX; m.a.len()];
-    let inside = |i: usize| m.a[i] >= 0.5;
-    for y in 0..m.h {
-        for x in 0..m.w {
-            let i = y * m.w + x;
-            let seed = inside(i);
-            if (kind == StrokeKind::Outer && !seed) || (kind == StrokeKind::Inner && seed) {
-                continue;
-            }
-            if (x == 0 || inside(i - 1) == seed)
-                && (x + 1 == m.w || inside(i + 1) == seed)
-                && (y == 0 || inside(i - m.w) == seed)
-                && (y + 1 == m.h || inside(i + m.w) == seed)
-            {
-                continue;
-            }
-            budget = budget.checked_sub(1)?;
-            for row in y.saturating_sub(radius)..=(y + radius).min(m.h - 1) {
-                let dy = row.abs_diff(y);
-                for col in x.saturating_sub(radius)..=(x + radius).min(m.w - 1) {
-                    let j = row * m.w + col;
-                    if inside(j) != seed {
-                        let dx = col.abs_diff(x);
-                        distances[j] = distances[j].min((dx * dx + dy * dy) as u16);
-                    }
+    boundary_seeds(m, kind, |x, y, seed| {
+        budget = budget.checked_sub(1)?;
+        for row in y.saturating_sub(radius)..=(y + radius).min(m.h - 1) {
+            let dy = row.abs_diff(y);
+            for col in x.saturating_sub(radius)..=(x + radius).min(m.w - 1) {
+                let j = row * m.w + col;
+                if (m.a[j] >= 0.5) != seed {
+                    let dx = col.abs_diff(x);
+                    distances[j] = distances[j].min((dx * dx + dy * dy) as u16);
                 }
             }
         }
-    }
+        Some(())
+    })?;
     let a = distances
         .into_iter()
         .zip(&m.a)
@@ -520,6 +559,62 @@ mod tests {
                 for ((&d, &c), &value) in sd.iter().zip(&m.a).zip(&actual.a) {
                     assert_eq!(value, stroke_pixel(d, c, width, kind));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_stroke_seeds_match_clipped_neighbors() {
+        for w in [1, 2, 15, 16, 17, 31, 32, 33, 65, 513] {
+            for h in [1, 2, 21] {
+                let mut m = Mask::new(w, h);
+                for (i, c) in m.a.iter_mut().enumerate() {
+                    *c = [0., 0.49, 0.5, 0.51, 1., f32::NAN, 0., 1., 1.][(i * 5 + i / 17) % 9];
+                }
+                let inside = |x: usize, y: usize| m.a[y * w + x] >= 0.5;
+                for kind in [StrokeKind::Outer, StrokeKind::Center, StrokeKind::Inner] {
+                    let mut expected = Vec::new();
+                    for y in 0..h {
+                        for x in 0..w {
+                            let seed = inside(x, y);
+                            if (kind == StrokeKind::Outer && !seed) || (kind == StrokeKind::Inner && seed) {
+                                continue;
+                            }
+                            if (x > 0 && inside(x - 1, y) != seed)
+                                || (x + 1 < w && inside(x + 1, y) != seed)
+                                || (y > 0 && inside(x, y - 1) != seed)
+                                || (y + 1 < h && inside(x, y + 1) != seed)
+                            {
+                                expected.push((x, y, seed));
+                            }
+                        }
+                    }
+                    let mut actual = Vec::new();
+                    boundary_seeds(&m, kind, |x, y, seed| {
+                        actual.push((x, y, seed));
+                        Some(())
+                    })
+                    .unwrap();
+                    assert_eq!(actual, expected, "{w} × {h} {kind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_strokes_match_dense_across_word_boundaries() {
+        for w in [256, 257] {
+            let mut m = Mask::new(w, 151);
+            for (y, row) in m.a.chunks_exact_mut(w).enumerate() {
+                let start = y / 16 * 16;
+                row[start..].fill(1.);
+                row[start] = [0.2, 0.5, 0.8][y % 3];
+                row[w - 1] = if y >= 100 { 0. } else { 1. };
+            }
+            for kind in [StrokeKind::Outer, StrokeKind::Center, StrokeKind::Inner] {
+                let actual = edge_stroke(&m, 2.5, kind).unwrap();
+                let expected = dense_stroke(&m, 2.5, kind);
+                assert!(actual.a.iter().zip(expected.a).all(|(a, b)| a.to_bits() == b.to_bits()), "{w} {kind:?}");
             }
         }
     }

@@ -7,7 +7,9 @@ fn displaced_filter_preserves_premultiplied_color_and_coverage() {
     let center = 12 * 4;
     image.px[center..center + 4].copy_from_slice(&[0.5, 0.25, 0., 1.]);
     filter_displaced_plane::<4>(&mut image.px, image.w, image.h);
-    assert_eq!(image.px[center + 3], 0.75 * 0.75);
+    assert_eq!(image.px[center + 3], 0.75);
+    assert_eq!(image.px[center + 7], 0.125);
+    assert_eq!(image.px[center + 4 * image.w + 3], 0.);
     let mut area = 0.;
     for &[r, g, b, a] in image.px.as_chunks::<4>().0 {
         assert_eq!([r, g, b], [a * 0.5, a * 0.25, 0.]);
