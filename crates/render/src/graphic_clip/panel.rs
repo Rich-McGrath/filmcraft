@@ -11,7 +11,7 @@ pub(super) enum Panel {
     Face,
     Rail(Option<(usize, [u32; 3], u8)>),
     BackRail(u32, u32, Option<(usize, [u32; 3], u8)>),
-    ReturnFace(u32, u32),
+    ReturnFace(u32, u32, u8),
     ReverseRail(Option<(usize, [u32; 3])>),
     Plate,
     End,
@@ -112,7 +112,10 @@ impl Panel {
                 return None;
             }
             let linear = premul_linear([ink[0], ink[1], ink[2], 1.]);
-            let scale = linear[peak(ink)].max(0.01);
+            // Painted shadows encode a fraction of the original swatch's
+            // intensity. Normalizing against the replacement would erase
+            // the brightness component of a color edit.
+            let scale = filmcraft_color::srgb_to_linear(base[channel]);
             Some(Self::Shade(channel, std::array::from_fn(|i| (linear[i] / scale).to_bits())))
         }
     }
@@ -155,7 +158,7 @@ impl Panel {
         .then_some(Self::Rail(shade))
         .or_else(|| {
             (masks.first().is_some_and(|m| m.outline) && side > 0.08 && b - y > 0.08 * h as f32 && ((r - x) - (b - y)).abs() < h as f32 * 0.25)
-                .then_some(Self::ReturnFace(w as u32, h as u32))
+                .then_some(Self::ReturnFace(w as u32, h as u32, openness))
         })
     }
     pub(super) fn paint(self, r: &mut LayerRaster, spec: &LayerSpec, m: &Xform, masks: &[native_mask::Sample]) {
@@ -163,11 +166,14 @@ impl Panel {
             // Recolor only a residual, saturated dark shade after overlays.
             // Preserve luminance variation and the premultiplied alpha.
             let tint = tint.map(f32::from_bits);
+            // Limit exposure once for all channels to preserve the hue.
+            let limit = 1. / tint[0].max(tint[1]).max(tint[2]).max(1.);
             for pixel in r.img.px.as_chunks_mut::<4>().0 {
                 let peak = pixel[channel];
                 if peak > 0. && peak < 0.32 * pixel[3] && pixel[(channel + 1) % 3] < peak * 0.55 && pixel[(channel + 2) % 3] < peak * 0.55 {
+                    let peak = peak.min(limit * pixel[3]);
                     for i in 0..3 {
-                        pixel[i] = tint[i] * peak;
+                        pixel[i] = (tint[i] * peak).min(pixel[3]);
                     }
                 }
             }
@@ -178,11 +184,19 @@ impl Panel {
         if w < 1. || h < 1. {
             return;
         }
-        if let Self::ReturnFace(cw, ch) = self {
+        if let Self::ReturnFace(cw, ch, phase) = self {
             return_face(r, cw as usize, ch as usize);
+            // The reflected light becomes visible as the projected side
+            // turns out. Include its phase in the raster identity.
+            if phase > 0 {
+                let gain = f32::from(phase) / 255.;
+                for pixel in r.img.px.as_chunks_mut::<4>().0 {
+                    reflected_sky(pixel, gain);
+                }
+            }
             return;
         }
-        if let Self::BackRail(_, _, Some((channel, tint, _))) | Self::Rail(Some((channel, tint, _))) = self {
+        if let Self::BackRail(_, _, Some((channel, tint, _))) = self {
             Self::Shade(channel, tint).paint(r, spec, m, masks);
         }
         if let Self::BackRail(cw, ch, shade) = self {
@@ -201,7 +215,12 @@ impl Panel {
             return;
         }
         if let Self::Rail(shade) = self {
-            extrude(r, [x, y, w, h], shade.map(|v| v.2));
+            let bounds = [x, y, w, h];
+            let cap = rail_cap(r, bounds);
+            if let Some((channel, tint, _)) = shade {
+                Self::Shade(channel, tint).paint(r, spec, m, masks);
+            }
+            extrude(r, bounds, shade.map(|v| v.2), cap);
             return;
         }
         if let Self::Reveal(visible) = self {
@@ -383,6 +402,43 @@ fn reverse_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
     r.y = top;
 }
 
+// The pale sides face the same cool environment as the lower rim.
+// Use the reflected fraction of the pigment already on the surface,
+// including any lighting applied to its swatch. A white highlight
+// has no headroom and a neutral or warm face reflects no blue tint.
+fn reflected_sky(pixel: &mut [f32; 4], gain: f32) {
+    let [r, g, b, a] = *pixel;
+    if a <= 0. || r <= 0.12 * a || !(r < g && g < b) || b >= a {
+        return;
+    }
+    let pale = ((r / a - 0.12) * 8.).min(1.);
+    let bounce = pale * (b - r) / b * (a - b) * gain;
+    for (c, gain) in pixel[..3].iter_mut().zip(sweep::COOL_REFLECTION) {
+        *c += bounce * gain;
+    }
+}
+
+#[test]
+fn projected_shadow_picks_up_cool_light_without_changing_coverage() {
+    let sample = |mut pixel| {
+        reflected_sky(&mut pixel, 1.);
+        pixel
+    };
+    for ink in [[0.; 4], [0.45; 4], [0.5, 0.3, 0.25, 0.6], [0.01, 0.08, 0.21, 0.5], [0.8, 0.9, 1., 1.]] {
+        assert_eq!(sample(ink), ink);
+    }
+    let ink = [0.35, 0.42, 0.5, 1.];
+    let lit = sample(ink);
+    let mut rising = ink;
+    reflected_sky(&mut rising, 0.);
+    assert_eq!(rising, ink);
+    reflected_sky(&mut rising, 0.5);
+    assert!(rising[2] > ink[2] && rising[2] < lit[2]);
+    assert_eq!(lit[3], ink[3]);
+    assert!(lit[2] < lit[3] && lit[2] - ink[2] > lit[1] - ink[1] && lit[1] - ink[1] > lit[0] - ink[0]);
+    assert_eq!(sample(ink.map(|v| v * 0.5)), lit.map(|v| v * 0.5));
+}
+
 fn projected_edge(r: &LayerRaster, left: bool, h: f32) -> Option<(i32, [f32; 4])> {
     let trace = |y: i32| {
         let row = usize::try_from(y - r.y).ok()?;
@@ -395,9 +451,21 @@ fn projected_edge(r: &LayerRaster, left: bool, h: f32) -> Option<(i32, [f32; 4])
         let j = if left { i.saturating_sub(2) } else { (i + 2).min(span.len() - 1) };
         pale(&span[j]).then_some((r.x + i as i32 - y, span[j]))
     };
-    let y = (h * if left { 0.34 } else { 0.84 }) as i32;
+    let anchor = (h * if left { 0.34 } else { 0.84 }) as i32;
+    let step = ((h * 0.06) as i32).max(1);
+    // When a moving side is clipped above or below the usual sample
+    // line, move both samples onto the remaining edge. Require a third
+    // agreeing point for the extrapolation outside the original span.
+    let last = r.y + r.img.h as i32 - 1;
+    if last - r.y < step {
+        return None;
+    }
+    let y = anchor.clamp(r.y, last - step);
     let (axis, ink) = trace(y)?;
-    let (other, _) = trace(y + (h * 0.06) as i32)?;
+    let (other, _) = trace(y + step)?;
+    if y != anchor && (axis - trace(y + step / 2)?.0).abs() > 1 {
+        return None;
+    }
     let zone = if left { -0.26..-0.11 } else { 0.59..0.82 };
     if (axis - other).abs() > 2 || !zone.contains(&(axis as f32 / h)) {
         return None;
@@ -615,19 +683,26 @@ fn live_rails() -> bool {
 fn rail_peak(ink: [f32; 4], phase: Option<u8>) -> f32 {
     if phase.is_some() { ink[0].max(ink[1]).max(ink[2]) } else { ink[2] }
 }
-fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], phase: Option<u8>) {
+// Determine the lip geometry before a swatch edit changes the exposure.
+fn rail_cap(r: &LayerRaster, [x, y, w, h]: [f32; 4]) -> Option<(usize, [f32; 4])> {
     let (left, top) = (x - r.x as f32, y - r.y as f32);
     let (cx, cy) = ((left + w * 0.5) as usize, (top + h * 0.5) as usize);
     if cx >= r.img.w || cy >= r.img.h || w > 256. || h > 256. {
-        return;
+        return None;
     }
-    let ink = r.img.px.as_chunks::<4>().0[cy * r.img.w + cx];
+    let index = cy * r.img.w + cx;
+    Some((index, r.img.px.as_chunks::<4>().0[index]))
+}
+fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], phase: Option<u8>, cap: Option<(usize, [f32; 4])>) {
+    let Some((cap, original)) = cap else { return };
+    let (left, top) = (x - r.x as f32, y - r.y as f32);
+    let ink = r.img.px.as_chunks::<4>().0[cap];
     if ink[3] <= 0. || (phase.is_none() && ink[2] <= ink[0]) {
         return;
     }
     // The recessed channel has a lip outside the square cap.
     // Open that lip gradually along the receding faces.
-    let lip = if rail_peak(ink, phase) < ink[3] * 0.2 { w * 0.11 } else { 0. };
+    let lip = if rail_peak(original, phase) < original[3] * 0.2 { w * 0.11 } else { 0. };
     let len = (w * 12.).ceil() as usize;
     if (r.img.w + len).saturating_mul(r.img.h + len) > 4 << 20 {
         return;
@@ -1810,6 +1885,44 @@ fn upper_line_clearance_respects_disjoint_and_duplicate_rows() {
 }
 
 #[test]
+fn residual_shades_follow_swatch_exposure_and_preserve_coverage() {
+    use filmcraft_geom::Vec2;
+    use filmcraft_project::{Param, graphic::new_shape_layer};
+    let base = [0., 0., 0.5, 1.];
+    let mut e = new_shape_layer(0, Vec2::new(2., 2.), Vec2::new(4., 4.), vec![]);
+    e.params.insert("fc_panel_preview".into(), Param::new(V::Bool(true)));
+    e.params.insert("fc_shade_base".into(), Param::new(V::Color(base)));
+    let spec = super::eval_layer(&e, Tick::ZERO, (16, 16)).unwrap();
+    let mut paint = |replacement, ink| {
+        e.params.insert("fc_shade_color".into(), Param::new(V::Color(replacement)));
+        let mut raster = LayerRaster { x: 0, y: 0, img: super::Image::filled(1, 1, ink), blend: super::Blend::Normal, encoded_over: false };
+        if let Some(panel) = Panel::read(&e, Tick::ZERO) {
+            panel.paint(&mut raster, &spec, &xform(&layer_matrix(&spec)), &[]);
+        }
+        raster.img.get(0, 0)
+    };
+    let source = premul_linear(base)[2];
+    for replacement in [[1., 0.5, 0., 1.], [0.25, 0.1, 0., 1.]] {
+        for fraction in [0.25, 0.5, 1.] {
+            let ink = [0., 0., source * fraction * 0.5, 0.5];
+            let output = paint(replacement, ink);
+            let expected = premul_linear(replacement);
+            assert_eq!(output[3], 0.5);
+            for i in 0..3 {
+                assert!((output[i] - expected[i] * fraction * 0.5).abs() < 1e-6);
+            }
+            assert_eq!(paint(base, ink), ink);
+        }
+        for ink in [[0.; 4], [0.1, 0.1, 0.1, 0.5], [0., 0., 0.5, 0.5]] {
+            assert_eq!(paint(replacement, ink), ink);
+        }
+    }
+    let clipped = paint([1., 0.5, 0., 1.], [0., 0., 0.15, 0.5]);
+    assert_eq!(clipped[3], 0.5);
+    assert!((clipped[0] - 0.5).abs() < 1e-6 && (clipped[1] - source * 0.5).abs() < 1e-6);
+}
+
+#[test]
 fn tint_keeps_alpha_and_leaves_unrelated_paints_alone() {
     let colors = [[0., 0.25, 0.5, 1.], [0.8, 0.4, 0., 1.]];
     let mut ink = [0., 0.125, 0.25, 0.4];
@@ -1877,7 +1990,9 @@ fn edited_warm_cap_keeps_projected_faces() {
     for pixel in r.img.px.as_chunks_mut::<4>().0 {
         *pixel = [0.5, 0.1, 0., 0.5];
     }
-    extrude(&mut r, [10., 20., 4., 4.], Some(255));
+    let bounds = [10., 20., 4., 4.];
+    let cap = rail_cap(&r, bounds);
+    extrude(&mut r, bounds, Some(255), cap);
     let face = r.img.get(4, 3);
     assert_eq!(face[3], 0.5);
     assert!(face[0] > face[1] && face[2] == 0.);
@@ -1888,7 +2003,9 @@ fn projected_faces_touch_and_keep_the_cap_color() {
     for pixel in r.img.px.as_chunks_mut::<4>().0 {
         *pixel = [0.2, 0.3, 0.5, 1.];
     }
-    extrude(&mut r, [10., 20., 4., 4.], Some(255));
+    let bounds = [10., 20., 4., 4.];
+    let cap = rail_cap(&r, bounds);
+    extrude(&mut r, bounds, Some(255), cap);
     let at = |x: usize, y: usize| r.img.px.as_chunks::<4>().0[y * r.img.w + x];
     assert_eq!(at(3, 3), [0.2, 0.3, 0.5, 1.]);
     assert_eq!(at(4, 3)[3], 1.);
@@ -1977,6 +2094,18 @@ fn dots_keep_coverage_and_clear_pixels() {
     assert_eq!(pixels[0], [0.; 4]);
     assert!(pixels[1..].iter().all(|c| c[3] == 0.5));
     assert!(pixels[1..].iter().any(|c| c[0] > 0.1));
+}
+
+#[test]
+fn a_cropped_side_needs_a_continuous_diagonal() {
+    let mut r = LayerRaster { x: 0, y: 45, img: super::Image::new(100, 30), blend: super::Blend::Normal, encoded_over: false };
+    let paint = [0.4, 0.6, 0.9, 1.];
+    for y in 0..30 {
+        r.img.px.as_chunks_mut::<4>().0[y * 100..=y * 100 + 29 + y].fill(paint);
+    }
+    assert_eq!(projected_edge(&r, true, 100.), Some((-16, paint)));
+    r.img.px.as_chunks_mut::<4>().0[300..400].fill([0.; 4]);
+    assert_eq!(projected_edge(&r, true, 100.), None);
 }
 
 #[test]

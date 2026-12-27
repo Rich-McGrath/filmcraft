@@ -2,6 +2,8 @@
 use super::super::{Affine, apply, invert_xform, xform};
 use super::{EffectInstance, LayerRaster, Tick, active};
 
+pub(super) const COOL_REFLECTION: [f32; 3] = [0.02, 0.24, 0.56];
+
 #[derive(Clone, Copy, Hash)]
 pub(in crate::graphic_clip) struct Sweep {
     inverse: [u32; 6],
@@ -113,7 +115,8 @@ fn shade(p: &mut [f32; 4], dy: f32, fade: f32) {
     let shadow = 1. - (fade * 0.94).min(0.96) * (1. - pale.max(accent)) * (1. - lit) * (1. - distance * distance).clamp(0., 1.);
     let bounce = lit * fade / (1. + dy.max(0.) * 7.).powi(2);
     let cool = ((p[2] - p[0]) * 6. / a).clamp(0., 1.);
-    let tint = [0.02 * cool + 0.43 * warm + 0.25 * accent, 0.24 * cool + 0.44 * warm, 0.56 * cool + 0.45 * warm];
+    let [r, g, b] = COOL_REFLECTION;
+    let tint = [r * cool + 0.43 * warm + 0.25 * accent, g * cool + 0.44 * warm, b * cool + 0.45 * warm];
     for (v, reflection) in p[..3].iter_mut().zip(tint) {
         *v = (*v * shadow + a * reflection * bounce).min(a);
     }

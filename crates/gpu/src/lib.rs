@@ -53,6 +53,39 @@ pub use mask::GpuMask;
 pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+// Upload keys use Arc::as_ptr. A weak reference reserves the Arc allocation
+// at that address even after the Vec and its pixel storage are dropped.
+// Float layers have already been copied into an independent GPU texture.
+// Keep the original ownership for the other formats, including NV12 surfaces.
+enum UploadIdentity {
+    Float { _storage: std::sync::Weak<Vec<f32>> },
+    Source { _pixels: PixelData },
+}
+
+impl UploadIdentity {
+    fn new(data: &PixelData) -> Self {
+        match data {
+            PixelData::RgbaF32(pixels) => Self::Float { _storage: Arc::downgrade(pixels) },
+            _ => Self::Source { _pixels: data.clone() },
+        }
+    }
+}
+
+#[test]
+fn float_upload_identity_reserves_address_without_retaining_pixels() {
+    let mut pixels = Arc::new(vec![0.75f32; 64]);
+    let address = Arc::as_ptr(&pixels);
+    let identity = UploadIdentity::new(&PixelData::RgbaF32(pixels.clone()));
+    assert_eq!(Arc::strong_count(&pixels), 1);
+    assert_eq!(Arc::weak_count(&pixels), 1);
+    // An edit through make_mut must acquire a different upload key.
+    Arc::make_mut(&mut pixels)[0] = 0.25;
+    assert_ne!(Arc::as_ptr(&pixels), address);
+    let UploadIdentity::Float { _storage: storage } = identity else { panic!("expected float upload") };
+    assert_eq!(storage.as_ptr(), address);
+    assert!(storage.upgrade().is_none());
+}
+
 struct Uploaded {
     /// Y, Cb, Cr (or the RGBA texture) and the alpha plane (the dummy texture when there is none).
     views: [wgpu::TextureView; 4],
@@ -62,9 +95,7 @@ struct Uploaded {
     alpha_scale: f32,
     chroma: (u32, u32),
     last_used: u64,
-    /// The uploaded pixel buffers, kept alive while cached: the cache key is the buffer address,
-    /// and a freed buffer's address can be reused by a different frame (stale texture).
-    _pixels: PixelData,
+    _identity: UploadIdentity,
 }
 
 pub struct GpuCompositor {
@@ -256,11 +287,56 @@ const CHUNK: usize = 1 << 15;
 fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
     let mut out = vec![0u8; v.len() * 2];
     out.par_chunks_mut(CHUNK * 2).zip(v.par_chunks(CHUNK)).for_each(|(o, s)| {
-        for (o, x) in o.as_chunks_mut::<2>().0.iter_mut().zip(s) {
-            o.copy_from_slice(&f32_to_f16(*x).to_le_bytes());
+        let (blocks, tail) = s.as_chunks::<8>();
+        let (dest, rest) = o.as_chunks_mut::<2>().0.as_chunks_mut::<8>();
+        for (block, output) in blocks.iter().zip(dest) {
+            // Test two RGBA texels together. Zeros and normal half values
+            // use only shifts and integer arithmetic in the conversion.
+            let bits = block.map(f32::to_bits);
+            let ordinary = bits.iter().fold(true, |ok, &x| {
+                let magnitude = x & 0x7fff_ffff;
+                ok & ((magnitude == 0) | (0x3880_0000..0x4780_0000).contains(&magnitude))
+            });
+            *output = if ordinary {
+                bits.map(|x| {
+                    // Round the whole magnitude, carrying into the exponent,
+                    // and remove the bias difference (127 - 15). Saturating
+                    // subtraction also maps either signed zero to magnitude 0.
+                    let rounded = ((x & 0x7fff_ffff) + 0xfff + ((x >> 13) & 1)) >> 13;
+                    let sign = (x >> 16) & 0x8000;
+                    ((sign | rounded.saturating_sub(112 << 10)) as u16).to_le_bytes()
+                })
+            } else {
+                block.map(|v| f32_to_f16(v).to_le_bytes())
+            };
+        }
+        for (o, &x) in rest.iter_mut().zip(tail) {
+            *o = f32_to_f16(x).to_le_bytes();
         }
     });
     out
+}
+
+#[test]
+fn packed_half_upload_matches_scalar_bytes() {
+    let mut samples = Vec::new();
+    for half in 0x400u16..0x7c00 {
+        let base = f16_to_f32(half).to_bits();
+        for extra in [0, 4095, 4096, 4097, 8191] {
+            let v = f32::from_bits(base + extra);
+            samples.extend([v, -v, 0., -0.]);
+        }
+    }
+    for exponent in 0..=255u32 {
+        let base = exponent << 23;
+        for mantissa in [0, 1, 0x7f_ffff] {
+            let v = f32::from_bits(base | mantissa);
+            samples.extend([v, 0., -v, 0.5, 1., 0.125, 0., -0.]);
+        }
+    }
+    samples.extend([1., -0., f32::NAN]);
+    let expected: Vec<_> = samples.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect();
+    assert_eq!(f32_to_f16_bytes(&samples), expected);
 }
 
 /// Half floats of `code / 2^bits` for every 16-bit code (built once per bit depth).
@@ -675,7 +751,7 @@ impl GpuCompositor {
                         alpha_scale: 0.0,
                         chroma: (w / 2, h / 2),
                         last_used: self.clock,
-                        _pixels: f.data.clone(),
+                        _identity: UploadIdentity::new(&f.data),
                     }
                 } else if let Ok(cpu) = f.cpu_pixels() {
                     return self.upload(&cpu, None);
@@ -693,7 +769,7 @@ impl GpuCompositor {
                     alpha_scale: 0.0,
                     chroma: (w, h),
                     last_used: self.clock,
-                    _pixels: f.data.clone(),
+                    _identity: UploadIdentity::new(&f.data),
                 }
             }
             PixelData::RgbaF32(d) => {
@@ -713,7 +789,7 @@ impl GpuCompositor {
                     alpha_scale: 0.0,
                     chroma: (w, h),
                     last_used: self.clock,
-                    _pixels: f.data.clone(),
+                    _identity: UploadIdentity::new(&f.data),
                 }
             }
             PixelData::Yuv8 { planes, chroma, alpha } => {
@@ -731,7 +807,7 @@ impl GpuCompositor {
                     alpha_scale,
                     chroma: (cw, ch),
                     last_used: self.clock,
-                    _pixels: f.data.clone(),
+                    _identity: UploadIdentity::new(&f.data),
                 }
             }
             PixelData::Yuv16 { planes, chroma, bits, alpha } => {
@@ -771,7 +847,7 @@ impl GpuCompositor {
                     alpha_scale,
                     chroma: (cw, ch),
                     last_used: self.clock,
-                    _pixels: f.data.clone(),
+                    _identity: UploadIdentity::new(&f.data),
                 }
             }
         };
