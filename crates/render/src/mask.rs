@@ -87,6 +87,35 @@ fn seg_dist2(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
     ex * ex + ey * ey
 }
 
+// Batch a long feather band into independent samples. Keep the original
+// projection and rounding order, including the absolute pixel index.
+// Packed signed conversions are available on the baseline x86 target.
+#[inline]
+fn update_band(out: &mut [f32], lo: usize, left: f32, step: f32, py: f32, a: [f32; 2], c: [f32; 2]) {
+    let mut x = lo;
+    let mut rest = out;
+    if lo.saturating_add(rest.len()) <= i32::MAX as usize {
+        let (blocks, tail) = rest.as_chunks_mut::<8>();
+        for block in blocks {
+            let first = x as i32;
+            *block = std::array::from_fn(|j| {
+                let px = left + ((first + j as i32) as f32 + 0.5) * step;
+                let d2 = seg_dist2(px, py, a, c);
+                // The accumulator starts at the squared band radius. A
+                // degenerate projection must never replace a finite value.
+                if d2 < block[j] { d2 } else { block[j] }
+            });
+            x += 8;
+        }
+        rest = tail;
+    }
+    for d2 in rest {
+        let px = left + (x as f32 + 0.5) * step;
+        *d2 = d2.min(seg_dist2(px, py, a, c));
+        x += 1;
+    }
+}
+
 // Bound the part of a long diagonal that can reach this row. Any
 // contributing closest point must lie within b in BOTH axes. Use the
 // same rounded deltas as seg_dist2, with slack for the f32 product and
@@ -171,9 +200,7 @@ pub(crate) fn mask_row(m: &FlatMask, py: f32, left: f32, step: f32, out: &mut [f
                 } else {
                     bands[0] = (0, out.len());
                 }
-                for (i, d2) in out[lo..hi].iter_mut().enumerate() {
-                    *d2 = d2.min(seg_dist2(px_at(lo + i), py, a, c));
-                }
+                update_band(&mut out[lo..hi], lo, left, step, py, a, c);
             }
         }
     }
@@ -342,6 +369,22 @@ mod tests {
     use super::*;
     use filmcraft_geom::Vec2;
     use filmcraft_project::MaskPath;
+
+    #[test]
+    fn batched_feather_distances_match_independent_point_projections() {
+        for (start, len, left, step) in [(0, 7, 0., 1.), (137, 1919, -183.1, 0.37), (9, 256, -13., 2.25)] {
+            let mut actual = vec![512.25; len];
+            let mut expected = actual.clone();
+            for (a, b) in [([9., 4.], [9., 4.]), ([-60., 3.75], [305., 74.1]), ([29., 71.], [-28., -81.])] {
+                update_band(&mut actual, start, left, step, 25.3, a, b);
+                for (j, distance) in expected.iter_mut().enumerate() {
+                    let px = left + ((start + j) as f32 + 0.5) * step;
+                    *distance = distance.min(seg_dist2(px, 25.3, a, b));
+                }
+                assert!(actual.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
 
     fn mask(path: MaskPath, feather: f64) -> Mask {
         let mut m = Mask::new("m", path);

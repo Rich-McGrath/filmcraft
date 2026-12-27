@@ -64,9 +64,9 @@ impl Sweep {
                     let weights = (first..r.img.w).map(at).take_while(|u| (0.4..=1.).contains(u)).map(|u| falloff(u, gain)).collect::<Vec<_>>();
                     (first, weights)
                 });
-                for (p, &fade) in row.as_chunks_mut::<4>().0[*first..].iter_mut().zip(weights.iter()) {
+                for (p, &light) in row.as_chunks_mut::<4>().0[*first..].iter_mut().zip(weights.iter()) {
                     if p[3] > 0. {
-                        shade(p, dy, fade);
+                        shade(p, dy, light);
                     }
                 }
                 continue;
@@ -93,12 +93,16 @@ fn graze(p: &mut [f32; 4], u: f32, dy: f32, gain: f32) {
     shade(p, dy, falloff(u, gain));
 }
 
-fn falloff(u: f32, gain: f32) -> f32 {
+fn falloff(u: f32, gain: f32) -> [f32; 2] {
     let side = ((u - 0.4) * 2.4).clamp(0., 1.);
-    side * side * (3. - 2. * side) * gain
+    let grazing = side * side * (3. - 2. * side);
+    // Approximate the change in angle across the bevel with the
+    // existing sweep. A clear coat reflects about 4% at normal
+    // incidence and approaches a mirror at grazing incidence.
+    [grazing * gain, 0.04 + 0.96 * grazing.powi(5)]
 }
 
-fn shade(p: &mut [f32; 4], dy: f32, fade: f32) {
+fn shade(p: &mut [f32; 4], dy: f32, [fade, gloss]: [f32; 2]) {
     let a = p[3];
     if a <= 0. {
         return;
@@ -113,12 +117,47 @@ fn shade(p: &mut [f32; 4], dy: f32, fade: f32) {
     let warm = ((p[0] - p[2]) * 5. / a).clamp(0., 1.);
     let distance = dy.min(0.) / (0.09 + 0.07 * warm);
     let shadow = 1. - (fade * 0.94).min(0.96) * (1. - pale.max(accent)) * (1. - lit) * (1. - distance * distance).clamp(0., 1.);
-    let bounce = lit * fade / (1. + dy.max(0.) * 7.).powi(2);
+    if lit == 0. {
+        for c in &mut p[..3] {
+            *c = (*c * shadow).min(a);
+        }
+        return;
+    }
+    // Diffuse light travels across the surface at a fixed height, so
+    // its squared distance is the sum of squares. Keep the sharp rim
+    // for the coat. Pigment reflects the broader light most strongly
+    // in its dominant channel. Only the coat supplies the opposite hue.
+    let d = dy.max(0.) * 7.;
+    let diffuse = lit * fade / (1. + d * d);
+    let rim = lit * fade / (1. + d).powi(2);
+    let sheen = rim * gloss;
+    let green = rim + (diffuse - rim) * (p[1] / p[0].max(p[2]).max(f32::EPSILON)).clamp(0., 1.);
     let cool = ((p[2] - p[0]) * 6. / a).clamp(0., 1.);
     let [r, g, b] = COOL_REFLECTION;
-    let tint = [r * cool + 0.43 * warm + 0.25 * accent, g * cool + 0.44 * warm, b * cool + 0.45 * warm];
+    let tint = [r * cool * sheen + 0.43 * warm * diffuse + 0.25 * accent * rim, (g * cool + 0.44 * warm) * green, b * cool * diffuse + 0.45 * warm * sheen];
     for (v, reflection) in p[..3].iter_mut().zip(tint) {
-        *v = (*v * shadow + a * reflection * bounce).min(a);
+        *v = (*v * shadow + a * reflection).min(a);
+    }
+}
+
+#[test]
+fn diffuse_reflection_outlasts_the_rim_and_tracks_the_paint() {
+    let sample = |ink: [f32; 4], u, dy, gain| {
+        let mut p = ink;
+        graze(&mut p, u, dy, gain);
+        assert_eq!(p[3], ink[3]);
+        assert!(p[..3].iter().all(|v| (0.0..=ink[3]).contains(v)));
+        p
+    };
+    for (ink, dominant, opposite) in [([0.02, 0.1, 0.3, 1.], 2, 0), ([0.3, 0.1, 0.02, 1.], 0, 2)] {
+        let near = sample(ink, 0.9, 0.005, 1.);
+        let far = sample(ink, 0.9, 0.12, 1.);
+        let across = sample(ink, 0.6, 0.005, 1.);
+        let fraction = |p: [f32; 4], i: usize| (p[i] - ink[i]) / (near[i] - ink[i]);
+        assert!(fraction(far, dominant) > fraction(far, opposite));
+        assert!(fraction(across, opposite) < fraction(across, dominant));
+        assert_eq!(sample(ink, 0.6, 0.12, 0.), ink);
+        assert_eq!(sample(ink.map(|c| c * 0.5), 0.9, 0.12, 1.), far.map(|c| c * 0.5));
     }
 }
 

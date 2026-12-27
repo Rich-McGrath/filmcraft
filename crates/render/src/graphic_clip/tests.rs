@@ -1074,6 +1074,31 @@ fn offset_preserves_edited_text_and_spaces() {
 }
 
 #[test]
+fn sheared_grid_reuses_only_the_stationary_axis_and_preserves_partial_spans() {
+    let g = filmcraft_project::graphic::GridPaint { shear: 0.3, cell: [6.3, 9.1], border: 1.75, anchor: [1., -4.] };
+    let mut clip = Mask::new(77, 41);
+    for (i, a) in clip.a.iter_mut().enumerate() {
+        if i % 77 >= 32 {
+            *a = (i % 11) as f32 / 10.;
+        }
+    }
+    let row = [0.8; 77];
+    let color = [0.8, 0.3, 0.9, 0.6];
+    for m in [[0.7, 0., -0.3, 1., 3., -2.], [0.9, -0.3, 0., -1., 1., 4.]] {
+        let at = |dims| grid_sampler(&g, m, [-7., 3., 50., 25.], (-9, -4), dims);
+        let direct = at((65537, 41));
+        let mut cover = Mask::new(77, 41);
+        for (i, v) in cover.a.iter_mut().enumerate() {
+            *v = row[i % 77] * direct(i % 77, i / 77);
+        }
+        let mut expected = vec![0.; clip.a.len() * 4];
+        over_mask(&mut expected, &cover, premul_linear(color));
+        native_mask::finish(&mut expected, &clip, None);
+        assert_eq!(paint_grid(|_| &row, &clip, color, 1., at((77, 41))), expected);
+    }
+}
+
+#[test]
 fn grid_strips_match_individual_samples() {
     let grid = filmcraft_project::graphic::GridPaint { shear: 0., cell: [7.1, 4.3], border: 1.3, anchor: [-1., 4.] };
     let sample = |dims| grid_sampler(&grid, [-0.6, 0., 0., 0.9, 2., 0.], [-8., -4., 10., 11.], (-3, 4), dims);

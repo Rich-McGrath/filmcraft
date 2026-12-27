@@ -155,15 +155,17 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
     let mut border = 0_f64;
     let mut unit = side(bounds[2] - bounds[0], height);
     let mut corners = bounds;
+    let mut original = None;
     if matches!(motion, Some(PlateMotion::Crossing(_))) && (1.0..=16384.).contains(&height) {
         if edited
             && let Some((e, s, _)) = pass
-            && let Some((_, thickness)) = projected_strip(e, s, t)
+            && let Some((source, thickness)) = projected_strip(e, s, t)
             && (thickness - unit).abs() <= unit * 0.1
         {
             // Keep the authored vertical clearance and scale. Never
             // copy the original endpoints onto a resized text block.
             unit = thickness;
+            original = Some(source);
         } else if edited {
             // Without a compatible strip, reserve two fitted gutters.
             corners[1] += unit * (0.7 - 2. / 3.);
@@ -182,7 +184,7 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
                 && e.params.contains_key("fc_vector_outline")
                 && !s.appearance.strokes.is_empty()
             {
-                border = border.max(refit_frame(e, s, t, bounds, height, edited).unwrap_or_default());
+                border = border.max(refit_frame(e, s, t, bounds, height, edited, original).unwrap_or_default());
             }
         }
     }
@@ -224,7 +226,7 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
 // The imported frame was measured against the original title. Preserve
 // its animated local cutouts and refit the outline and matte together to
 // the edited block. The two square ornaments delimit the outside edges.
-fn refit_frame(e: &EffectInstance, s: &mut LayerSpec, t: Tick, bounds: [f64; 4], height: f64, edited: bool) -> Option<f64> {
+fn refit_frame(e: &EffectInstance, s: &mut LayerSpec, t: Tick, bounds: [f64; 4], height: f64, edited: bool, original: Option<[f64; 4]>) -> Option<f64> {
     use super::super::{layer_matrix, native_mask, xform};
     if s.transform.rotation != 0. || s.appearance.fill.is_some_and(|c| c[3] > 0.) {
         return None;
@@ -233,7 +235,8 @@ fn refit_frame(e: &EffectInstance, s: &mut LayerSpec, t: Tick, bounds: [f64; 4],
     let first = masks.first().filter(|m| m.outline)?;
     let matrix = xform(&layer_matrix(s));
     let (l, y, r, b) = first.path(&matrix).bounds()?;
-    let (a, k) = frame_fit(bounds, height, [l, y, r, b].map(f64::from))?;
+    let frame = [l, y, r, b].map(f64::from);
+    let (a, k) = frame_fit(bounds, height, frame)?;
     // Sample actual alpha at the top edge, including subtraction and
     // group fades. A hidden frame must not displace a settled corner.
     let edge = if masks.len() == 1 {
@@ -255,7 +258,8 @@ fn refit_frame(e: &EffectInstance, s: &mut LayerSpec, t: Tick, bounds: [f64; 4],
     // The horizontal gutter clears the side stroke. Keep the outer
     // edges of the horizontal strokes inside the fitted height.
     let pen = f64::from(super::super::stroke_extent(s) * super::super::xform_scale(&matrix));
-    let k = fit_stroked_bounds(k, f64::from(r - l), f64::from(b - y), pen);
+    let estimate = fit_stroked_bounds(k, f64::from(r - l), f64::from(b - y), pen);
+    let k = original.and_then(|source| preserve_clearance(source, bounds, frame, estimate)).unwrap_or(estimate);
     let compensation = (k.x * k.y).sqrt() as f32;
     for stroke in &mut s.appearance.strokes {
         stroke.style.width /= compensation;
@@ -268,6 +272,38 @@ fn refit_frame(e: &EffectInstance, s: &mut LayerSpec, t: Tick, bounds: [f64; 4],
     transform.scale.x *= k.x;
     transform.scale.y *= k.y;
     Some(visible)
+}
+
+// The strip and outline share the original coordinate system. If they
+// are concentric, an ink-size change should move each pair of opposite
+// stroke centrelines by that same change. The measured margins already
+// include the pen clearance, so do not subtract its width a second time.
+fn preserve_clearance(source: [f64; 4], live: [f64; 4], frame: [f64; 4], estimate: Vec2) -> Option<Vec2> {
+    let axis = |i: usize, fallback: f64| {
+        let start = source[i] - frame[i];
+        let end = frame[i + 2] - source[i + 2];
+        let span = frame[i + 2] - frame[i];
+        let target = live[i + 2] - live[i] + start + end;
+        let margin = start.min(end);
+        if margin <= 0. || (start - end).abs() > margin * 0.1 || (target - fallback * span).abs() > margin * 0.1 {
+            return None;
+        }
+        let factor = target / span;
+        (0.4..=2.5).contains(&factor).then_some(factor)
+    };
+    Some(Vec2::new(axis(0, estimate.x)?, axis(1, estimate.y)?))
+}
+
+#[test]
+fn edited_outline_preserves_independent_authored_margins_and_rejects_unrelated_strips() {
+    let source = [20., 25., 180., 95.];
+    let live = [50., 20., 150., 100.];
+    let frame = [0., 0., 200., 120.];
+    let estimate = Vec2::new(0.7, 1.075);
+    let scale = preserve_clearance(source, live, frame, estimate).unwrap();
+    assert_eq!(scale, Vec2::new(140. / 200., 130. / 120.));
+    assert!(preserve_clearance([10., 25., 170., 95.], live, frame, estimate).is_none());
+    assert!(preserve_clearance([20., 5., 180., 115.], live, frame, estimate).is_none());
 }
 fn fit_stroked_bounds(k: Vec2, width: f64, height: f64, pen: f64) -> Vec2 {
     if pen > 0. && pen < 0.1 * (width * k.x).min(height * k.y) { Vec2::new(k.x + pen / width, k.y - 2. * pen / height) } else { k }
