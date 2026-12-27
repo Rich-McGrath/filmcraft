@@ -8,7 +8,7 @@ use filmcraft_project::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn attach(template: &mut GraphicsTemplate, targets: &HashMap<String, Target>) -> Value {
+pub(super) fn attach(template: &mut GraphicsTemplate, targets: &HashMap<String, Target>, trace: &mut super::mapping::Handoff) -> Value {
     let mut used = template.layers.iter().map(layer_uid).collect::<HashSet<_>>();
     let mut remap = HashMap::new();
     let mut result = json!({});
@@ -53,6 +53,7 @@ pub(super) fn attach(template: &mut GraphicsTemplate, targets: &HashMap<String, 
     if revised.validate().is_err() {
         return json!({});
     }
+    trace.remap(&remap);
     *template = revised;
     result
 }
@@ -78,7 +79,7 @@ mod tests {
         let mut results = Vec::new();
         for _ in 0..2 {
             let mut template = mapping::titles(&src, "test", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap().0.template;
-            let links = attach(&mut template, &targets);
+            let links = attach(&mut template, &targets, &mut mapping::Handoff::default());
             assert_ne!(links[&id]["uid"], links["second"]["uid"]);
             let saved = serde_json::to_string(&template).unwrap();
             let loaded: GraphicsTemplate = serde_json::from_str(&saved).unwrap();

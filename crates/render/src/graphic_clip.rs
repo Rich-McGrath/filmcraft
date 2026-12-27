@@ -35,6 +35,7 @@ mod nested;
 mod panel;
 mod raster_cache;
 mod spatial;
+mod stage_d;
 pub use embedded::{item_fonts, referenced_faces, template_fonts, with_template_fonts};
 use native_glow::Glow;
 
@@ -837,7 +838,11 @@ fn raster_masked(
         + radial.map_or(0., |r| r.pad())
         + ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
     let (x0, y0, w, h) = raster_window(bb, margin, cw, ch)?;
+    stage_d::window(masks, mask_matrix, (x0, y0, w, h));
+    let mask_time = stage_d::timer(stage_d::Field::Mask);
     let clip = if masks.is_empty() { None } else { Some(native_mask::coverage(masks, mask_matrix, (x0, y0), w, h)?) };
+    drop(mask_time);
+    let coverage_time = stage_d::timer(stage_d::Field::Coverage);
     let mut under = None;
     // Fitted animated rows use their outline centers for reflow. The
     // ordinary glyph cache snaps baselines to whole pixels, which loses
@@ -852,7 +857,9 @@ fn raster_masked(
     if subpixel && glyph_mode == GlyphMode::SinglePass {
         fitted_coverage(&mut cover);
     }
+    drop(coverage_time);
     if let Some(grid) = &ap.grid {
+        let _grid = stage_d::timer(stage_d::Field::Grid);
         let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
         if let (Some(alpha), Some(color)) = (&clip, ap.fill)
             && shape.is_some()
@@ -873,8 +880,10 @@ fn raster_masked(
             }
         });
     }
+    let strokes_time = stage_d::timer(stage_d::Field::Stroke);
     let stroke_cover = StrokeCoverage { cover: &cover, text: text.as_deref(), transform: m, origin: (x0, y0), scale: s, filled: ap.fill.is_some() };
     let strokes: Vec<_> = ap.strokes.iter().map(|stroke| stroke_cover.prepare(stroke)).collect();
+    drop(strokes_time);
     let outer = |k: u32| k != 1 && k != 2;
     let bg = ap.background.map(|(c, pad, r)| {
         let p = filmcraft_text::Path::round_rect(lb[0] - pad, lb[1] - pad, lb[2] + pad, lb[3] + pad, r).transformed(m);
@@ -884,6 +893,7 @@ fn raster_masked(
     });
     let mut px = vec![0.0f32; w * h * 4];
     if let Some(sh) = &ap.shadow {
+        let _shadow = stage_d::timer(stage_d::Field::Shadow);
         let mut u = stroke_cover.shadow_source(&strokes);
         if let Some((bm, _)) = &bg {
             u.to_mut().max_with(bm);
@@ -893,11 +903,14 @@ fn raster_masked(
                 *a *= b;
             }
         }
+        stage_d::shadow(&u, sh.size * s, shadow_dev, sh.blur * s / 3.);
         if sh.size > 0.0 {
             u = std::borrow::Cow::Owned(mask::stroke(&u, sh.size * s, StrokeKind::Outer));
         }
         let u = mask::offset(&u, shadow_dev.0.round() as i32, shadow_dev.1.round() as i32);
+        let blur_time = stage_d::timer(stage_d::Field::Blur);
         let u = mask::blur_owned(u, sh.blur * s / 3.);
+        drop(blur_time);
         if clip.is_some() && !sh.only {
             under = Some((u, premul_linear(sh.color)));
         } else {
@@ -914,6 +927,7 @@ fn raster_masked(
     if let Some((bm, c)) = &bg {
         over_mask(&mut px, bm, premul_linear(*c));
     }
+    let fill_time = stage_d::timer(stage_d::Field::Fill);
     // outer strokes sit under the fill; centre and inner strokes are drawn over it
     for stroke in strokes.iter().rev() {
         stroke_cover.visit(stroke, outer, |sm, style| over_mask(&mut px, sm, premul_linear(style.color)));
@@ -952,6 +966,8 @@ fn raster_masked(
     // not the contour. Retain geometric coverage for those color passes so
     // fading a letter does not also darken its fully covered interior.
     let separate_coverage = glyph_mode == GlyphMode::Displaced && (ap.fill.is_some_and(|c| c[3] < 1.) || run_fills.iter().flatten().any(|c| c[3] < 1.));
+    drop(fill_time);
+    let _finish = stage_d::timer(stage_d::Field::Finish);
     let img = finish_layer(Image { w, h, px }, cover, clip, under, light.map(|g| (g, s, x0, y0)), layer_opacity, (glyph_mode, separate_coverage));
     Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img })
 }
@@ -976,9 +992,11 @@ fn finish_layer(
     }
     if let Some((light, s, x, y)) = light {
         if let Some(radial) = light.radial {
+            let _radial = stage_d::timer(stage_d::Field::Radial);
             radial.paint(&mut px, w, h, x, y);
         }
         if let Some(g) = light.glow {
+            let _glow = stage_d::timer(stage_d::Field::Glow);
             g.paint(&mut px, w, h, s);
         }
     }
@@ -1098,7 +1116,9 @@ fn cached(
     } else {
         384usize << 20
     };
+    stage_d::paint(hs.finish(), panel, masks.len());
     raster_cache::get_or_render(hs.finish(), budget, || {
+        stage_d::record(stage_d::Field::Miss, 1);
         let mut r = raster_masked(spec, m, cw, ch, (masks, mask_matrix), light, glyph_mode).or_else(|| {
             if !matches!(panel, Some(panel::Panel::BackRail(..))) {
                 return None;
@@ -1119,9 +1139,11 @@ fn cached(
             overlay.apply(&mut r.img);
         }
         if let Some(panel) = panel {
+            let _panel = stage_d::timer(stage_d::Field::PanelPaint);
             panel.paint(&mut r, spec, m, masks);
         }
         if let Some(sweep) = sweep {
+            let _sweep = stage_d::timer(stage_d::Field::Sweep);
             sweep.paint(&mut r);
         }
         Some(Arc::new(r))
@@ -1371,7 +1393,9 @@ pub(crate) fn plan_graphic(
     w: usize,
     h: usize,
 ) -> Option<(Arc<filmcraft_frame::VideoFrame>, i32, i32)> {
-    frames::frame(&tight_rasters(item, mt, canvas, m, w, h), w, h)
+    let layers = tight_rasters(item, mt, canvas, m, w, h);
+    let _frame = stage_d::span(-1, mt.0);
+    frames::frame(&layers, w, h)
 }
 
 /// Within one document revision, compare the sampled parameters and
@@ -1406,7 +1430,9 @@ pub fn unchanged_package_frame(item: &TrackItem, from: Tick, to: Tick, canvas: (
 
 fn tight_rasters(item: &TrackItem, mt: Tick, canvas: (u32, u32), m: &Affine, w: usize, h: usize) -> Vec<Arc<LayerRaster>> {
     let t = graphic_time(item, mt).0;
+    let layout_time = stage_d::span(-2, t.0);
     let layers = item_layer_specs(item, mt, canvas);
+    drop(layout_time);
     paint_rasters(&item.effects, t, canvas, m, w, h, &layers)
 }
 
@@ -1454,6 +1480,7 @@ fn paint_rasters(
     let mut rasters: Vec<_> = layers
         .iter()
         .filter_map(|(i, spec)| {
+            let _row = stage_d::span(*i as i64, t.0);
             let e = &effects[*i];
             let path = nested_path(e, t);
             if path.iter().any(|(_, a)| *a == 0.) {
@@ -1472,6 +1499,7 @@ fn paint_rasters(
                 return None;
             }
             let raster = layer_at(e, t, spec, m, (w, h), GroupPaint { band: if band { layout.map(|v| v.size) } else { None }, ..paint }, space.as_mut())?;
+            stage_d::record(stage_d::Field::Visible, 1);
             let group = path.into_iter().enumerate().map(|(i, (id, alpha))| (id, alpha, space.as_mut().and_then(|s| s.clips[i].take()))).collect::<Vec<_>>();
             let item = if passthrough(e, t, spec) { (Vec::new(), nested::clip_leaf(raster, &group)?) } else { (group, raster) };
             if layout.is_some() && band {
@@ -1495,6 +1523,7 @@ fn paint_rasters(
             }
         })
         .collect();
+    let _nested = stage_d::span(-3, t.0);
     if !strips.is_empty()
         && let Some(&start) = indices.first()
         && indices.last() == Some(&(start + indices.len() - 1))
@@ -1938,7 +1967,11 @@ fn layer_at(
         Some(panel::Panel::Shade(..)) => rail().filter(|v| matches!(v, panel::Panel::ReverseRail(..))).or(panel),
         _ => panel.or_else(rail),
     };
+    if masks.is_empty() && effect.params.contains_key("fc_native_mask") {
+        stage_d::record(stage_d::Field::ReplacedMask, 1);
+    }
     let animated = character_frame(effect, t, spec);
+    stage_d::record(stage_d::Field::Character, animated.is_some() as u64);
     let spec = animated.as_ref().unwrap_or(spec);
     let blend = match effect.params.get("fc_vector_blend").map(|p| &p.value) {
         Some(filmcraft_project::ParamValue::Text(id)) => match id.as_str() {

@@ -117,6 +117,11 @@ fn prepare_picture(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, mv
     let dir = playing.then(|| play_direction(speed));
     let stacked = if playing && which == Which::Program && use_gpu { app.prepare_stack(ctx, key, rate.frame_at(duration)) } else { None };
     if playing && stacked.is_none() {
+        if which == Which::Program
+            && let Some(trace) = &mut app.playback.startup
+        {
+            trace.once("ordinary");
+        }
         let preroll = which == Which::Program && app.playback.preroll.is_some();
         app.frames.schedule_playback(key, rate, scale, &project, speed, preroll);
         if preroll {
@@ -151,7 +156,16 @@ fn prepare_picture(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, mv
             .or_else(|| playing_recent(app, key, dir).and_then(|k| app.frames.get_plan(&k).map(|p| (k, p))));
         match found {
             // a frame the GPU couldn't show (over its texture limit) is not on screen
-            Some((k, plan)) => app.gpu_present(k, &plan).map_or((None, None), |(id, _)| (Some(id), Some(k))),
+            Some((k, plan)) => {
+                if playing
+                    && which == Which::Program
+                    && k == key
+                    && let Some(trace) = &mut app.playback.startup
+                {
+                    trace.once("first_plan");
+                }
+                app.gpu_present(k, &plan).map_or((None, None), |(id, _)| (Some(id), Some(k)))
+            }
             None => (app.gpu.as_ref().and_then(|g| g.texture), app.gpu.as_ref().and_then(|g| g.last_key)),
         }
     } else if grid {
@@ -164,6 +178,12 @@ fn prepare_picture(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, mv
     let exact = on_screen == Some(key);
     if which == Which::Program {
         app.program_shown = on_screen;
+        if playing
+            && exact
+            && let Some(trace) = &mut app.playback.startup
+        {
+            trace.view(frame);
+        }
     }
     if !playing && !exact {
         app.monitor_inexact = true;

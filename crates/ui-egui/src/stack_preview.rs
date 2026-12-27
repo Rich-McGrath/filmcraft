@@ -454,6 +454,7 @@ impl FilmcraftApp {
             };
         }
         let first = c.first?;
+        self.playback.trace_stack(c, end - first.frame);
         c.touched = Some(Instant::now());
         #[cfg(not(target_arch = "wasm32"))]
         let mut recipe = match c.advance(&self.session.project, q) {
@@ -481,6 +482,11 @@ impl FilmcraftApp {
             let next = FrameKey { frame: first.frame + c.count() as i64, ..first };
             let rate = self.session.sequence_rate();
             let plan = self.frames.get_plan(&next);
+            if plan.is_some()
+                && let Some(trace) = &mut self.playback.startup
+            {
+                trace.once("first_plan");
+            }
             // Feed the workers in order. Two eight-layer 4K plans already
             // occupy almost the entire normal plan cache.
             // Fill the native frame pool during HD preparation. Keep the
@@ -559,6 +565,7 @@ impl FilmcraftApp {
             }
             submitted += 1;
             c.reuse_held(hd_preroll, first.frame, end, &self.session.project, q);
+            self.playback.trace_stack(c, end - first.frame);
         }
         let index = (key.frame - first.frame) as usize;
         let mut view = c.views.get(if c.still { 0 } else { index }).cloned();
