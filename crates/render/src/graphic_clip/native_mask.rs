@@ -214,8 +214,95 @@ pub(super) fn at_skipping(layer: &EffectInstance, t: Tick, spec: &super::LayerSp
             return None;
         }
         first.outline = true;
+        if skip.is_empty()
+            && let Some(ParamValue::Choice(n @ 1..=15)) = layer.params.get("fc_inner_subtractors").map(|p| &p.value)
+            && matches!(layer.params.get("fc_rebased_strips").map(|p| p.value_at(t)), Some(ParamValue::Bool(true)))
+        {
+            recover_cutouts(&mut samples, *n as usize);
+        }
     }
     Some(samples)
+}
+
+// When every recovered inner plate hides the complete measured strip,
+// the estimated anchor supplies no usable coverage. Retain only small
+// animated cuts from the outer matte in this preview. Never expose the
+// whole carrier, or change an ordinary authored inverse matte.
+fn recover_cutouts(samples: &mut Vec<Sample>, inner: usize) {
+    if inner == 0 || inner >= samples.len().saturating_sub(1) {
+        return;
+    }
+    let Some((receiver, plates)) = samples.split_first() else { return };
+    if !plates.iter().all(|s| s.mode == Mode::Subtract && !s.inverted && s.expansion == 0. && s.feather == 0.) {
+        return;
+    }
+    let Some((l, t, r, b)) = receiver.path(&[1., 0., 0., 1., 0., 0.]).bounds() else { return };
+    if r - l < 0.01 || b - t < 0.01 {
+        return;
+    }
+    // Measure net coverage on the receiver itself. Bounding boxes overstate
+    // coverage for hollow paths, rotated strips and overlapping siblings.
+    let sx = 96. / (r - l);
+    let sy = 32. / (b - t);
+    let view = [sx, 0., 0., sy, -l * sx, -t * sy];
+    let mut shape = Mask::new(96, 32);
+    fill_into(&receiver.path(&view), &mut shape, 0., 0.);
+    let area = shape.a.iter().sum::<f32>();
+    if area < 1. {
+        return;
+    }
+    let residual = |stack: &[Sample]| {
+        let mut plane = shape.clone();
+        let mut tmp = Mask::new(96, 32);
+        for m in stack.iter().filter(|s| s.opacity > 0.) {
+            tmp.a.fill(0.);
+            fill_into(&m.path(&view), &mut tmp, 0., 0.);
+            for (dst, alpha) in plane.a.iter_mut().zip(&tmp.a) {
+                *dst *= 1. - m.opacity * alpha;
+            }
+        }
+        plane.a.iter().sum::<f32>() / area
+    };
+    let (base, detail) = plates.split_at(inner);
+    if residual(base) > 0.001 || !(0.75..1.).contains(&residual(detail)) {
+        return;
+    }
+    samples.drain(1..=inner);
+    for s in &mut samples[1..] {
+        s.mode = Mode::Add;
+    }
+}
+
+#[test]
+fn estimated_cutout_requires_opaque_containment_and_small_outer_overlap() {
+    let rect = |x: f32, width: f32| Sample {
+        mode: Mode::Subtract,
+        outline: false,
+        inverted: false,
+        opacity: 1.,
+        feather: 0.,
+        expansion: 0.,
+        vertices: [[x, 0.], [x + width, 0.], [x + width, 10.], [x, 10.]].map(|[a, b]| [a, b, 0., 0., 0., 0.]).to_vec(),
+    };
+    let mut strip = rect(0., 10.);
+    strip.mode = Mode::Add;
+    strip.outline = true;
+    let mut masks = vec![strip, rect(-1., 12.), rect(9., 2.)];
+    for mut unsafe_case in [masks.clone(), masks.clone(), masks.clone()].into_iter().enumerate() {
+        match unsafe_case.0 {
+            0 => unsafe_case.1[1].opacity = 0.5,
+            1 => unsafe_case.1[2] = rect(0., 10.),
+            _ => unsafe_case.1[1] = rect(1., 10.),
+        }
+        let prior = unsafe_case.1.clone();
+        recover_cutouts(&mut unsafe_case.1, 1);
+        assert!(prior == unsafe_case.1);
+    }
+    recover_cutouts(&mut masks, 1);
+    assert_eq!(masks.len(), 2);
+    assert!(masks[1].mode == Mode::Add);
+    let a = coverage(&masks[1..], &[1., 0., 0., 1., 0., 0.], (0, 0), 10, 10).unwrap();
+    assert_eq!(a.a.iter().sum::<f32>(), 10.);
 }
 
 impl Sample {
