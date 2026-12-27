@@ -178,6 +178,35 @@ fn tracks(json: &str) -> Option<std::sync::Arc<Vec<Track>>> {
     c.push_back((json.to_owned(), data.clone()));
     Some(data)
 }
+// Measure the displacement of the longest animated inner plate relative
+// to its parked endpoint. Mirrored tracks have opposite travel directions.
+pub(super) fn plate_offset(layer: &EffectInstance, t: Tick) -> Option<f64> {
+    if !layer.params.contains_key("fc_cutout_band") || layer.params.get("fc_rebased_strips")?.value_at(t) != ParamValue::Bool(true) {
+        return None;
+    }
+    let ParamValue::Text(json) = &layer.params.get("fc_native_mask")?.value else { return None };
+    let ParamValue::Choice(n @ 1..=15) = layer.params.get("fc_inner_subtractors")?.value else { return None };
+    if json.len() > 1 << 20 {
+        return None;
+    }
+    let data = tracks(json)?;
+    let track = data.get(1..=n as usize)?.iter().max_by_key(|v| v.keys.len())?;
+    let center = |vertices: &[[f32; 6]]| {
+        let (l, r) = vertices.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), v| (l.min(v[0]), r.max(v[0])));
+        (l + r) * 0.5
+    };
+    let x = |k: &Key| center(&k.vertices);
+    let lo = track.keys.iter().map(x).reduce(f32::min)?;
+    let hi = track.keys.iter().map(x).reduce(f32::max)?;
+    if hi - lo < 1. {
+        return None;
+    }
+    let middle = track.keys.first()?.tick.midpoint(track.keys.last()?.tick);
+    let rest = center(&track.sample(middle)?.vertices);
+    let now = center(&track.sample(t.0)?.vertices);
+    Some(f64::from(((now - rest) / (hi - lo)).abs().min(0.5)))
+}
+
 pub(super) fn at(layer: &EffectInstance, t: Tick, spec: &super::LayerSpec) -> Option<Vec<Sample>> {
     at_skipping(layer, t, spec, &[])
 }
@@ -222,6 +251,49 @@ pub(super) fn at_skipping(layer: &EffectInstance, t: Tick, spec: &super::LayerSp
         }
     }
     Some(samples)
+}
+
+// Refit the narrow carrier to both rows. Translate each diagonal by
+// its intercept on the carrier midline, preserving its angle and width.
+pub(super) fn fit_band(samples: &mut [Sample], width: f32, height: f32) -> bool {
+    let Some((base, cuts)) = samples.split_first_mut() else { return false };
+    if !base.outline || cuts.is_empty() || cuts.iter().any(|s| s.mode != Mode::Add) {
+        return false;
+    }
+    let Some((l, t, r, b)) = base.path(&[1., 0., 0., 1., 0., 0.]).bounds() else { return false };
+    let (sx, sy) = (width / (r - l), height / (b - t));
+    if !(0.25..=3.).contains(&sx) || !(1.5..=16.).contains(&sy) {
+        return false;
+    }
+    let (cx, cy) = ((l + r) * 0.5, (t + b) * 0.5);
+    for s in cuts {
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        for (a, z) in s.vertices.iter().zip(s.vertices.iter().cycle().skip(1)) {
+            if (a[1] > cy) != (z[1] > cy) {
+                let x = a[0] + (z[0] - a[0]) * (cy - a[1]) / (z[1] - a[1]);
+                left = left.min(x);
+                right = right.max(x);
+            }
+        }
+        if left >= right || right - left > (r - l) * 0.3 || left > r || right < l {
+            s.opacity = 0.;
+            continue;
+        }
+        let dx = ((left + right) * 0.5 - cx) * (sx - 1.);
+        for v in &mut s.vertices {
+            v[0] += dx;
+        }
+    }
+    for v in &mut base.vertices {
+        v[0] = cx + (v[0] - cx) * sx;
+        v[1] = cy + (v[1] - cy) * sy;
+        v[2] *= sx;
+        v[4] *= sx;
+        v[3] *= sy;
+        v[5] *= sy;
+    }
+    true
 }
 
 // When every recovered inner plate hides the complete measured strip,
@@ -303,6 +375,11 @@ fn estimated_cutout_requires_opaque_containment_and_small_outer_overlap() {
     assert!(masks[1].mode == Mode::Add);
     let a = coverage(&masks[1..], &[1., 0., 0., 1., 0., 0.], (0, 0), 10, 10).unwrap();
     assert_eq!(a.a.iter().sum::<f32>(), 10.);
+    assert!(!fit_band(&mut masks, 5., 500.));
+    assert!(fit_band(&mut masks, 5., 30.));
+    assert_eq!(masks[0].vertices[0][..2], [2.5, -10.]);
+    assert_eq!(masks[1].vertices[0][..2], [6.5, 0.]);
+    assert_eq!(masks[1].vertices[1][0] - masks[1].vertices[0][0], 2.);
 }
 
 impl Sample {

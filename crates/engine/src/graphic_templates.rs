@@ -333,7 +333,8 @@ fn mt_at_playhead(s: &Session, it: &TrackItem) -> Tick {
     it.source_time_at(s.playhead().clamp(it.start, it.end() - Tick(1)))
 }
 
-const COLOR_LINKS: [(&str, &str); 11] = [
+const COLOR_LINKS: [(&str, &str); 12] = [
+    ("fc_band_link", "fc_band_color"),
     ("fc_radial_link", "fc_radial_color"),
     ("fc_shadow_link", "shadow_color"),
     ("fc_shade_link", "fc_shade_color"),

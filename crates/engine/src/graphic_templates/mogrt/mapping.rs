@@ -1839,7 +1839,7 @@ fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_pre
     }
     if let Some(layer) = template.layers.iter().find(|l| l.params.contains_key("fc_rebased_strips")) {
         if template.layers.iter().any(|l| l.params.contains_key("fc_inner_subtractors")) {
-            path_warnings.push("Some estimated inverse mattes fully cover their shapes. Enable the matte timing preview to see the moving cutouts. Their position and color may differ from the original.".into());
+            path_warnings.push("Moving cutouts use estimated matte timing and placement. Use the matte timing preview switch to compare coverage.".into());
         }
         template.controls.push(TemplateControl {
             id: "filmcraft.rebased.strips".into(),
@@ -1894,6 +1894,7 @@ fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_pre
         path_warnings.push("Character spacing and chromatic separation are native approximations during substitution.".into());
     }
     if corners::install(template, source) {
+        corners::bind_bands(template);
         path_warnings.push("Corner squares are estimated from the visible title bounds. Turn off the square preview to see only recovered artwork.".into());
     }
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {

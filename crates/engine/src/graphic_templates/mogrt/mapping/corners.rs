@@ -72,6 +72,66 @@ pub(super) fn install(template: &mut GraphicsTemplate, source: &Template) -> boo
     true
 }
 
+fn link<'a>(l: &'a EffectInstance, key: &str) -> Option<&'a str> {
+    match &l.params.get(key)?.value {
+        V::Text(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+// Cutouts precede their outline in each paint pass. The separated color
+// passes already share the outline swatch. Only the base pass can inherit
+// the ornament swatch. Preserve the imported fill and give the recovered
+// matte a separate live link to the stroke in its own pass.
+pub(super) fn bind_bands(t: &mut GraphicsTemplate) -> bool {
+    let Some(square) = t.layers.iter().find(|l| l.params.contains_key("fc_corner_index")).and_then(|l| link(l, "fc_fill_link")) else { return false };
+    let mut pending = Vec::new();
+    let mut plan = Vec::new();
+    let (mut shared, mut ornament) = (false, false);
+    for (i, l) in t.layers.iter().enumerate() {
+        if !l.params.contains_key("fc_text_group_decoration") || !l.params.contains_key("fc_vector_outline") {
+            continue;
+        }
+        if l.params.contains_key("fc_inner_subtractors") && l.params.contains_key("fc_rebased_strips") {
+            pending.push(i);
+            continue;
+        }
+        let Some(id) = link(l, "fc_stroke_link") else { continue };
+        if pending.is_empty() {
+            continue;
+        }
+        let Some(color) = l.params.get("stroke_color").and_then(|v| v.value.as_color()) else { return false };
+        if id == square || !t.controls.iter().any(|c| c.kind == ControlKind::Color && c.id == id) {
+            return false;
+        }
+        let fill = link(&t.layers[pending[0]], "fc_fill_link");
+        if pending.iter().any(|&j| link(&t.layers[j], "fc_fill_link") != fill) {
+            return false;
+        }
+        if fill == Some(id) {
+            shared = true
+        } else if fill == Some(square) {
+            ornament = true
+        } else {
+            return false;
+        }
+        for j in pending.drain(..) {
+            plan.push((j, id.to_owned(), color));
+        }
+    }
+    if !pending.is_empty() || !shared || !ornament {
+        return false;
+    }
+    for (j, id, color) in plan {
+        let l = &mut t.layers[j];
+        set(l, "fc_band_link", V::Text(id));
+        set(l, "fc_band_color", V::Color(color));
+        set(l, "fc_cutout_band", V::Bool(true));
+        set(l, "fc_rebased_strips", V::Bool(true));
+    }
+    true
+}
+
 #[test]
 fn corners_require_repeated_linked_text_and_avoid_existing_squares() {
     let mut l = graphic::new_text_layer("A", Vec2::new(0., 0.), 20.);
@@ -82,4 +142,46 @@ fn corners_require_repeated_linked_text_and_avoid_existing_squares() {
     let shape = |w| graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(w, 30.), vec![]);
     assert!(existing(&shape(30.), 1080));
     assert!(!existing(&shape(300.), 1080));
+}
+
+#[test]
+fn cutouts_need_shared_frame_paint_and_keep_the_square_control_independent() {
+    let shape = || graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(1., 1.), vec![]);
+    let mut corner = shape();
+    set(&mut corner, "fc_corner_index", V::Choice(0));
+    set(&mut corner, "fc_fill_link", V::Text("ornament".into()));
+    let mut frame = shape();
+    set(&mut frame, "fc_vector_outline", V::Bool(true));
+    set(&mut frame, "fc_text_group_decoration", V::Bool(true));
+    set(&mut frame, "fc_stroke_link", V::Text("line".into()));
+    set(&mut frame, "stroke_color", V::Color([1., 0., 0., 1.]));
+    let carrier = |id: &str| {
+        let mut l = shape();
+        set(&mut l, "fc_vector_outline", V::Bool(true));
+        set(&mut l, "fc_text_group_decoration", V::Bool(true));
+        set(&mut l, "fc_inner_subtractors", V::Choice(1));
+        set(&mut l, "fc_rebased_strips", V::Bool(false));
+        set(&mut l, "fc_fill_link", V::Text(id.into()));
+        l
+    };
+    let mut t = GraphicsTemplate {
+        layers: vec![corner.clone(), carrier("ornament"), frame.clone()],
+        controls: vec![TemplateControl { id: "line".into(), kind: ControlKind::Color, ..Default::default() }],
+        ..Default::default()
+    };
+    assert!(!bind_bands(&mut t));
+    set(&mut frame, "fc_stroke_link", V::Text("rim".into()));
+    t.controls.push(TemplateControl { id: "rim".into(), kind: ControlKind::Color, ..Default::default() });
+    t.layers.push(carrier("rim"));
+    t.layers.push(frame);
+    t.layers.push(carrier("unrelated"));
+    let before = t.clone();
+    assert!(!bind_bands(&mut t));
+    assert_eq!(t, before);
+    t.layers.pop();
+    assert!(bind_bands(&mut t));
+    assert_eq!(t.layers[0], corner);
+    assert_eq!(link(&t.layers[1], "fc_fill_link"), Some("ornament"));
+    assert_eq!(t.layers[1].params["fc_band_color"].value, V::Color([1., 0., 0., 1.]));
+    assert_eq!(t.layers[1].params["fc_rebased_strips"].value, V::Bool(true));
 }
