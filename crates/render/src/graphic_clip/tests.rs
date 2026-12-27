@@ -29,7 +29,7 @@ fn shadow_shortcuts_match_union_and_transparent_over() {
             assert!(actual.a == expected.a);
             let mut a = vec![0.; cover.a.len() * 4];
             let mut b = a.clone();
-            first_shadow(&mut a, &actual, ink);
+            first_shadow(&mut a, &actual, ink, true);
             over_mask(&mut b, &expected, ink);
             assert!(a == b);
         }

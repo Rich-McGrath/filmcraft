@@ -107,7 +107,7 @@ pub(super) fn paint(key: u64, panel: Option<super::panel::Panel>, count: usize) 
             match panel {
                 None => 0,
                 Some(Face) => 1,
-                Some(Rail) => 2,
+                Some(Rail(_)) => 2,
                 Some(BackRail(..)) => 3,
                 Some(ReturnFace(..)) => 4,
                 Some(ReverseRail(..)) => 5,

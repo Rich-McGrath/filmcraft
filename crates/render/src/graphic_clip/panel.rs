@@ -9,8 +9,8 @@ use filmcraft_project::{
 #[derive(Clone, Copy, Hash)]
 pub(super) enum Panel {
     Face,
-    Rail,
-    BackRail(u32, u32),
+    Rail(Option<(usize, [u32; 3], u8)>),
+    BackRail(u32, u32, Option<(usize, [u32; 3], u8)>),
     ReturnFace(u32, u32),
     ReverseRail(Option<(usize, [u32; 3])>),
     Plate,
@@ -46,7 +46,7 @@ impl Panel {
             let reveal = title_progress(clock, value("fc_badge_open")?);
             (reveal < 1.).then_some(Self::Reveal((reveal * 1000.) as u16))
         } else if e.params.contains_key("fc_gradient_radius") {
-            let settle = value("fc_light_clock").map_or(0., |time| smooth((time - 11.) / 9.));
+            let settle = value("fc_light_clock").map_or(0., |time| light_phase(time, value("fc_badge_open").unwrap_or(30.)));
             Some(Self::Light(value("fc_badge_light")?.clamp(0., 150.) as u16, (settle * 255.).round() as u8))
         } else if e.params.contains_key("fc_badge_face") {
             Some(Self::Face)
@@ -67,26 +67,27 @@ impl Panel {
     }
     // Only extend small square faces in the upper foreground. Larger
     // blocks already carry their own perspective geometry.
-    pub(super) fn rail(e: &EffectInstance, t: Tick, s: &LayerSpec, masks: &[native_mask::Sample], w: usize, h: usize) -> Option<Self> {
+    pub(super) fn rail(e: &EffectInstance, t: Tick, s: &LayerSpec, masks: &[native_mask::Sample], w: usize, h: usize, openness: u8) -> Option<Self> {
         if !active(e, t) || source_faces(e, t) || !matches!(s.content, LayerContent::Shape(_)) || h == 0 {
             return None;
         }
         let [x, y, r, b] = outline(s, &xform(&layer_matrix(s)), masks);
         let side = (r - x) / h as f32;
+        let shade = match Self::read(e, t) {
+            Some(Self::Shade(channel, tint)) => Some((channel, tint)),
+            _ => None,
+        };
         if reverse_cap([x, y, r, b], w, h) {
-            let shade = match Self::read(e, t) {
-                Some(Self::Shade(channel, tint)) => Some((channel, tint)),
-                _ => None,
-            };
             return Some(Self::ReverseRail(shade));
         }
+        let shade = shade.map(|(channel, tint)| (channel, tint, openness));
         if ((r - x) - (b - y)).abs() < 0.08 * (r - x)
             && x < w as f32 * 0.49
             && y < h as f32 * 0.94
             && (0.032..0.15).contains(&side)
             && projected_visible([x, y, r, b], w, h)
         {
-            return Some(Self::BackRail(w as u32, h as u32));
+            return Some(Self::BackRail(w as u32, h as u32, shade));
         }
         if (0.22..0.44).contains(&((b - y) / h as f32))
             && (0.34..1.25).contains(&side)
@@ -100,7 +101,7 @@ impl Panel {
             && ((r - x) - (b - y)).abs() < 0.1 * (r - x)
             && (0.63..0.96).contains(&(x / w as f32))
             && (0.16..0.43).contains(&(y / h as f32)))
-        .then_some(Self::Rail)
+        .then_some(Self::Rail(shade))
         .or_else(|| {
             (masks.first().is_some_and(|m| m.outline) && side > 0.08 && b - y > 0.08 * h as f32 && ((r - x) - (b - y)).abs() < h as f32 * 0.25)
                 .then_some(Self::ReturnFace(w as u32, h as u32))
@@ -130,8 +131,11 @@ impl Panel {
             return_face(r, cw as usize, ch as usize);
             return;
         }
-        if let Self::BackRail(cw, ch) = self {
-            back_rail(r, [x, y, w, h], cw, ch, spec);
+        if let Self::BackRail(_, _, Some((channel, tint, _))) | Self::Rail(Some((channel, tint, _))) = self {
+            Self::Shade(channel, tint).paint(r, spec, m, masks);
+        }
+        if let Self::BackRail(cw, ch, shade) = self {
+            back_rail(r, [x, y, w, h], cw, ch, spec, shade.map(|v| v.2));
             return;
         }
         if let Self::ReverseRail(shade) = self {
@@ -145,8 +149,8 @@ impl Panel {
             stipple(r, [x, y, w, h]);
             return;
         }
-        if matches!(self, Self::Rail) {
-            extrude(r, [x, y, w, h]);
+        if let Self::Rail(shade) = self {
+            extrude(r, [x, y, w, h], shade.map(|v| v.2));
             return;
         }
         if let Self::Reveal(visible) = self {
@@ -424,7 +428,7 @@ fn return_face(r: &mut LayerRaster, cw: usize, ch: usize) {
 
 // Draw the exposed faces behind a small receding square. Clip to the
 // canvas, including the case where just the projected sides are visible.
-fn back_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], cw: u32, ch: u32, s: &LayerSpec) {
+fn back_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], cw: u32, ch: u32, s: &LayerSpec, phase: Option<u8>) {
     let left = x.floor().max(0.) as i32;
     let top = y.floor().max(0.) as i32;
     let depth = (cw as f32 - x).min(ch as f32 - y);
@@ -448,11 +452,11 @@ fn back_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], cw: u32, ch: u32, s: &
     }) else {
         return;
     };
-    if ink[2] <= ink[0] || ink[3] <= 0. {
+    if ink[3] <= 0. || (phase.is_none() && ink[2] <= ink[0]) {
         return;
     }
     let mut out = super::Image::new((right - left) as usize, (bottom - top) as usize);
-    let pale = ink[2] > 0.28 * ink[3];
+    let pale = rail_peak(ink, phase) > 0.28 * ink[3];
     for (j, row) in out.px.chunks_exact_mut(out.w * 4).enumerate() {
         let v = (top + j as i32) as f32 + 0.5 - y;
         let start = (x - left as f32 + v - h - 1.).max(0.) as usize;
@@ -465,7 +469,7 @@ fn back_rail(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], cw: u32, ch: u32, s: &
             if (u < w && v < h) || u < 0. || v < 0. {
                 continue;
             }
-            let a = (0.5 + (v + w - u).min(u + h - v)).clamp(0., 1.);
+            let a = (0.5 + (v + w - u).min(u + h - v)).clamp(0., 1.) * (f32::from(phase.unwrap_or(255)) / 255.);
             let shade = match (pale, u - w > v - h) {
                 (true, true) => 0.92,
                 (true, false) => 0.74,
@@ -537,19 +541,37 @@ fn stipple(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
 
 // Project the cap's sampled paint onto two receding faces. Work in
 // premultiplied color and keep the original antialiased cap in front.
-fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
+pub(super) fn rail_open(effects: &[EffectInstance], t: Tick) -> u8 {
+    let Some(face) = effects.iter().find(|e| e.params.contains_key("fc_badge_face") && active(e, t)) else { return 0 };
+    let value = |k: &str| face.params.get(k)?.value_at(t).as_f64();
+    if !live_rails() {
+        return 0;
+    }
+    (255. * opening(value("fc_badge_clock").unwrap_or(50.), value("fc_badge_open").unwrap_or(0.))).round() as u8
+}
+fn live_rails() -> bool {
+    static LIVE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FILMCRAFT_LEGACY_RAILS").as_deref() != Some(std::ffi::OsStr::new("1")));
+    *LIVE
+}
+// Geometry is determined by the cap and projected edge. Paint can
+// switch hue without disconnecting the two adjoining faces.
+fn rail_peak(ink: [f32; 4], phase: Option<u8>) -> f32 {
+    if phase.is_some() { ink[0].max(ink[1]).max(ink[2]) } else { ink[2] }
+}
+fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], phase: Option<u8>) {
     let (left, top) = (x - r.x as f32, y - r.y as f32);
     let (cx, cy) = ((left + w * 0.5) as usize, (top + h * 0.5) as usize);
     if cx >= r.img.w || cy >= r.img.h || w > 256. || h > 256. {
         return;
     }
     let ink = r.img.px.as_chunks::<4>().0[cy * r.img.w + cx];
-    if ink[3] <= 0. || ink[2] <= ink[0] {
+    if ink[3] <= 0. || (phase.is_none() && ink[2] <= ink[0]) {
         return;
     }
     // The recessed channel has a lip outside the square cap.
     // Open that lip gradually along the receding faces.
-    let lip = if ink[2] < ink[3] * 0.2 { w * 0.11 } else { 0. };
+    let lip = if rail_peak(ink, phase) < ink[3] * 0.2 { w * 0.11 } else { 0. };
     let len = (w * 12.).ceil() as usize;
     if (r.img.w + len).saturating_mul(r.img.h + len) > 4 << 20 {
         return;
@@ -572,7 +594,7 @@ fn extrude(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
             if depth <= 0. || dx < 0. {
                 continue;
             }
-            let a = (0.5 + flare + (dy + w - dx).min(dx + h - dy)).clamp(0., 1.);
+            let a = (0.5 + flare + (dy + w - dx).min(dx + h - dy)).clamp(0., 1.) * (f32::from(phase.unwrap_or(255)) / 255.);
             let shade = if dx - w > dy - h { 0.77 } else { 0.38 };
             *p = [ink[0] * shade * a, ink[1] * shade * a, ink[2] * shade * a, ink[3] * a];
         }
@@ -655,6 +677,14 @@ fn backdrop(s: &mut LayerSpec, palette: Option<[[f32; 4]; 2]>, light: f32) {
 // As the plate opens, the softbox descends from the header toward the
 // upper trim. Separate the narrow moving highlight from the diffuse
 // ceiling reflection. Keep both in linear color with premultiplied alpha.
+fn light_phase(clock: f64, duration: f64) -> f64 {
+    if duration <= 0. { 1. } else { smooth((clock * 30. / duration - 11.) / 9.) }
+}
+#[test]
+fn light_follows_the_editable_opening() {
+    assert_eq!(light_phase(15., 30.), light_phase(20., 40.));
+    assert_eq!(light_phase(0., 0.), 1.);
+}
 fn upper_light(ink: [f32; 4], u: f32, v: f32, settle: f32, amount: f32) -> [f32; 3] {
     let [r, g, b, a] = ink;
     let cool = ((b - r) / b.max(0.001) * 2.).clamp(0., 1.);
@@ -708,6 +738,7 @@ fn header_reflection(p: &mut [f32; 4], u: f32, v: f32, gain: f32) {
 fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: f32) {
     use rayon::prelude::*;
     let (rx, ry) = (r.x as f32, r.y as f32);
+    let legacy = std::env::var_os("FILMCRAFT_LEGACY_RIM").as_deref() == Some(std::ffi::OsStr::new("1"));
     r.img.px.par_chunks_exact_mut(r.img.w * 4).with_min_len(16).enumerate().for_each(|(j, row)| {
         let v = (j as f32 + ry - y) / h;
         let falloff = 1. - amount * 0.48 * (1. - v * 10.).clamp(0., 1.);
@@ -735,6 +766,9 @@ fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: 
             // radial paint. Suppress flat gain in the opposite corner.
             let cool = ((p[2] - p[0]) * 8.).clamp(0., 1.);
             let rim = amount * cool * settle * ((u + v * 0.55 - 1.) * 2.).clamp(0., 1.);
+            // The grazing light should follow the backing's reflectance
+            // rather than whitening the unlit edges of a dark gradient.
+            let rim = if legacy { rim } else { rim * (p[2] / a.max(0.0001)).clamp(0., 1.).sqrt() };
             let shade = amount * cool * (1. - u).clamp(0., 1.) * v.clamp(0., 1.) * 0.56;
             // Retain the blue floor in the shadows without changing
             // the exposure of a warm replacement swatch.
@@ -1617,12 +1651,23 @@ fn foreground_faces_stay_together_and_clear_the_background() {
 }
 
 #[test]
+fn edited_warm_cap_keeps_projected_faces() {
+    let mut r = LayerRaster { x: 10, y: 20, img: super::Image::new(4, 4), blend: super::Blend::Normal, encoded_over: false };
+    for pixel in r.img.px.as_chunks_mut::<4>().0 {
+        *pixel = [0.5, 0.1, 0., 0.5];
+    }
+    extrude(&mut r, [10., 20., 4., 4.], Some(255));
+    let face = r.img.get(4, 3);
+    assert_eq!(face[3], 0.5);
+    assert!(face[0] > face[1] && face[2] == 0.);
+}
+#[test]
 fn projected_faces_touch_and_keep_the_cap_color() {
     let mut r = LayerRaster { x: 10, y: 20, img: super::Image::new(4, 4), blend: super::Blend::Normal, encoded_over: false };
     for pixel in r.img.px.as_chunks_mut::<4>().0 {
         *pixel = [0.2, 0.3, 0.5, 1.];
     }
-    extrude(&mut r, [10., 20., 4., 4.]);
+    extrude(&mut r, [10., 20., 4., 4.], Some(255));
     let at = |x: usize, y: usize| r.img.px.as_chunks::<4>().0[y * r.img.w + x];
     assert_eq!(at(3, 3), [0.2, 0.3, 0.5, 1.]);
     assert_eq!(at(4, 3)[3], 1.);

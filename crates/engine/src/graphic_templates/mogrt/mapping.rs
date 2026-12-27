@@ -1785,6 +1785,7 @@ fn mark_badge(template: &mut GraphicsTemplate, source: &Template, key: &str) {
             }
             if l.params.contains_key("fc_gradient_radius") {
                 l.params.insert("fc_light_clock".into(), clock.clone());
+                set(l, "fc_badge_open", V::Float(30.));
                 set(l, "fc_badge_light", V::Float(100.));
             }
         }

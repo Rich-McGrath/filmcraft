@@ -138,6 +138,10 @@ fn refit_frame(e: &EffectInstance, s: &mut LayerSpec, t: Tick, bounds: [f64; 4],
     }
     // Resizing a path in its shape group should not resize its pen.
     // Compensate for the renderer's area-based stroke scale.
+    // The horizontal gutter clears the side stroke. Keep the outer
+    // edges of the horizontal strokes inside the fitted height.
+    let pen = f64::from(super::super::stroke_extent(s) * super::super::xform_scale(&matrix));
+    let k = fit_stroked_bounds(k, f64::from(r - l), f64::from(b - y), pen);
     let compensation = (k.x * k.y).sqrt() as f32;
     for stroke in &mut s.appearance.strokes {
         stroke.style.width /= compensation;
@@ -151,6 +155,19 @@ fn refit_frame(e: &EffectInstance, s: &mut LayerSpec, t: Tick, bounds: [f64; 4],
     transform.scale.y *= k.y;
     Some(visible)
 }
+fn fit_stroked_bounds(k: Vec2, width: f64, height: f64, pen: f64) -> Vec2 {
+    if pen > 0. && pen < 0.1 * (width * k.x).min(height * k.y) { Vec2::new(k.x + pen / width, k.y - 2. * pen / height) } else { k }
+}
+
+#[test]
+fn edited_border_keeps_outer_height_and_preserves_unstroked_bounds() {
+    let k = Vec2::new(0.5, 0.75);
+    assert_eq!(fit_stroked_bounds(k, 400., 200., 0.), k);
+    let next = fit_stroked_bounds(k, 400., 200., 2.);
+    assert_eq!(next.y * 200. + 4., 150.);
+    assert_eq!(next.x * 400., 202.);
+}
+
 fn frame_fit([l, top, r, b]: [f64; 4], height: f64, [x, y, right, bottom]: [f64; 4]) -> Option<(Vec2, Vec2)> {
     let width = r - l;
     let unit = side(width, height);
