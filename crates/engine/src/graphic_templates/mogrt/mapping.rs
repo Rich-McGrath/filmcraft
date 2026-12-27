@@ -1,5 +1,7 @@
 //! Convert fully resolved AEP layers to editable project graphics. No sidecars.
 mod corners;
+mod handoff;
+pub(super) use handoff::Handoff;
 mod nested;
 mod spaces;
 #[cfg(test)]
@@ -567,6 +569,10 @@ pub(super) fn projection_summary(comp: &Composition) -> serde_json::Value {
             serde_json::json!({
                 "ordinal":ordinal,
                 "nestedDepth":if nested[ordinal] { layer.nested_groups().len() } else { 0 },
+                "readerDepth": layer.nested_groups().len(),
+                "readerSpatial": !layer.nested_spaces().is_empty(),
+                "eligibleSpatial": spatial[ordinal],
+                "effects":handoff::effects(layer),
                 "kind":kind,
                 "omitted":layer.omitted_channels(),
                 "projected":layer.projected_channels(),
@@ -1115,15 +1121,30 @@ fn inherit_composition_transfer(layers: &mut [EffectInstance]) {
     }
 }
 
-/// Apply only the reader's unambiguous text tracks. Keep the published
-/// defaults, UIDs and editable fallback fields for all other visible titles.
-pub(super) fn partial_text(
+#[cfg(test)]
+fn partial_text(
     source: &Template,
     comp: Composition,
     styles: std::collections::HashMap<String, Content>,
     id: &str,
     duration: Tick,
     canvas: [u32; 2],
+) -> Option<(NativeGraphic, usize)> {
+    let mut trace = Handoff::default();
+    trace.begin(&comp);
+    partial_with_trace(source, comp, styles, id, duration, canvas, &mut trace)
+}
+
+/// Apply only the reader's unambiguous text tracks. Keep the published
+/// defaults, UIDs and editable fallback fields for all other visible titles.
+pub(super) fn partial_with_trace(
+    source: &Template,
+    comp: Composition,
+    styles: std::collections::HashMap<String, Content>,
+    id: &str,
+    duration: Tick,
+    canvas: [u32; 2],
+    trace: &mut Handoff,
 ) -> Option<(NativeGraphic, usize)> {
     let (mut graphic, _) = styled_text(source, styles, id, duration, canvas).or_else(|| titles(source, id, duration, canvas))?;
     let approximate = comp.layers.iter().any(|l| !l.masks.is_empty() && l.matte_omissions().contains(&"approximate_matte_bounds"));
@@ -1142,7 +1163,7 @@ pub(super) fn partial_text(
     let mut plates = 0;
     let colors = palette(&comp.layers);
     let passes = nested::passes(&comp.layers, clock, duration, template.canvas)?;
-    for (input, pass) in comp.layers.into_iter().zip(passes).rev() {
+    for (ordinal, (input, pass)) in comp.layers.into_iter().zip(passes).enumerate().rev() {
         let lookup = |(comp_id, owner, slot, param)| {
             comp.controls
                 .iter()
@@ -1177,12 +1198,17 @@ pub(super) fn partial_text(
                 apply_projection_flags(&mut plate, fill_id, false, false, false);
                 template.layers.push(plate);
                 ensure_uids(&mut template.layers);
-                order.push(layer_uid(template.layers.last()?));
+                let uid = layer_uid(template.layers.last()?);
+                trace.mapped(ordinal, uid);
+                order.push(uid);
                 plates += 1;
+            } else {
+                trace.skip(ordinal, "plateBuildRejected");
             }
             continue;
         }
         if !matches!(input.content, Content::Text { .. }) {
+            trace.skip(ordinal, "unsupportedContent");
             continue;
         }
         let mut matches = template.controls.iter().filter(|c| {
@@ -1192,8 +1218,12 @@ pub(super) fn partial_text(
                     .get(&c.id)
                     .is_some_and(|target| target.channel == Channel::Text && (target.composition, target.layer) == (input.composition, input.id))
         });
-        let Some(uid) = matches.next().map(|c| c.layer) else { continue };
+        let Some(uid) = matches.next().map(|c| c.layer) else {
+            trace.skip(ordinal, "missingTextTarget");
+            continue;
+        };
         if matches.next().is_some() {
+            trace.skip(ordinal, "ambiguousTextTarget");
             return None;
         }
         let key = (input.composition, input.id);
@@ -1207,6 +1237,7 @@ pub(super) fn partial_text(
         let fixed_rotation = input.rotations.is_empty();
         let repeated = instances[&key] > 1;
         let Some(mut native) = build(input, clock, duration) else {
+            trace.skip(ordinal, "textBuildRejected");
             if repeated {
                 return None;
             }
@@ -1228,6 +1259,7 @@ pub(super) fn partial_text(
         }
         if repeated {
             if instances[&key] > 16 {
+                trace.skip(ordinal, "instanceLimit");
                 return None;
             }
             // One source can appear under several different parent transforms.
@@ -1243,7 +1275,9 @@ pub(super) fn partial_text(
                 native.params.insert("text".into(), layer.params.get("text")?.clone());
                 template.layers.push(native);
                 ensure_uids(&mut template.layers);
-                order.push(layer_uid(template.layers.last()?));
+                let uid = layer_uid(template.layers.last()?);
+                trace.mapped(ordinal, uid);
+                order.push(uid);
                 continue;
             }
         }
@@ -1252,6 +1286,7 @@ pub(super) fn partial_text(
         if !repeated {
             bind_partial(source, &comp.controls, layer, &mut template.controls, key, fixed_rotation, fixed_opacity);
         }
+        trace.mapped(ordinal, uid);
         order.push(uid);
     }
     if order.len() == plates {

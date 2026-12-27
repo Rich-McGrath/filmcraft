@@ -106,6 +106,7 @@ mod hooks;
 #[cfg(windows)]
 mod live_titles;
 mod stack_preview;
+mod startup_profile;
 
 use audio::shuttle_mix_rate;
 pub use audio::{AUDIO_RETRY_S, AUDIO_STALL_S, playback_mix};
@@ -151,6 +152,7 @@ pub enum Dialog {
 
 #[derive(Default)]
 pub struct Playback {
+    startup: Option<Box<startup_profile::Trace>>,
     pub playing: bool,
     pub speed: f64,
     pub looping: bool,

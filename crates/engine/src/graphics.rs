@@ -430,6 +430,8 @@ fn set_text_type(s: &mut Session, p: &Value) -> Result<Value> {
 /// Layers of a graphic clip with their evaluated bounds (sequence/canvas pixels).
 // Report composition structure without exposing imported identifiers or
 // layer names. Count each instance once even when several leaves share it.
+pub(crate) mod inventory;
+
 fn nested_summary(effects: &[EffectInstance]) -> Value {
     let mut groups = std::collections::HashSet::new();
     let mut animated = std::collections::HashSet::new();
@@ -456,7 +458,7 @@ fn nested_summary(effects: &[EffectInstance]) -> Value {
             }
         }
     }
-    json!({"layers":layers,"groups":groups.len(),"maxDepth":depth,"animatedGroups":animated.len(),"spatialLayers":spatial,"maskLayers":masks,"maskedGroups":masked.len()})
+    json!({"layers":layers,"groups":groups.len(),"maxDepth":depth,"animatedGroups":animated.len(),"spatialLayers":spatial,"maskLayers":masks,"maskedGroups":masked.len(),"inventory":inventory::report(effects)})
 }
 
 fn list_layers(s: &Session, clip: ClipId) -> Result<Value> {

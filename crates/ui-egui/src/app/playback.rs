@@ -80,6 +80,7 @@ impl FilmcraftApp {
     }
 
     pub fn play(&mut self, speed: f64) {
+        let trace = crate::startup_profile::Trace::begin();
         // a live switching pass held open at the last stop ends before the next play records
         panels::multicam::end_held_pass(self);
         self.stop_source();
@@ -105,6 +106,10 @@ impl FilmcraftApp {
         self.playback.speed = speed;
         self.playback.anchor_tick = self.session.playhead();
         self.playback.anchor_time = -1.0; // set when the preroll ends
+        self.playback.startup = trace;
+        if let Some(trace) = &mut self.playback.startup {
+            trace.origin(self.session.sequence_rate().frame_at(self.playback.anchor_tick));
+        }
         self.playback.smooth_playhead = None;
         self.playback.preroll = Some(-1.0);
         self.playback.preroll_ready = false;
@@ -117,6 +122,9 @@ impl FilmcraftApp {
 
     /// Start the clock (and audio) once the first frames are ready or the preroll timed out.
     fn end_preroll(&mut self, now: f64) {
+        if let Some(trace) = &mut self.playback.startup {
+            trace.once(if self.playback.preroll_ready { "ready_clock" } else { "timeout_clock" });
+        }
         self.playback.preroll = None;
         self.playback.anchor_time = now;
         self.playback.anchor_tick = self.session.playhead();
@@ -189,6 +197,7 @@ impl FilmcraftApp {
         self.playback.rest_at = None;
         self.playback.preroll = None;
         self.playback.meter.finish();
+        self.playback.startup = None;
         self.frames.stop_prefetch();
         if let Some(a) = self.audio.as_mut() {
             a.stop();
@@ -463,6 +472,7 @@ impl FilmcraftApp {
             self.stop_by_itself(ctx);
         } else {
             self.session.set_playhead(t);
+            self.playback.trace_progress(|| rate.frame_at(self.session.playhead()));
             self.playback.smooth_playhead = Some((self.smooth_playhead(t, now), now));
         }
         ctx.request_repaint();

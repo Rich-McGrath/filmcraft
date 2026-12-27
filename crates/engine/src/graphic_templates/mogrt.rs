@@ -325,6 +325,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let live = if premiere || ae_root.is_some() { duration.and_then(|d| mapping::live(source, &id, d, canvas)) } else { None };
     let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
     let mut native_projection = Value::Null;
+    let mut handoff = mapping::Handoff::default();
     let recovered = if (source.kind == Kind::AfterEffects || (source.kind == Kind::Premiere && legacy)) && mapped.is_none() && live.is_none() {
         duration.and_then(|d| {
             if source.kind == Kind::AfterEffects {
@@ -334,13 +335,14 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
                     if !legacy && !comp.layers.iter().any(|l| l.vector_gradient().is_some_and(|(_, _, _, stops)| !stops.is_empty())) {
                         return None;
                     }
-                    let details = mapping::projection_summary(&comp);
-                    let result = mapping::partial_text(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas)?;
+                    native_projection = mapping::projection_summary(&comp);
+                    handoff.begin(&comp);
+                    let result = mapping::partial_with_trace(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas, &mut handoff)?;
                     if !legacy && !result.0.template.layers.iter().any(|l| l.params.contains_key("fc_path_stops") && !l.params.contains_key("fc_path_preview"))
                     {
                         return None;
                     }
-                    native_projection = details;
+                    handoff.accept();
                     Some(result)
                 }) {
                     issues.push("RecoveredTextTracks".into());
@@ -389,7 +391,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
             issues.push("StaticTextPlacement".into());
         }
         if panel_bindings.is_some_and(|(n, _)| n > 0) {
-            text_targets = identity::attach(&mut recovered.template, &craft_mogrt::composition::verified_text_targets(&report));
+            text_targets = identity::attach(&mut recovered.template, &craft_mogrt::composition::verified_text_targets(&report), &mut handoff);
             if text_targets.as_object().is_some_and(|m| !m.is_empty()) {
                 issues.push("VerifiedTextTargets".into());
                 let (projection, cases) = craft_mogrt::composition::text_projection_details(&report);
@@ -424,6 +426,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         issues.push("PlacementUnsupported".into());
         (GraphicsTemplate { id, name: source.name.clone(), canvas, duration: duration.unwrap_or(Tick::ZERO), ..Default::default() }, vec![warning.into()])
     };
+    handoff.finish(&mut native_projection, &template);
     let (items, controls) = published_items(source, bound_point);
     let embedded_fonts: Vec<_> = filmcraft_render::graphic_clip::referenced_faces(source).map(|font| font.postscript_name.clone()).collect();
     let mut warnings = warnings;
