@@ -528,7 +528,10 @@ fn color_groups(color: [f32; 4], overrides: &[Option<[f32; 4]>], used: &[bool], 
 // fully covered pixels, empty pixels and paint opacity unchanged.
 fn fitted_coverage(mask: &mut Mask) {
     for c in &mut mask.a {
-        *c += 0.05 * *c * (1. - *c);
+        // Ease the outer and inner shoulders of the edge without
+        // spreading ink into adjacent pixels or moving the midpoint.
+        let weight = 0.05 + 0.4 * (1. - 2. * *c);
+        *c += weight * *c * (1. - *c);
     }
 }
 
@@ -538,6 +541,13 @@ fn fitted_coverage_retains_solid_and_empty_pixels() {
     m.a.copy_from_slice(&[0., 0.5, 1.]);
     fitted_coverage(&mut m);
     assert_eq!(m.a, [0., 0.5125, 1.]);
+    let mut ramp = Mask::new(257, 1);
+    for (i, v) in ramp.a.iter_mut().enumerate() {
+        *v = i as f32 / 256.;
+    }
+    fitted_coverage(&mut ramp);
+    assert!(ramp.a.windows(2).all(|v| v[0] < v[1]));
+    assert!(ramp.a[32] > 0.125 && ramp.a[224] < 0.875);
 }
 
 /// Solid fill, one mask per distinct colour when text runs carry their own.
@@ -1133,11 +1143,11 @@ enum GlyphMode {
     Displaced,
 }
 
-// Integrate the bilinear reconstruction of a displaced color plane
-// across one destination pixel. Keep RGBA premultiplied and leave the
-// primary glyphs sharp. The integrated tent has weights 1/8, 6/8, 1/8.
+// Integrate the displaced plane along its horizontal separation axis
+// using the bilinear tent over one pixel. Vertical coverage already
+// compounds across passes, so avoid spreading it beyond the baseline.
 fn filter_displaced_plane<const N: usize>(values: &mut [f32], w: usize, h: usize) {
-    if w < 2 || h < 2 {
+    if w < 2 || h == 0 {
         return;
     }
     let taps = |prev: f32, value: f32, next: f32| (prev + 6. * value + next) * 0.125;
@@ -1150,15 +1160,6 @@ fn filter_displaced_plane<const N: usize>(values: &mut [f32], w: usize, h: usize
             let next = pixels[(i + 1).min(w - 1)];
             pixels[i] = std::array::from_fn(|c| taps(prev[c], current[c], next[c]));
             prev = current;
-        }
-    }
-    let mut prev = values[..stride].to_vec();
-    for y in 0..h {
-        let (row, rest) = values[y * stride..].split_at_mut(stride);
-        for x in 0..stride {
-            let current = row[x];
-            row[x] = taps(prev[x], current, rest.get(x).copied().unwrap_or(current));
-            prev[x] = current;
         }
     }
 }
