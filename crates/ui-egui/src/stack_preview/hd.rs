@@ -3,13 +3,10 @@
 use super::{FrameKey, Target, held_title_frame, wgpu};
 use crate::frames::{FrameServer, GpuPlan, PreviewPlanner};
 use filmcraft_project::{ItemKind, Project, Sequence, graphic_design::RollMode};
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 
 pub(super) struct Stream {
@@ -70,7 +67,15 @@ fn lanes(cpus: usize, workers: usize) -> usize {
 }
 
 impl Stream {
-    pub(super) fn start(frames: &FrameServer, project: &Arc<Project>, first: FrameKey, end: i64, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+    pub(super) fn start(
+        frames: &FrameServer,
+        project: &Arc<Project>,
+        first: FrameKey,
+        end: i64,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ctx: &egui::Context,
+    ) -> Option<Self> {
         let Target::SequencePlan(id, _) = first.target else { return None };
         let q = project.sequence(id)?;
         let cpus = std::thread::available_parallelism().ok()?.get();
@@ -78,7 +83,15 @@ impl Stream {
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, incoming) = mpsc::sync_channel(8);
+        // The channel and the monitor partition the same budgeted set of
+        // views. Paused monitors needn't repaint to make room in the queue.
+        let count = usize::try_from(end.checked_sub(first.frame)?).ok()?;
+        if !super::hd_span(1920, 1080, count as i64, 2048) {
+            return None;
+        }
+        let (tx, incoming) = mpsc::sync_channel(count);
+        let seed = frames.hd_stack_plan(&first);
+        let ctx = ctx.clone();
         let runner = Producer {
             planner: Arc::new(PreviewPlanner::new(frames, project.clone())),
             project: project.clone(),
@@ -92,8 +105,12 @@ impl Stream {
         std::thread::Builder::new()
             .name("filmcraft-hd".into())
             .spawn(move || {
-                if runner.run(device, queue).is_none() && !runner.cancel.load(Ordering::Relaxed) {
-                    log::warn!("HD producer stopped before the end of the sequence");
+                let finished = runner.run(device, queue, seed).is_some();
+                if !runner.cancel.load(Ordering::Relaxed) {
+                    if !finished {
+                        log::warn!("HD producer stopped before the end of the sequence");
+                    }
+                    ctx.request_repaint();
                 }
             })
             .ok()?;
@@ -123,15 +140,52 @@ struct Producer {
 struct Task {
     key: FrameKey,
     time: filmcraft_time::Tick,
-    send: mpsc::SyncSender<Option<GpuPlan>>,
+    send: Option<mpsc::Sender<(i64, Option<GpuPlan>)>>,
 }
-enum Pending {
+impl Drop for Task {
+    fn drop(&mut self) {
+        // A panic or cancellation must also resolve this slot. A shared
+        // completion channel can't detect the loss of one worker.
+        if let Some(send) = self.send.take() {
+            let _ = send.send((self.key.frame, None));
+        }
+    }
+}
+
+#[derive(Default)]
+enum Picture<T> {
+    #[default]
+    Pending,
     Hold,
-    Render(mpsc::Receiver<Option<GpuPlan>>),
+    Ready(T),
+}
+
+// Keep only finished GPU views here. Publish the contiguous prefix so a
+// late frame can never shift a picture or a hold onto the wrong tick.
+struct Timeline<T> {
+    slots: Vec<Picture<T>>,
+    head: usize,
+    previous: Option<T>,
+}
+impl<T: Clone> Timeline<T> {
+    fn new(len: usize) -> Self {
+        Self { slots: (0..len).map(|_| Picture::Pending).collect(), head: 0, previous: None }
+    }
+    fn flush(&mut self, tx: &mpsc::SyncSender<T>) -> Option<()> {
+        while let Some(slot) = self.slots.get_mut(self.head) {
+            match std::mem::take(slot) {
+                Picture::Pending => break,
+                Picture::Hold => (),
+                Picture::Ready(view) => self.previous = Some(view),
+            }
+            tx.send(self.previous.clone()?).ok()?;
+            self.head += 1;
+        }
+        Some(())
+    }
 }
 impl Producer {
-    // Dropping the sender wakes idle workers. On a failed job its receiver
-    // disconnects, so no later frame can be mislabeled as the missing one.
+    // Dropping the sender wakes idle workers.
     fn pool(&self) -> Option<mpsc::Sender<Task>> {
         let (tx, rx) = mpsc::channel::<Task>();
         let jobs = Arc::new(Mutex::new(rx));
@@ -146,9 +200,9 @@ impl Producer {
                     let consume = || {
                         while !cancel.load(Ordering::Relaxed) {
                             let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
-                            let Ok(job) = job else { break };
+                            let Ok(mut job) = job else { break };
                             let plan = planner.frame(job.key, job.time, cancel.clone());
-                            if job.send.send(plan).is_err() {
+                            if job.send.take().unwrap().send((job.key.frame, plan)).is_err() {
                                 break;
                             }
                         }
@@ -165,7 +219,7 @@ impl Producer {
         }
         Some(tx)
     }
-    fn run(&self, device: wgpu::Device, queue: wgpu::Queue) -> Option<()> {
+    fn run(&self, device: wgpu::Device, queue: wgpu::Queue, seed: Option<Arc<GpuPlan>>) -> Option<()> {
         let Target::SequencePlan(id, _) = self.first.target else { return None };
         let q = self.project.sequence(id)?;
         let rate = q.settings.frame_rate;
@@ -174,46 +228,79 @@ impl Producer {
         // A few plans can finish out of order without starving the workers.
         // A single HD RGBA32F plan plus its upload takes about 48 MiB.
         let capacity = (self.workers + 3).min(15);
-        let mut pending = VecDeque::with_capacity(capacity);
-        // The first picture comes from the ordinary monitor. Start with
-        // an independent texture before sharing holds within this stream.
-        let mut next = self.first.frame + 1;
-        let mut previous = None;
-        while next < self.end || !pending.is_empty() {
-            while next < self.end && pending.len() < capacity {
+        let (send, ready) = mpsc::channel();
+        let mut pending = 0;
+        let mut output = Timeline::new((self.end - self.first.frame) as usize);
+        // Own the first frame too. A paused monitor can reuse the same
+        // plan but must never lend its mutable presentation texture.
+        let mut next = self.first.frame;
+        if let Some(plan) = seed {
+            if self.cancel.load(Ordering::Relaxed) || crate::gpu::plan_side(&plan.plan) > device.limits().max_texture_dimension_2d as usize {
+                return None;
+            }
+            let (view, size) = compositor.composite_prepared_owned(&plan.plan, Some(&plan.prepared));
+            if size != (1920, 1080) {
+                return None;
+            }
+            output.slots[0] = Picture::Ready(view);
+            next += 1;
+        }
+        loop {
+            while next < self.end && pending < capacity {
                 if self.cancel.load(Ordering::Relaxed) {
                     return None;
                 }
                 let frame = next;
                 next += 1;
-                if frame > self.first.frame + 1 && held_title_frame(&self.project, q, frame) {
-                    pending.push_back(Pending::Hold);
+                if frame > self.first.frame && held_title_frame(&self.project, q, frame) {
+                    output.slots[(frame - self.first.frame) as usize] = Picture::Hold;
                     continue;
                 }
                 let key = FrameKey { frame, ..self.first };
-                let (send, rx) = mpsc::sync_channel(1);
-                jobs.send(Task { key, time: rate.tick_of(frame), send }).ok()?;
-                pending.push_back(Pending::Render(rx));
+                jobs.send(Task { key, time: rate.tick_of(frame), send: Some(send.clone()) }).ok()?;
+                pending += 1;
             }
-            if let Pending::Render(rx) = pending.pop_front()? {
-                let plan = rx.recv().ok()??;
-                if self.cancel.load(Ordering::Relaxed) || crate::gpu::plan_side(&plan.plan) > device.limits().max_texture_dimension_2d as usize {
-                    return None;
-                }
-                let (view, size) = compositor.composite_prepared_owned(&plan.plan, Some(&plan.prepared));
-                if size != (1920, 1080) {
-                    return None;
-                }
-                previous = Some(view);
+            output.flush(&self.tx)?;
+            if pending == 0 {
+                return (output.head == output.slots.len()).then_some(());
             }
-            self.tx.send(previous.clone()?).ok()?;
+            // Upload whichever CPU plan finishes first and immediately
+            // refill its slot, even if an earlier frame is still rendering.
+            let (frame, plan) = ready.recv().ok()?;
+            let plan = plan?;
+            pending -= 1;
+            if self.cancel.load(Ordering::Relaxed) || crate::gpu::plan_side(&plan.plan) > device.limits().max_texture_dimension_2d as usize {
+                return None;
+            }
+            let (view, size) = compositor.composite_prepared_owned(&plan.plan, Some(&plan.prepared));
+            if size != (1920, 1080) {
+                return None;
+            }
+            output.slots[(frame - self.first.frame) as usize] = Picture::Ready(view);
         }
-        Some(())
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn out_of_order_uploads_do_not_move_holds_or_skip_missing_pictures() {
+        let (tx, rx) = mpsc::sync_channel(6);
+        let mut output = Timeline::new(6);
+        output.slots[3] = Picture::Ready(3);
+        output.slots[1] = Picture::Hold;
+        output.slots[4] = Picture::Hold;
+        output.slots[5] = Picture::Ready(5);
+        output.flush(&tx).unwrap();
+        assert!(rx.try_recv().is_err());
+        output.slots[0] = Picture::Ready(0);
+        output.flush(&tx).unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0, 0]);
+        output.slots[2] = Picture::Ready(2);
+        output.flush(&tx).unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [2, 3, 3, 5]);
+        assert_eq!(output.head, 6);
+    }
     #[test]
     fn window_caps_large_machines_and_preserves_smaller_configurations() {
         assert_eq!(lanes(20, 8), 0);

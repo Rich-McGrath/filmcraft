@@ -182,6 +182,11 @@ fn prepare_picture(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which, mv
     let exact = on_screen == Some(key);
     if which == Which::Program {
         app.program_shown = on_screen;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !playing {
+            let stable = exact && use_gpu && !dragging && !pc.compare && monitor_view::compositor_resolution(mv.effective_res(true), use_gpu).scale() == 1.;
+            app.warm_paused_title(ctx, key, rate.frame_at(duration), stable);
+        }
         if playing
             && exact
             && let Some(trace) = &mut app.playback.startup
