@@ -1,7 +1,7 @@
 use super::{EffectInstance, LayerContent, LayerSpec, ParamValue, Tick, Vec2};
 use filmcraft_project::graphic::{LinearGradient, VectorGradient, is_layer};
 
-pub(super) fn side(width: f64, height: f64) -> f64 {
+pub(in crate::graphic_clip) fn side(width: f64, height: f64) -> f64 {
     (width / 24.).clamp(height * 0.32, height * 0.45)
 }
 
@@ -51,6 +51,8 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         }
     }
     let layers = || effects.iter().filter(|e| is_layer(e));
+    let motion =
+        layers().zip(specs.iter()).filter(|(_, s)| s.enabled && s.transform.opacity > 0.).find_map(|(e, _)| super::super::native_mask::plate_offset(e, t));
     let mut border = 0_f64;
     if enabled && (1.0..=16384.).contains(&height) {
         for (e, s) in layers().zip(specs.iter_mut()) {
@@ -65,6 +67,10 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         }
     }
     for (e, s) in layers().zip(specs) {
+        if let Some(color) = e.params.get("fc_band_color").and_then(|v| v.value_at(t).as_color()) {
+            s.appearance.fill = Some(color);
+            continue;
+        }
         let Some(ParamValue::Choice(index @ 0..=1)) = e.params.get("fc_corner_index").map(|p| &p.value) else { continue };
         let LayerContent::Shape(shape) = &mut s.content else { continue };
         if !enabled || !(1.0..=16384.).contains(&height) {
@@ -82,7 +88,10 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         s.transform.opacity *= opacity;
         s.transform.position = center(bounds, side, extra, *index);
         // The outline's matte clock is independent of character changes.
-        let inset = side * border.clamp(0., 1.);
+        // Suppress residual drift once the plate has parked. Blend out
+        // over the last percent of travel to avoid a visible snap.
+        let inset =
+            motion.map_or_else(|| side * border.clamp(0., 1.), |fraction| fraction * (bounds[2] - bounds[0]) * ((fraction - 0.01) / 0.01).clamp(0., 1.));
         s.transform.position.x += if *index == 0 { -inset } else { inset };
         if let [Some(left), Some(right)] = fringe
             && let Some(fill) = s.appearance.fill

@@ -2,7 +2,7 @@
 //! layer animation and pins so an edit never rewrites the underlying curves.
 use super::{EffectInstance, LayerContent, LayerSpec, Tick, Vec2};
 use filmcraft_project::ParamValue;
-mod corners;
+pub(super) mod corners;
 
 // The two lines share a block origin but have independent horizontal
 // anchors. Measure the primary ink only: registering color copies must

@@ -29,6 +29,7 @@ mod group;
 mod native_glow;
 mod radial;
 use radial::{Lighting, Radial};
+mod bands;
 mod native_mask;
 mod nested;
 mod panel;
@@ -1444,7 +1445,13 @@ fn paint_rasters(
     layers: &[(usize, LayerSpec)],
 ) -> Vec<Arc<LayerRaster>> {
     let paint = GroupPaint::read(effects, t, canvas, m, layers.iter().map(|(i, s)| (*i, s)));
-    let rasters = layers
+    let layout = bands::layout(effects, layers);
+    let mut strips = Vec::new();
+    let mut indices = Vec::new();
+    let mut carriers = Vec::new();
+    let mut active = Vec::new();
+    let mut count = 0;
+    let mut rasters: Vec<_> = layers
         .iter()
         .filter_map(|(i, spec)| {
             let e = &effects[*i];
@@ -1460,11 +1467,53 @@ fn paint_rasters(
                 *m
             };
             let mut space = spatial::Space::read(e, t, spec, path.len(), canvas, &view);
-            let raster = layer_at(e, t, spec, m, (w, h), paint, space.as_mut())?;
+            let band = e.params.contains_key("fc_cutout_band");
+            if band && layout.is_none() {
+                return None;
+            }
+            let raster = layer_at(e, t, spec, m, (w, h), GroupPaint { band: if band { layout.map(|v| v.size) } else { None }, ..paint }, space.as_mut())?;
             let group = path.into_iter().enumerate().map(|(i, (id, alpha))| (id, alpha, space.as_mut().and_then(|s| s.clips[i].take()))).collect::<Vec<_>>();
-            if passthrough(e, t, spec) { Some((Vec::new(), nested::clip_leaf(raster, &group)?)) } else { Some((group, raster)) }
+            let item = if passthrough(e, t, spec) { (Vec::new(), nested::clip_leaf(raster, &group)?) } else { (group, raster) };
+            if layout.is_some() && band {
+                if let Some(link) = e.params.get("fc_band_link") {
+                    active.push(&link.value);
+                }
+                strips.push(item);
+                None
+            } else {
+                if layout.is_some() && e.params.contains_key("fc_text_instance") && matches!(spec.content, LayerContent::Text(_)) {
+                    indices.push(count);
+                }
+                if layout.is_some_and(|v| v.refit)
+                    && bands::old_carrier(e, spec)
+                    && let Some(link) = e.params.get("fc_fill_link")
+                {
+                    carriers.push((count, &link.value));
+                }
+                count += 1;
+                Some(item)
+            }
         })
         .collect();
+    if !strips.is_empty()
+        && let Some(&start) = indices.first()
+        && indices.last() == Some(&(start + indices.len() - 1))
+    {
+        let range = start..start + indices.len();
+        let text = nested::compose(rasters[range.clone()].to_vec(), w, h);
+        let bands = nested::compose(strips, w, h);
+        if let Some(r) = bands::knockout(&text, &bands, w, h) {
+            rasters.splice(range, [(Vec::new(), r)]);
+            // The old projection and the refitted matte are two views of
+            // one paint pass. Only retire the matching fallback after the
+            // replacement has successfully produced coverage.
+            for (i, link) in carriers.into_iter().rev() {
+                if active.contains(&link) {
+                    rasters.remove(if i < start { i } else { i + 1 - indices.len() });
+                }
+            }
+        }
+    }
     nested::compose(rasters, w, h)
 }
 
@@ -1838,6 +1887,7 @@ fn character_frame(effect: &EffectInstance, t: Tick, spec: &LayerSpec) -> Option
 }
 #[derive(Clone, Copy)]
 struct GroupPaint {
+    band: Option<(f32, f32)>,
     single_pass: bool,
     sweep: Option<Sweep>,
     displaced: bool,
@@ -1849,7 +1899,7 @@ impl GroupPaint {
         // Color-separated text already builds up coverage across
         // several passes. Only add weight to an isolated outline.
         let single_pass = spread.is_some() && !layers.any(|(i, s)| s.enabled && s.transform.opacity > 0. && effects[i].params.contains_key("fc_pass_shift"));
-        Self { single_pass, sweep: Sweep::read(effects, t, canvas, m), displaced: spread.is_some_and(|v| v.is_finite() && v > 0.) }
+        Self { band: None, single_pass, sweep: Sweep::read(effects, t, canvas, m), displaced: spread.is_some_and(|v| v.is_finite() && v > 0.) }
     }
 }
 
@@ -1859,7 +1909,7 @@ fn layer_at(
     spec: &LayerSpec,
     m: &Affine,
     (w, h): (usize, usize),
-    GroupPaint { sweep, displaced, single_pass }: GroupPaint,
+    GroupPaint { band, sweep, displaced, single_pass }: GroupPaint,
     space: Option<&mut spatial::Space>,
 ) -> Option<Arc<LayerRaster>> {
     // Visibility and opacity are already evaluated by the group layout.
@@ -1870,7 +1920,7 @@ fn layer_at(
     let panel = panel::Panel::read(effect, t);
     // The estimated wipe replaces the projected text matte during the
     // opening. Intersecting both would hide the incoming glyphs twice.
-    let masks = if matches!(panel, Some(panel::Panel::Reveal(1..=750)))
+    let mut masks = if matches!(panel, Some(panel::Panel::Reveal(1..=750)))
         && matches!(spec.content, LayerContent::Text(_))
         && effect.params.contains_key("fc_native_mask")
     {
@@ -1878,6 +1928,11 @@ fn layer_at(
     } else {
         native_mask::at_skipping(effect, t, spec, space.as_ref().map_or(&[], |s| s.skip.as_slice()))?
     };
+    if let Some((width, height)) = band
+        && !native_mask::fit_band(&mut masks, width / spec.transform.scale.x.abs() as f32, height / spec.transform.scale.y.abs() as f32)
+    {
+        return None;
+    }
     let rail = || panel::Panel::rail(effect, t, spec, &masks, w, h);
     let panel = match panel {
         Some(panel::Panel::Shade(..)) => rail().filter(|v| matches!(v, panel::Panel::ReverseRail(..))).or(panel),
