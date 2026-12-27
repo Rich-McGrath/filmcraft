@@ -44,7 +44,7 @@ fn fitted_anchor(rows: &[(usize, usize, &EffectInstance)], specs: &[LayerSpec], 
 // The initial width fit estimates the gutter as half the smaller
 // height. Where the title has matching corner decoration, use its side
 // as the spacing unit. Adjust only near the original estimated gap.
-fn fit_corner_gap(rows: &[(usize, usize, &EffectInstance)], specs: &mut [LayerSpec]) -> Option<()> {
+fn fit_corner_gap(effects: &[EffectInstance], rows: &[(usize, usize, &EffectInstance)], specs: &mut [LayerSpec], t: Tick) -> Option<()> {
     let mut primary = [None; 2];
     for &(i, row, layer) in rows {
         if layer.params.contains_key("fc_pass_shift") {
@@ -58,7 +58,7 @@ fn fit_corner_gap(rows: &[(usize, usize, &EffectInstance)], specs: &mut [LayerSp
     let [x, next, right, bottom] = primary[1]?;
     let (a, b) = (base - top, bottom - next);
     let estimated = a.min(b) * 0.5;
-    let side = corners::side((r - l).max(right - x), a.max(b));
+    let side = corners::row_gap(effects, specs, t, corners::side((r - l).max(right - x), a.max(b)));
     if (next - base - estimated).abs() > estimated * 0.1 || (side - estimated).abs() > estimated * 0.2 {
         return None;
     }
@@ -72,7 +72,7 @@ fn fit_corner_gap(rows: &[(usize, usize, &EffectInstance)], specs: &mut [LayerSp
 // On edited two-line titles, apply the same common-width constraint at
 // evaluation time. Never rewrite position, size, masks or animation keys.
 // Measure using the original point sizes so manual size edits survive.
-fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
+fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec], t: Tick) -> Option<()> {
     let mut rows = Vec::new();
     let mut changed = false;
     let mut widths = [0.0_f64; 2];
@@ -99,7 +99,7 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
     }
     if !changed {
         if effects.iter().any(|e| e.params.contains_key("fc_corner_preview")) && rows.iter().any(|(_, _, e)| e.params.contains_key("fc_width_follower")) {
-            return fit_corner_gap(&rows, specs);
+            return fit_corner_gap(effects, &rows, specs, t);
         }
         return None;
     }
@@ -141,8 +141,8 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
         tr.scale.y *= ratio;
     }
     if follower.is_some() {
-        // Enlargement can bring the upper row into the lower row. Reserve
-        // a third of the smaller ink height before anchoring the block.
+        // Enlargement can bring the upper row into the lower row. Use
+        // the same gutter as the original block where recoverable.
         let mut extent = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
         for &(i, row, _) in &rows {
             let [_, top, _, bottom] = super::text_ink_bounds(&specs[i])?;
@@ -150,7 +150,7 @@ fn refit(effects: &[EffectInstance], specs: &mut [LayerSpec]) -> Option<()> {
             extent[row][1] = extent[row][1].max(bottom);
         }
         let [[top, base], [next, end]] = extent;
-        let gap = (base - top).min(end - next) / 3.;
+        let gap = corners::row_gap(effects, specs, t, (base - top).min(end - next) / 3.);
         let lift = base + gap - next;
         if top < next && lift > 0. && lift <= (base - top).max(end - next) {
             for &(i, row, _) in &rows {
@@ -206,7 +206,7 @@ fn fitted_edit_keeps_block_origin_and_color_pass_offsets() {
     let mut specs: Vec<_> = effects.iter().map(|e| filmcraft_project::graphic::eval_layer(e, Tick::ZERO, (800, 600)).unwrap()).collect();
     let rows = [(0, 0, &effects[0]), (1, 1, &effects[1]), (2, 0, &effects[2])];
     let original = fitted_anchor(&rows, &specs, true).unwrap();
-    refit(&effects, &mut specs).unwrap();
+    refit(&effects, &mut specs, Tick::ZERO).unwrap();
     let edited = fitted_anchor(&rows, &specs, false).unwrap();
     for i in 0..2 {
         let d = original[i] - edited[i];
@@ -390,12 +390,13 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
         }
     }
     if effects.iter().any(|l| l.params.contains_key("fc_fitted_width")) {
-        let _ = refit(effects, specs);
+        let _ = refit(effects, specs, t);
     }
     estimated_transform(effects, t, canvas, specs);
     corners::place(effects, t, specs);
     if let Some(percent) = spread.filter(|v| *v > 0.) {
         fitted_fringe(&registered, specs, percent);
+        corners::fading_ink(effects, specs, t);
     }
     super::panel::layout(effects, t, canvas, specs);
     let mut carriers = effects.iter().filter(|e| e.params.contains_key("fc_text_group_position") && filmcraft_project::graphic::is_layer(e));

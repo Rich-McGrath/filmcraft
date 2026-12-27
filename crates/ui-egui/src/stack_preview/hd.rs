@@ -57,11 +57,16 @@ fn continuous(project: &Project, q: &Sequence, first: i64, end: i64) -> bool {
     found
 }
 
-// A fixed set of native frame workers can use the shared Rayon pool for
-// scanlines. Only lightweight descriptors wait behind the active window.
+// Only lightweight descriptors wait behind the active window.
 fn window(workers: usize, cpus: usize, limit: Option<usize>) -> usize {
     let max = if cpus >= 24 && workers >= 10 { 12 } else { workers };
     max.min(cpus.saturating_sub(2)).min(limit.filter(|&n| n > 0).unwrap_or(usize::MAX)).clamp(1, 12)
+}
+
+// Keep many concurrent scanline jobs from repeatedly splitting across
+// the whole machine. Small hosts retain the ordinary shared pool.
+fn lanes(cpus: usize, workers: usize) -> usize {
+    if cpus >= 24 && workers >= 6 { (cpus / workers).clamp(2, 4) } else { 0 }
 }
 
 impl Stream {
@@ -130,18 +135,30 @@ impl Producer {
     fn pool(&self) -> Option<mpsc::Sender<Task>> {
         let (tx, rx) = mpsc::channel::<Task>();
         let jobs = Arc::new(Mutex::new(rx));
+        let count = lanes(std::thread::available_parallelism().ok()?.get(), self.workers);
+        // Keep an explicit global Rayon thread budget authoritative.
+        let count = if std::env::var_os("RAYON_NUM_THREADS").is_some() { 0 } else { count };
         for i in 0..self.workers {
             let (planner, cancel, queue) = (self.planner.clone(), self.cancel.clone(), jobs.clone());
             std::thread::Builder::new()
                 .name(format!("filmcraft-hd-{i}"))
                 .spawn(move || {
-                    while !cancel.load(Ordering::Relaxed) {
-                        let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
-                        let Ok(job) = job else { break };
-                        let plan = planner.frame(job.key, job.time, cancel.clone());
-                        if job.send.send(plan).is_err() {
-                            break;
+                    let consume = || {
+                        while !cancel.load(Ordering::Relaxed) {
+                            let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+                            let Ok(job) = job else { break };
+                            let plan = planner.frame(job.key, job.time, cancel.clone());
+                            if job.send.send(plan).is_err() {
+                                break;
+                            }
                         }
+                    };
+                    if count > 0
+                        && let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(count).thread_name(move |n| format!("filmcraft-rows-{i}-{n}")).build()
+                    {
+                        pool.install(consume);
+                    } else {
+                        consume();
                     }
                 })
                 .ok()?;
@@ -199,6 +216,10 @@ mod tests {
     use super::*;
     #[test]
     fn window_caps_large_machines_and_preserves_smaller_configurations() {
+        assert_eq!(lanes(20, 8), 0);
+        assert_eq!(lanes(24, 12), 2);
+        assert_eq!(lanes(24, 8), 3);
+        assert_eq!(lanes(64, 12), 4);
         assert_eq!(window(10, 24, None), 12);
         assert_eq!(window(10, 24, Some(6)), 6);
         assert_eq!(window(8, 20, None), 8);

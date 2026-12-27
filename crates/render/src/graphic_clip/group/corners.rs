@@ -31,21 +31,45 @@ fn ornament_pass<'a>(effects: &'a [EffectInstance], specs: &'a [LayerSpec], t: T
     (fade == group(b)).then_some((a, first, first.transform.opacity * fade as f32))
 }
 
-// A narrow carrier can preserve the original square's thickness and
-// outside edges. Its wipe is translated vertically from the strip centre.
-// Use those subpixel measurements only when they agree with the title.
-fn carrier_geometry(e: &EffectInstance, s: &LayerSpec, t: Tick, ink: [f64; 4], side: f64) -> Option<([f64; 4], f64)> {
+// The thickness of a horizontal strip survives text edits. Its width and
+// wipe endpoints, on the other hand, belong to the original text block.
+fn projected_strip(e: &EffectInstance, s: &LayerSpec, t: Tick) -> Option<([f64; 4], f64)> {
     use super::super::{layer_matrix, native_mask, xform};
+    if s.transform.rotation != 0. {
+        return None;
+    }
     let ParamValue::Text(json) = &e.params.get("fc_native_mask")?.value else { return None };
     let masks = native_mask::group(json, t)?;
     let matrix = xform(&layer_matrix(s));
     let (l, y, r, b) = masks.first()?.path(&matrix).bounds()?;
     let (_, top, _, bottom) = masks.get(1)?.path(&matrix).bounds()?;
     let unit = f64::from(b - y);
+    if !(unit > 0. && f64::from(r - l) > 2. * unit) {
+        return None;
+    }
     let half = f64::from((top + bottom - y - b).abs()) * 0.5;
     let cy = f64::from(y + b) * 0.5;
     let gutter = half - unit * 1.2;
     let fitted = [f64::from(l) + unit, cy - gutter, f64::from(r) - unit, cy + gutter];
+    Some((fitted, unit))
+}
+
+// Only replace an estimated gutter when the linked crossing strips
+// independently support it. Unrelated masks and large font changes
+// keep the size-relative fallback.
+pub(super) fn row_gap(effects: &[EffectInstance], specs: &[LayerSpec], t: Tick, estimate: f64) -> f64 {
+    let Some((e, s, _)) = ornament_pass(effects, specs, t) else { return estimate };
+    if matches!(plate_offset(e, t), Some(PlateMotion::Crossing(_)))
+        && let Some((_, unit)) = projected_strip(e, s, t)
+        && (unit - estimate).abs() <= estimate * 0.1
+    {
+        return unit;
+    }
+    estimate
+}
+
+fn carrier_geometry(e: &EffectInstance, s: &LayerSpec, t: Tick, ink: [f64; 4], side: f64) -> Option<([f64; 4], f64)> {
+    let (fitted, unit) = projected_strip(e, s, t)?;
     let tolerance = side * 0.1;
     if (unit - side).abs() > tolerance || fitted.iter().zip(ink).any(|(a, b)| (a - b).abs() > tolerance) {
         return None;
@@ -132,9 +156,16 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
     let mut unit = side(bounds[2] - bounds[0], height);
     let mut corners = bounds;
     if matches!(motion, Some(PlateMotion::Crossing(_))) && (1.0..=16384.).contains(&height) {
-        if edited {
-            // Edited rows use the fitted frame's one-third gutters.
-            // Reserve two gutters between the ink and each square.
+        if edited
+            && let Some((e, s, _)) = pass
+            && let Some((_, thickness)) = projected_strip(e, s, t)
+            && (thickness - unit).abs() <= unit * 0.1
+        {
+            // Keep the authored vertical clearance and scale. Never
+            // copy the original endpoints onto a resized text block.
+            unit = thickness;
+        } else if edited {
+            // Without a compatible strip, reserve two fitted gutters.
             corners[1] += unit * (0.7 - 2. / 3.);
             corners[3] -= unit * (0.7 - 2. / 3.);
         } else if let Some((e, s, _)) = pass
@@ -306,6 +337,80 @@ fn flash_ink(mut ink: [f32; 4]) -> [f32; 4] {
     ink
 }
 
+// While a selector exposes only a single fading glyph, all three
+// registered copies contribute to its coverage. Correct their combined
+// colour as for a flashing ornament, without changing alpha or layout.
+pub(super) fn fading_ink(effects: &[EffectInstance], specs: &mut [LayerSpec], t: Tick) {
+    if !effects.iter().any(|e| e.params.contains_key("fc_corner_preview")) {
+        return;
+    }
+    let mut rows = [Vec::new(), Vec::new()];
+    for (i, e) in effects.iter().filter(|e| is_layer(e)).enumerate() {
+        if let Some(ParamValue::Choice(row @ 0..=1)) = e.params.get("fc_fitted_row").map(|p| &p.value) {
+            rows[*row as usize].push((i, e));
+        }
+    }
+    for row in rows {
+        if let [(a, ea), (b, eb), (c, ec)] = row.as_slice()
+            && [ea, eb, ec].iter().filter(|e| e.params.contains_key("fc_pass_shift")).count() == 2
+            && let Some(first) = fading_glyph(ea, &specs[*a], t)
+            && let Some(second) = fading_glyph(eb, &specs[*b], t)
+            && let Some(third) = fading_glyph(ec, &specs[*c], t)
+            && first.0 == second.0
+            && second.0 == third.0
+        {
+            let raw = over_ink(over_ink(first.1, second.1), third.1);
+            let corrected = flash_ink(raw);
+            for index in [*a, *b, *c] {
+                if let Some(ink) = &mut specs[index].appearance.fill {
+                    for k in 0..3 {
+                        if raw[k] > 0. {
+                            ink[k] *= corrected[k] / raw[k];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fading_glyph(e: &EffectInstance, s: &LayerSpec, t: Tick) -> Option<(usize, [f32; 4])> {
+    let LayerContent::Text(src) = &s.content else { return None };
+    if !s.enabled || !src.runs.is_empty() || s.appearance.fill?[3] != 1. || s.transform.opacity <= 0. {
+        return None;
+    }
+    let frame = super::super::character_frame(e, t, s)?;
+    let LayerContent::Text(text) = frame.content else { return None };
+    if text.text != src.text || text.runs.len() != src.text.chars().count() {
+        return None;
+    }
+    let mut glyph = None;
+    for (range, style) in text.runs {
+        let ink = style.fill?;
+        if ink[3] >= 1. || (ink[3] > 0. && glyph.replace((range.start, ink)).is_some()) {
+            return None;
+        }
+    }
+    glyph
+}
+
+#[test]
+fn selector_releases_the_ink_correction_as_soon_as_a_glyph_is_opaque() {
+    use filmcraft_project::{Param, graphic};
+    let sample = |end| {
+        let mut e = graphic::new_text_layer("ZZ", Vec2::new(40., 80.), 30.);
+        for (j, v) in [(0, 0.), (1, 0.), (2, end), (3, 0.), (4, 100.), (6, 0.)] {
+            e.params.insert(format!("fc_char_0_{j}"), Param::new(ParamValue::Float(v)));
+        }
+        let mut s = graphic::eval_layer(&e, Tick::ZERO, (300, 160)).unwrap();
+        s.appearance.fill = Some([0.8, 0.7, 0.9, 1.]);
+        fading_glyph(&e, &s, Tick::ZERO)
+    };
+    assert_eq!(sample(75.).unwrap().1[3], 0.5);
+    assert!(sample(25.).is_none());
+    assert!(sample(100.).is_none());
+}
+
 fn split_ink(width: f32, edge: f32, [mut left, mut fill, mut right]: [[f32; 4]; 3], pulse: f32, left_above: bool) -> LinearGradient {
     // The base covers both shifted copies at rest. During a blink
     // the rear colours show through in the original paint order.
@@ -391,6 +496,47 @@ fn carrier_projection_tracks_the_wipe_axis_only_when_the_strip_fits() {
     let (bounds, size) = projected([40., 60.4, 160., 99.6]).unwrap();
     assert_eq!(center(bounds, size, 0., 1).y, 80. + 32.);
     assert!(projected([20., 60., 180., 100.]).is_none());
+}
+
+#[test]
+fn linked_wipes_keep_the_row_gutter_independent_of_text_and_fade() {
+    use filmcraft_project::{Param, graphic};
+    let rect = |w: f32| [[-w, -6.], [w, -6.], [w, 6.], [-w, 6.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]);
+    let plate = |widths: [f32; 5]| {
+        let keys = widths.into_iter().zip([0, 5, 10, 15, 20]).map(|(w, tick)| serde_json::json!({"tick":tick,"vertices":rect(w)})).collect::<Vec<_>>();
+        serde_json::json!({"mode":"subtract","keys":keys})
+    };
+    let mask = serde_json::json!([
+        {"mode":"add","keys":[{"tick":0,"vertices":rect(120.)}]},
+        // Both plates start at their nonzero base width. At the
+        // handoff, one spans half its extent and the other half its base.
+        plate([20., 40., 80., 40., 20.]), plate([20., 10., 20., 10., 20.])
+    ]);
+    let mut square = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(12., 12.), vec![]);
+    square.params.insert("fc_fill_link".into(), Param::new(ParamValue::Text("accent".into())));
+    let mut band = square.clone();
+    square.params.insert("fc_corner_index".into(), Param::new(ParamValue::Choice(0)));
+    for (key, value) in [
+        ("fc_cutout_band", ParamValue::Bool(true)),
+        ("fc_glyph_pass", ParamValue::Choice(3)),
+        ("fc_rebased_strips", ParamValue::Bool(true)),
+        ("fc_inner_subtractors", ParamValue::Choice(2)),
+        ("fc_native_mask", ParamValue::Text(mask.to_string())),
+    ] {
+        band.params.insert(key.into(), Param::new(value));
+    }
+    let mut alpha = Param::new(ParamValue::Float(0.));
+    alpha.put_keyframe(Tick::ZERO, ParamValue::Float(0.));
+    alpha.put_keyframe(Tick(20), ParamValue::Float(100.));
+    band.params.insert("opacity".into(), alpha);
+    let effects = [band.clone(), band, square];
+    assert!(matches!(plate_offset(&effects[0], Tick(5)), Some(PlateMotion::Crossing(0.5))));
+    for t in [Tick::ZERO, Tick(5), Tick(10), Tick(15), Tick(20)] {
+        let specs = effects.iter().map(|e| graphic::eval_layer(e, t, (640, 360)).unwrap()).collect::<Vec<_>>();
+        assert_eq!(row_gap(&effects, &specs, t, 11.5), 12.);
+        assert_eq!(row_gap(&effects, &specs, t, 18.), 18.);
+        assert_eq!(row_gap(&effects[1..], &specs[1..], t, 11.5), 11.5);
+    }
 }
 
 #[test]
