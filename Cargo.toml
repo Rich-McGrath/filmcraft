@@ -156,6 +156,10 @@ opt-level = 3
 [profile.dev.package.filmcraft-text]
 opt-level = 3
 
+# Convert composited HD and UHD float frames for GPU upload on the frame workers.
+[profile.dev.package.filmcraft-gpu]
+opt-level = 3
+
 # Codec hot loops: debug-build tests (RFC/oracle vectors) are minutes slower below opt-level 3.
 [profile.dev.package.filmcraft-dng]
 opt-level = 3

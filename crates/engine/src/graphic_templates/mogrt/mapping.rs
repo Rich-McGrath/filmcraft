@@ -1934,7 +1934,22 @@ fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_pre
         path_warnings.push("Character spacing and chromatic separation are native approximations during substitution.".into());
     }
     if corners::install(template, source) {
-        corners::bind_bands(template);
+        if corners::bind_bands(template)
+            && let Some(owner) = template.layers.iter_mut().find(|l| l.params.contains_key("fc_glitch_spread"))
+        {
+            let uid = layer_uid(owner);
+            set(owner, "fc_diagonal_shift", V::Float(50.));
+            template.controls.push(TemplateControl {
+                id: format!("filmcraft.glitch.diagonal.{uid}"),
+                name: "Estimated diagonal shift (px)".into(),
+                layer: uid,
+                param: "fc_diagonal_shift".into(),
+                kind: ControlKind::Slider,
+                min: Some(0.),
+                max: Some(200.),
+            });
+            path_warnings.push("Diagonal displacement is estimated from the moving cutouts. Set the shift to zero to disable it.".into());
+        }
         path_warnings.push("Corner squares are estimated from the visible title bounds. Turn off the square preview to see only recovered artwork.".into());
     }
     for (i, layer) in template.layers.iter().filter(|l| l.params.contains_key("fc_gradient_amount")).enumerate() {

@@ -1,8 +1,71 @@
+use super::super::native_mask::{PlateMotion, plate_offset};
 use super::{EffectInstance, LayerContent, LayerSpec, ParamValue, Tick, Vec2};
 use filmcraft_project::graphic::{LinearGradient, VectorGradient, is_layer};
 
 pub(in crate::graphic_clip) fn side(width: f64, height: f64) -> f64 {
     (width / 24.).clamp(height * 0.32, height * 0.45)
+}
+
+// The base cutouts retain their original swatch link even when painting
+// with the frame stroke. Follow the two copies' shared animated opacity,
+// including their trim and parent fades. Never guess from the paint
+// value or from whichever chromatic copy happens to be enabled first.
+fn ornament_pass<'a>(effects: &'a [EffectInstance], specs: &'a [LayerSpec], t: Tick) -> Option<(&'a EffectInstance, &'a LayerSpec, f32)> {
+    let square = effects.iter().find(|e| e.params.contains_key("fc_corner_index"))?;
+    let ParamValue::Text(link) = &square.params.get("fc_fill_link")?.value else { return None };
+    let mut candidates = effects.iter().filter(|e| is_layer(e)).zip(specs).filter(|(e, _)| {
+        e.params.contains_key("fc_cutout_band")
+            && matches!(e.params.get("fc_fill_link").map(|v| &v.value), Some(ParamValue::Text(id)) if !id.is_empty() && id == link)
+    });
+    let (a, first) = candidates.next()?;
+    let (b, second) = candidates.next()?;
+    if candidates.next().is_some()
+        || a.params.get("fc_glyph_pass")? != b.params.get("fc_glyph_pass")?
+        || !a.params.get("opacity")?.is_animated()
+        || first.transform.opacity != second.transform.opacity
+    {
+        return None;
+    }
+    let group = |e| super::super::nested_path(e, t).iter().map(|(_, alpha)| alpha).product::<f64>();
+    let fade = group(a);
+    (fade == group(b)).then_some((a, first, first.transform.opacity * fade as f32))
+}
+
+// A narrow carrier can preserve the original square's thickness and
+// outside edges. Its wipe is translated vertically from the strip centre.
+// Use those subpixel measurements only when they agree with the title.
+fn carrier_geometry(e: &EffectInstance, s: &LayerSpec, t: Tick, ink: [f64; 4], side: f64) -> Option<([f64; 4], f64)> {
+    use super::super::{layer_matrix, native_mask, xform};
+    let ParamValue::Text(json) = &e.params.get("fc_native_mask")?.value else { return None };
+    let masks = native_mask::group(json, t)?;
+    let matrix = xform(&layer_matrix(s));
+    let (l, y, r, b) = masks.first()?.path(&matrix).bounds()?;
+    let (_, top, _, bottom) = masks.get(1)?.path(&matrix).bounds()?;
+    let unit = f64::from(b - y);
+    let half = f64::from((top + bottom - y - b).abs()) * 0.5;
+    let cy = f64::from(y + b) * 0.5;
+    let gutter = half - unit * 1.2;
+    let fitted = [f64::from(l) + unit, cy - gutter, f64::from(r) - unit, cy + gutter];
+    let tolerance = side * 0.1;
+    if (unit - side).abs() > tolerance || fitted.iter().zip(ink).any(|(a, b)| (a - b).abs() > tolerance) {
+        return None;
+    }
+    Some((fitted, unit))
+}
+
+fn travel(width: f64, side: f64, motion: Option<PlateMotion>, border: f64, activity: f64) -> (f64, f64) {
+    // Keep the opposite ends fixed to the live block. Widen only during
+    // travel, tapering within one smear width of either parked position.
+    if let Some(PlateMotion::Crossing(remaining)) = motion {
+        let span = width + side;
+        let extra = (side * 0.1).min(span * remaining.min(1. - remaining));
+        return (extra, remaining * (span + extra) - extra);
+    }
+    // Keep the old bounded inset for unpaired tracks and the frame
+    // visibility estimate for projects with no animated cutout.
+    let inset =
+        if let Some(PlateMotion::Inset(fraction)) = motion { fraction * width * ((fraction - 0.01) / 0.01).clamp(0., 1.) } else { side * border.clamp(0., 1.) };
+    (side * 0.1 * activity, inset)
 }
 
 pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]) {
@@ -12,49 +75,75 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
     let mut height = 0_f64;
     let mut opacity = 0_f32;
     let mut fringe = [None; 2];
+    let mut left_above = false;
     let spread = effects.iter().find_map(|e| e.params.get("fc_glitch_spread")).and_then(|v| v.value_at(t).as_f64()).filter(|v| v.is_finite());
     let mut separation = 0_f64;
     let mut activity = 0_f64;
     let mut edited = false;
-    if enabled {
-        for (e, s) in effects.iter().filter(|e| is_layer(e)).zip(specs.iter()) {
-            if !s.enabled || s.transform.opacity <= 0. || !matches!(s.content, LayerContent::Text(_)) || !e.params.contains_key("fc_text_instance") {
-                continue;
-            }
-            if let Some(ParamValue::Vec2(v)) = e.params.get("fc_pass_shift").map(|p| &p.value) {
-                if v.x.abs() > 0.
-                    && let Some(color) = s.appearance.fill
-                {
-                    // The registration vector points back to the base text,
-                    // opposite the side occupied by the original color pass.
-                    fringe[usize::from(v.x < 0.)] = Some(color);
-                    if let Some(registered) = super::registration(e, t, s, spread) {
-                        separation = separation.max(1. - registered);
-                    }
-                }
-                // Offset passes affect the rim only. Including their ink
-                // in the layout would move both squares outwards twice.
-                continue;
-            }
-            if let LayerContent::Text(text) = &s.content
-                && let Some(ParamValue::Text(original)) = e.params.get("fc_fitted_source").map(|p| &p.value)
+    let layers = || effects.iter().filter(|e| is_layer(e));
+    let pass = ornament_pass(effects, specs, t);
+    let (pulse, motion) = if let Some((base, _, alpha)) = pass {
+        (alpha, plate_offset(base, t))
+    } else {
+        let offset = layers().zip(specs.iter()).filter(|(_, s)| s.enabled && s.transform.opacity > 0.).find_map(|(e, _)| plate_offset(e, t));
+        (1., offset)
+    };
+    // The checkbox controls the ornaments alone. Measure and refit the
+    // frame even when the squares are hidden or their opacity is zero.
+    for (e, s) in layers().zip(specs.iter()) {
+        if !s.enabled || s.transform.opacity <= 0. || !matches!(s.content, LayerContent::Text(_)) || !e.params.contains_key("fc_text_instance") {
+            continue;
+        }
+        if let Some(ParamValue::Vec2(v)) = e.params.get("fc_pass_shift").map(|p| &p.value) {
+            if v.x.abs() > 0.
+                && let Some(color) = s.appearance.fill
             {
-                edited |= *original != text.text;
+                // The registration vector points back to the base text,
+                // opposite the side occupied by the original color pass.
+                fringe[usize::from(v.x < 0.)] = Some(color);
+                left_above = v.x > 0.;
+                if let Some(registered) = super::registration(e, t, s, spread) {
+                    separation = separation.max(1. - registered);
+                }
             }
-            let Some([l, top, r, b]) = super::super::text_ink_bounds(s) else { continue };
-            bounds = [bounds[0].min(l), bounds[1].min(top), bounds[2].max(r), bounds[3].max(b)];
-            height = height.max(b - top);
-            opacity = opacity.max(s.transform.opacity);
-            if let Some(registered) = super::registration(e, t, s, Some(100.)) {
-                activity = activity.max(1. - registered);
-            }
+            // Offset passes affect the rim only. Including their ink
+            // in the layout would move both squares outwards twice.
+            continue;
+        }
+        if let LayerContent::Text(text) = &s.content
+            && let Some(ParamValue::Text(original)) = e.params.get("fc_fitted_source").map(|p| &p.value)
+        {
+            edited |= *original != text.text
+                || ["font", "font_style", "size", "tracking", "caps"]
+                    .iter()
+                    .any(|key| e.params.get(&format!("fc_fitted_{key}")).is_some_and(|stored| e.params.get(*key) != Some(stored)));
+        }
+        let Some([l, top, r, b]) = super::super::text_ink_bounds(s) else { continue };
+        bounds = [bounds[0].min(l), bounds[1].min(top), bounds[2].max(r), bounds[3].max(b)];
+        height = height.max(b - top);
+        opacity = opacity.max(s.transform.opacity);
+        if !matches!(motion, Some(PlateMotion::Crossing(_)))
+            && let Some(registered) = super::registration(e, t, s, Some(100.))
+        {
+            activity = activity.max(1. - registered);
         }
     }
-    let layers = || effects.iter().filter(|e| is_layer(e));
-    let motion =
-        layers().zip(specs.iter()).filter(|(_, s)| s.enabled && s.transform.opacity > 0.).find_map(|(e, _)| super::super::native_mask::plate_offset(e, t));
     let mut border = 0_f64;
-    if enabled && (1.0..=16384.).contains(&height) {
+    let mut unit = side(bounds[2] - bounds[0], height);
+    let mut corners = bounds;
+    if matches!(motion, Some(PlateMotion::Crossing(_))) && (1.0..=16384.).contains(&height) {
+        if edited {
+            // Edited rows use the fitted frame's one-third gutters.
+            // Reserve two gutters between the ink and each square.
+            corners[1] += unit * (0.7 - 2. / 3.);
+            corners[3] -= unit * (0.7 - 2. / 3.);
+        } else if let Some((e, s, _)) = pass
+            && let Some(projected) = carrier_geometry(e, s, t, bounds, unit)
+        {
+            (corners, unit) = projected;
+        }
+    }
+    if (1.0..=16384.).contains(&height) {
         for (e, s) in layers().zip(specs.iter_mut()) {
             if s.enabled
                 && s.transform.opacity > 0.
@@ -73,25 +162,17 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         }
         let Some(ParamValue::Choice(index @ 0..=1)) = e.params.get("fc_corner_index").map(|p| &p.value) else { continue };
         let LayerContent::Shape(shape) = &mut s.content else { continue };
-        if !enabled || !(1.0..=16384.).contains(&height) {
+        if !enabled || pulse <= 0. || !(1.0..=16384.).contains(&height) {
             s.enabled = false;
             continue;
         }
         // Keep the decoration proportional to the block on wide titles,
         // with a minimum and maximum relative to the row height.
-        let side = side(bounds[2] - bounds[0], height);
-        // The estimated inward smear belongs to the scramble, independently
-        // of chromatic separation. Keep the exterior edge and height fixed.
-        let extra = side * 0.1 * activity;
-        shape.size = ((side + extra) as f32, side as f32);
+        let (extra, inset) = travel(corners[2] - corners[0], unit, motion, border, activity);
+        shape.size = ((unit + extra) as f32, unit as f32);
         s.transform.scale = Vec2::new(1., 1.);
         s.transform.opacity *= opacity;
-        s.transform.position = center(bounds, side, extra, *index);
-        // The outline's matte clock is independent of character changes.
-        // Suppress residual drift once the plate has parked. Blend out
-        // over the last percent of travel to avoid a visible snap.
-        let inset =
-            motion.map_or_else(|| side * border.clamp(0., 1.), |fraction| fraction * (bounds[2] - bounds[0]) * ((fraction - 0.01) / 0.01).clamp(0., 1.));
+        s.transform.position = center(corners, unit, extra, *index);
         s.transform.position.x += if *index == 0 { -inset } else { inset };
         if let [Some(left), Some(right)] = fringe
             && let Some(fill) = s.appearance.fill
@@ -102,7 +183,9 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
             let edge = 0.05 + 0.05 * separation.min(2.) as f32;
             let width = shape.size.0 / (1. - 2. * edge);
             shape.size.0 = width;
-            s.appearance.gradient = Some(split_ink(width, edge, [left, fill, right]));
+            s.appearance.gradient = Some(split_ink(width, edge, [left, fill, right], pulse, left_above));
+        } else {
+            s.transform.opacity *= pulse;
         }
     }
 }
@@ -198,10 +281,66 @@ pub(super) fn soften_fringe(color: &mut [f32; 4]) {
     }
 }
 
-fn split_ink(width: f32, edge: f32, [mut left, fill, mut right]: [[f32; 4]; 3]) -> LinearGradient {
-    soften_fringe(&mut left);
-    soften_fringe(&mut right);
-    let stops = vec![(0., left), (edge, left), (edge, fill), (1. - edge, fill), (1. - edge, right), (1., right)];
+// Return unassociated colour for an encoded gradient stop. Compose
+// before rasterizing so the same coverage is not applied three times.
+fn over_ink(back: [f32; 4], front: [f32; 4]) -> [f32; 4] {
+    let under = back[3] * (1. - front[3]);
+    let alpha = front[3] + under;
+    if alpha <= 0. {
+        return [0.; 4];
+    }
+    let channel = |i: usize| (front[i] * front[3] + back[i] * under) / alpha;
+    [channel(0), channel(1), channel(2), alpha]
+}
+
+// In measured multi-pass flashes the residual is neutral and grows as
+// coverage drops. Approximate it by the squared ratio of uncovered to
+// covered area in straight colour. Apply once to each finished overlap,
+// keeping the animated alpha even where the resulting ink is black.
+fn flash_ink(mut ink: [f32; 4]) -> [f32; 4] {
+    let alpha = ink[3];
+    let residual = if alpha <= 0.5 { 1. } else { ((1. - alpha) / alpha).powi(2) };
+    for c in &mut ink[..3] {
+        *c = (*c - residual).max(0.);
+    }
+    ink
+}
+
+fn split_ink(width: f32, edge: f32, [mut left, mut fill, mut right]: [[f32; 4]; 3], pulse: f32, left_above: bool) -> LinearGradient {
+    // The base covers both shifted copies at rest. During a blink
+    // the rear colours show through in the original paint order.
+    let stops = if pulse < 1. {
+        for ink in [&mut left, &mut fill, &mut right] {
+            ink[3] *= pulse;
+        }
+        // The thin exterior rim is softened. Its fully overlapping
+        // interior contributes the original swatch before correction.
+        let a = flash_ink(over_ink(left, fill));
+        let b = flash_ink(over_ink(right, fill));
+        let both = if left_above { over_ink(right, left) } else { over_ink(left, right) };
+        let middle = flash_ink(over_ink(both, fill));
+        soften_fringe(&mut left);
+        soften_fringe(&mut right);
+        left = flash_ink(left);
+        right = flash_ink(right);
+        let inner = 2. * edge;
+        vec![
+            (0., left),
+            (edge, left),
+            (edge, a),
+            (inner, a),
+            (inner, middle),
+            (1. - inner, middle),
+            (1. - inner, b),
+            (1. - edge, b),
+            (1. - edge, right),
+            (1., right),
+        ]
+    } else {
+        soften_fringe(&mut left);
+        soften_fringe(&mut right);
+        vec![(0., left), (edge, left), (edge, fill), (1. - edge, fill), (1. - edge, right), (1., right)]
+    };
     let alpha_stops = stops.iter().map(|(t, c)| (*t, c[3])).collect();
     LinearGradient {
         start: left,
@@ -230,9 +369,127 @@ fn corner_centers_leave_seven_tenths_of_a_side_clear() {
 #[test]
 fn estimated_rim_preserves_fill_and_alpha() {
     let fill = [0.4, 0.7, 0.1, 0.9];
-    let ramp = split_ink(30., 0.05, [[1., 0., 0., 0.6], fill, [0., 1., 1., 0.7]]);
+    let ramp = split_ink(30., 0.05, [[1., 0., 0., 0.6], fill, [0., 1., 1., 0.7]], 1., false);
     let vector = ramp.vector.unwrap();
     assert_eq!(vector.stops[0].1, [0.5, 0., 0., 0.6]);
     assert_eq!(vector.stops[2].1, fill);
     assert_eq!(vector.stops[5].1, [0., 0.5, 0.5, 0.7]);
+}
+
+#[test]
+fn carrier_projection_tracks_the_wipe_axis_only_when_the_strip_fits() {
+    use filmcraft_project::{Param, graphic};
+    let rect = |w: f32, cy: f32| [[-w, cy - 5.], [w, cy - 5.], [w, cy + 5.], [-w, cy + 5.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]);
+    let mask = serde_json::json!([
+        {"mode":"add","keys":[{"tick":0,"vertices":rect(70., 0.)}]},
+        {"mode":"subtract","keys":[{"tick":0,"vertices":rect(80., 32.)}]}
+    ]);
+    let mut layer = graphic::new_shape_layer(0, Vec2::new(100., 80.), Vec2::new(140., 10.), vec![]);
+    layer.params.insert("fc_native_mask".into(), Param::new(ParamValue::Text(mask.to_string())));
+    let spec = graphic::eval_layer(&layer, Tick::ZERO, (200, 160)).unwrap();
+    let projected = |ink| carrier_geometry(&layer, &spec, Tick::ZERO, ink, 9.8);
+    let (bounds, size) = projected([40., 60.4, 160., 99.6]).unwrap();
+    assert_eq!(center(bounds, size, 0., 1).y, 80. + 32.);
+    assert!(projected([20., 60., 180., 100.]).is_none());
+}
+
+#[test]
+fn crossing_exchanges_sides_and_widens_only_in_transit() {
+    let ink = [90., 100., 410., 160.];
+    let pair = |remaining| {
+        let (extra, inset) = travel(ink[2] - ink[0], 15., Some(PlateMotion::Crossing(remaining)), 1., 1.);
+        (center(ink, 15., extra, 0).x - inset, center(ink, 15., extra, 1).x + inset, extra)
+    };
+    let (top, bottom, rest) = pair(0.);
+    let (left, right, start) = pair(1.);
+    let (a, b, moving) = pair(0.5);
+    assert!(top > bottom && left < right);
+    assert_eq!((left, right), (bottom, top));
+    assert_eq!(a, b);
+    assert!(moving > start && moving > rest);
+}
+
+#[test]
+fn a_blink_stacks_only_where_the_displaced_inks_overlap() {
+    let pulse = 0.4;
+    let palette = [[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.]];
+    let ink = split_ink(20., 0.1, palette, pulse, true).vector.unwrap();
+    let at = |x| super::super::stop_interval(&ink.alpha_stops, x).0;
+    assert_eq!(at(0.05), &pulse);
+    assert!(at(0.05) < at(0.15) && at(0.15) < at(0.5) && *at(0.5) < 1.);
+    assert_eq!(at(0.85), at(0.15));
+    let reversed = split_ink(20., 0.1, palette, pulse, false).vector.unwrap();
+    let middle = |v: &VectorGradient| *super::super::stop_interval(&v.stops, 0.5).0;
+    let [red, green, blue, alpha] = middle(&ink);
+    assert!(green > red && red > blue && blue > 0.);
+    assert_eq!(middle(&reversed), [blue, green, red, alpha]);
+}
+
+#[test]
+fn partial_flash_removes_neutral_spill_after_compositing_without_changing_coverage() {
+    let palette = [[0.9, 0.1, 0.2, 1.], [0.25, 0.2, 0.3, 1.], [0.1, 0.7, 0.6, 1.]];
+    let middle = |pulse| {
+        let ink = split_ink(24., 0.08, palette, pulse, true).vector.unwrap();
+        *super::super::stop_interval(&ink.stops, 0.5).0
+    };
+    let dark = middle(0.2);
+    assert!(dark[3] > 0. && dark[..3].iter().all(|&c| c == 0.));
+    let pulse = 0.6;
+    let [left, fill, right] = palette.map(|[r, g, b, a]| [r, g, b, a * pulse]);
+    let raw = over_ink(over_ink(right, left), fill);
+    let corrected = middle(pulse);
+    assert_eq!(corrected[3], raw[3]);
+    assert!(corrected[0] > 0. && corrected[0] < raw[0]);
+    assert!(((corrected[0] - corrected[1]) - (raw[0] - raw[1])).abs() < 1e-6);
+    assert_eq!(middle(1.), palette[1]);
+}
+
+#[test]
+fn ornament_opacity_uses_its_own_pass_and_the_switch_leaves_the_fitted_frame_intact() {
+    use filmcraft_project::{Param, graphic};
+    let set = |e: &mut EffectInstance, key: &str, v| {
+        e.params.insert(key.into(), Param::new(v));
+    };
+    let canvas = (640, 360);
+    let mut text = graphic::new_text_layer("WIDE", Vec2::new(220., 170.), 48.);
+    set(&mut text, "fc_text_instance", ParamValue::Text("row".into()));
+    set(&mut text, "fc_fitted_source", ParamValue::Text("LONGER".into()));
+    let [l, y, r, b] = super::super::text_ink_bounds(&graphic::eval_layer(&text, Tick::ZERO, canvas).unwrap()).unwrap();
+    let mut frame = graphic::new_shape_layer(0, Vec2::new((l + r) * 0.5, (y + b) * 0.5), Vec2::new(r - l, b - y), vec![]);
+    for key in ["fc_text_group_decoration", "fc_vector_outline", "stroke"] {
+        set(&mut frame, key, ParamValue::Bool(true));
+    }
+    set(&mut frame, "fill", ParamValue::Bool(false));
+    set(&mut frame, "stroke_width", ParamValue::Float(1.));
+    let (w, h) = ((r - l) * 0.5, b - y);
+    let vertices = [[-w, -h], [w, -h], [w, h], [-w, h]].map(|[x, y]| [x, y, 0., 0., 0., 0.]);
+    let mask = serde_json::json!([{"mode":"add","keys":[{"tick":0,"vertices":vertices}]}]);
+    set(&mut frame, "fc_native_mask", ParamValue::Text(mask.to_string()));
+    let mut square = graphic::new_shape_layer(0, Vec2::new(0., 0.), Vec2::new(1., 1.), vec![]);
+    set(&mut square, "fc_fill_link", ParamValue::Text("accent".into()));
+    let mut carrier = square.clone();
+    set(&mut carrier, "fc_cutout_band", ParamValue::Bool(true));
+    set(&mut carrier, "fc_glyph_pass", ParamValue::Choice(3));
+    let mut alpha = Param::new(ParamValue::Float(0.));
+    alpha.put_keyframe(Tick::ZERO, ParamValue::Float(0.));
+    alpha.put_keyframe(Tick(800), ParamValue::Float(100.));
+    carrier.params.insert("opacity".into(), alpha);
+    let mut displaced = carrier.clone();
+    set(&mut displaced, "fc_fill_link", ParamValue::Text("rim".into()));
+    set(&mut displaced, "opacity", ParamValue::Float(100.));
+    set(&mut square, "fc_corner_index", ParamValue::Choice(0));
+    let sample = |t, enabled| {
+        let mut corner = square.clone();
+        set(&mut corner, "fc_corner_preview", ParamValue::Bool(enabled));
+        super::super::graphic_specs(&[displaced.clone(), carrier.clone(), carrier.clone(), frame.clone(), text.clone(), corner], t, canvas)
+    };
+    let hidden = sample(Tick::ZERO, true);
+    let fading = sample(Tick(350), true);
+    let visible = sample(Tick(800), true);
+    let off = sample(Tick(800), false);
+    assert!(!hidden[5].enabled && !off[5].enabled && visible[5].enabled);
+    assert!(fading[5].transform.opacity > 0. && fading[5].transform.opacity < visible[5].transform.opacity);
+    assert!(visible[3].transform.scale.x > 1.);
+    assert_eq!(off[3].transform.scale, visible[3].transform.scale);
+    assert_eq!(hidden[3].transform.scale, visible[3].transform.scale);
 }

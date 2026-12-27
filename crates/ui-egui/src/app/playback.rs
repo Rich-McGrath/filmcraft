@@ -6,6 +6,13 @@ use crate::state;
 use filmcraft_engine::Session;
 use filmcraft_project::marked_end;
 
+// The worker's plan is disposable once a complete HD stack owns the
+// picture. Waiting for an evicted plan here can exhaust the silent title
+// recovery window and force a jump even though every picture is available.
+fn silent_title_step(current: Tick, next: Tick, clock: Tick, end: Tick, resident: bool, plan_ready: impl FnOnce() -> bool) -> Tick {
+    if next >= end || resident || plan_ready() { next.min(clock) } else { current }
+}
+
 impl FilmcraftApp {
     fn title_playback_tick(&mut self, t: Tick, hi: Tick) -> Tick {
         let rate = self.session.sequence_rate();
@@ -49,12 +56,15 @@ impl FilmcraftApp {
             if previous.frame < current {
                 return self.session.playhead();
             }
-            let next = current + 1;
-            if rate.tick_of(next) < hi && !self.frames.is_ready(&crate::frames::FrameKey { frame: next, ..previous }) {
-                self.session.playhead()
-            } else {
-                rate.tick_of(next).min(t)
-            }
+            let next = crate::frames::FrameKey { frame: current + 1, ..previous };
+            let resident = !self.playback.audio_clock
+                && (q.settings.width, q.settings.height) == (1920, 1080)
+                && matches!(next.target, crate::frames::Target::SequencePlan(id, _) if Some(id) == self.session.state.active_sequence)
+                && self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| !g.broken.load(std::sync::atomic::Ordering::Relaxed) && g.stack.resident(next, self.session.document_epoch));
+            silent_title_step(self.session.playhead(), rate.tick_of(next.frame), t, hi, resident, || self.frames.is_ready(&next))
         } else {
             t
         }
@@ -533,6 +543,22 @@ mod export_recording_tests {
 #[cfg(test)]
 mod clock_tests {
     use super::*;
+
+    #[test]
+    fn silent_recovery_shows_resident_pictures_in_order_after_plan_eviction() {
+        let rate = filmcraft_time::FrameRate::default();
+        let frame = |f| rate.tick_of(f);
+        let mut at = frame(0);
+        for due in [1, 6, 7, 8] {
+            let next = frame(rate.frame_at(at) + 1);
+            at = silent_title_step(at, next, frame(due), frame(12), true, || panic!("a committed picture needs no worker plan"));
+            assert_eq!(at, next);
+        }
+        let next = frame(rate.frame_at(at) + 1);
+        assert_eq!(silent_title_step(at, next, frame(9), frame(12), false, || false), at);
+        assert_eq!(silent_title_step(at, next, frame(9), frame(12), false, || true), next);
+        assert_eq!(silent_title_step(at, next, frame(9), next, false, || false), next);
+    }
 
     /// The egui clock starts at the integration's beginning, which can precede `clock_start`.
     /// Applying the captured offset to host time keeps hidden logic moving instead of freezing at

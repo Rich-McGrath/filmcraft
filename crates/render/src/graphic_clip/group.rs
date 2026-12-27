@@ -670,13 +670,16 @@ fn estimated_transform(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), 
         if text && e.params.contains_key("fc_pass_shift") && owner.params.contains_key("fc_chromatic") && !on("fc_chromatic") {
             s.enabled = false;
         }
+        // A full-frame panel light stays in canvas space as the foreground
+        // changes direction. Keep the authored transform and common zoom.
+        let fixed = (fx || fy) && super::panel::fixed_backdrop(e, t, s, canvas);
         let tr = &mut s.transform;
         if zoom != 1. {
             tr.position = center + (tr.position - center) * zoom;
             tr.scale.x *= zoom;
             tr.scale.y *= zoom;
         }
-        if text {
+        if text || fixed {
             continue;
         }
         if angle != 0.

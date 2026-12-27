@@ -359,6 +359,41 @@ fn prepared_upload_matches_inline_conversion() {
     }
 }
 
+#[test]
+fn owned_preview_preserves_prior_and_future_frames() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let plan = |rgba: [f32; 4]| {
+        let frame = Arc::new(VideoFrame::rgba_f32(15, 7, rgba.repeat(15 * 7)));
+        FramePlan::Layers { width: 15, height: 7, layers: vec![PlanLayer::new(frame, Affine::IDENTITY, 1.0, Blend::Normal)] }
+    };
+    let first = plan([0.35, 0.04, 0.02, 0.5]);
+    let second = plan([0.02, 0.4, 0.01, 0.75]);
+    let ordinary = plan([0.0, 0.02, 0.9, 1.0]);
+    let (prior, _) = c.composite(&ordinary);
+    let before = c.read_output().expect("ordinary readback");
+
+    let (a, size_a) = c.composite_prepared_owned(&first, Some(&prepare(&first)));
+    let (b, size_b) = c.composite_prepared_owned(&second, Some(&prepare(&second)));
+    assert_eq!((size_a, size_b), ((15, 7), (15, 7)));
+    assert!(a.texture().usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+    assert_eq!(read_rgba8_texture(&dev, &q, prior.texture()).unwrap(), before);
+    assert_eq!(c.read_output().unwrap(), before);
+
+    // Reuse the normal output before reading either stacked picture.
+    c.composite_prepared(&first, Some(&prepare(&first)));
+    let expected_a = c.read_output().unwrap();
+    c.composite_prepared(&second, Some(&prepare(&second)));
+    let expected_b = c.read_output().unwrap();
+    c.composite(&ordinary);
+    assert_ne!(expected_a, expected_b);
+    assert_eq!(read_rgba8_texture(&dev, &q, a.texture()).unwrap(), expected_a);
+    assert_eq!(read_rgba8_texture(&dev, &q, b.texture()).unwrap(), expected_b);
+}
+
 /// The upload cache is keyed by pixel-buffer address, so it must keep the buffer alive: otherwise
 /// a new frame allocated at a freed frame's address is drawn with the stale texture (seen as
 /// whole frames from a previous composite in `crates/golden` GPU parity).

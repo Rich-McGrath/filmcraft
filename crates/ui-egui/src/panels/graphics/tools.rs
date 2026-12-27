@@ -12,10 +12,11 @@ use craft::text::ui::editor::TextSelection;
 use craft::theme::variant::Tone;
 use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolPath, ToolPointer};
 use craft::ui::primitives::{Draw, PaintShape, StrokeWidth};
+use std::sync::{Arc, Weak};
 
 use super::canvas::{canvas_target, to_canvas, unscale, visible_layers};
 use super::overlay::{deselect_on_monitor, new_text_action, program_doc, run_actions};
-use super::{Affine, ClipId, FilmcraftApp, LayerView, Pos2, Rect, Tool, Value, Vec2, json, pos2, selected_graphic, text_of};
+use super::{Affine, ClipId, FilmcraftApp, LayerView, Pos2, Rect, Tool, Value, Vec2, json, pos2, selected_graphic_id, text_of};
 
 /// The graphics tools (`app.graphics_tools`): each keeps its own gesture between passes.
 pub(crate) struct GraphicsTools {
@@ -25,6 +26,7 @@ pub(crate) struct GraphicsTools {
     pen: PenTool,
     /// The Program canvas the tools last ran on, which a tool switch tells (`select_tool`).
     canvas: Option<egui::Id>,
+    preroll: Option<PrerollLayers>,
 }
 
 impl Default for GraphicsTools {
@@ -35,7 +37,7 @@ impl Default for GraphicsTools {
         let mut options = craft::draw::ui::pen::PathOptionsSettings::default();
         options.rubber_band = true;
         pen.mode(PenMode::Corners).shape(PenShape::closed(3)).path_options(options);
-        GraphicsTools { selection: SelectionTool::default(), text: TypeTool::default(), shape: ShapeDragTool::new(), pen, canvas: None }
+        GraphicsTools { selection: SelectionTool::default(), text: TypeTool::default(), shape: ShapeDragTool::new(), pen, canvas: None, preroll: None }
     }
 }
 
@@ -205,19 +207,93 @@ fn point(p: Pos2) -> Point {
     Point::new(f64::from(p.x), f64::from(p.y))
 }
 
+// The overlay and hit testing need the same pinned positions and measured
+// text. The overlay and selection tools share one snapshot for each picture.
+// Cache only that geometry. Tool selection and gestures are always live.
+#[derive(PartialEq)]
+struct Picture {
+    epoch: u64,
+    revision: u64,
+    sequence: Option<filmcraft_project::ItemId>,
+    time: filmcraft_time::Tick,
+    fonts: u64,
+    doc: Rect,
+    frame: (u32, u32),
+}
+
+struct PrerollLayers {
+    project: Weak<filmcraft_project::Project>,
+    picture: Picture,
+    layers: Arc<Vec<LayerView>>,
+}
+
+pub(super) fn program_layers(app: &mut FilmcraftApp, doc: Rect, frame: (u32, u32)) -> Arc<Vec<LayerView>> {
+    let buffered = app.playback.playing && frame == (1920, 1080) && app.gpu.as_ref().is_some_and(|g| g.stack.preparing || g.stack.count() > 0);
+    layers_for_picture(app, doc, frame, buffered)
+}
+
+fn layers_for_picture(app: &mut FilmcraftApp, doc: Rect, frame: (u32, u32), preparing: bool) -> Arc<Vec<LayerView>> {
+    if !preparing {
+        app.graphics_tools.preroll = None;
+        return Arc::new(visible_layers(app, doc, frame));
+    }
+    let session = &app.session;
+    let project = Arc::downgrade(&session.project);
+    let picture = Picture {
+        epoch: session.document_epoch,
+        revision: session.render_revision(),
+        sequence: session.state.active_sequence,
+        time: session.playhead(),
+        fonts: filmcraft_text::fonts::generation(),
+        doc,
+        frame,
+    };
+    if let Some(saved) = &app.graphics_tools.preroll
+        && saved.project.ptr_eq(&project)
+        && saved.picture == picture
+    {
+        return saved.layers.clone();
+    }
+    let layers = Arc::new(visible_layers(app, doc, frame));
+    app.graphics_tools.preroll = Some(PrerollLayers { project, picture, layers: layers.clone() });
+    layers
+}
+
+#[test]
+fn preroll_geometry_invalidates_on_seek_edit_resize_and_exit() {
+    let mut session = filmcraft_engine::Session::default();
+    let seq = Arc::make_mut(&mut session.project).new_sequence("test", Default::default(), 1, 0, None);
+    session.state.active_sequence = Some(seq);
+    let mut app = FilmcraftApp::new(session, &egui::Context::default());
+    let doc = Rect::from_min_max(pos2(0., 0.), pos2(1920., 1080.));
+    let load = |app: &mut FilmcraftApp| layers_for_picture(app, doc, (1920, 1080), true);
+    let first = load(&mut app);
+    assert!(Arc::ptr_eq(&first, &load(&mut app)));
+    app.session.set_playhead(app.session.sequence_rate().tick_of(1));
+    let moved = load(&mut app);
+    assert!(!Arc::ptr_eq(&first, &moved));
+    Arc::make_mut(&mut app.session.project).name.push('!');
+    let edited = load(&mut app);
+    assert!(!Arc::ptr_eq(&moved, &edited));
+    let resized = layers_for_picture(&mut app, doc.shrink(1.), (1920, 1080), true);
+    assert!(!Arc::ptr_eq(&edited, &resized));
+    let _ = layers_for_picture(&mut app, doc.shrink(1.), (1920, 1080), false);
+    assert!(app.graphics_tools.preroll.is_none());
+}
+
 /// What the Selection and Type tools read of the document in a pass, in document units: the
 /// visible layers, front-most first, and the selected layers of the selected graphic.
 #[derive(Default)]
 struct Scene {
-    layers: Vec<LayerView>,
+    layers: Arc<Vec<LayerView>>,
     clip: Option<ClipId>,
     selected: Vec<usize>,
 }
 
 impl Scene {
-    fn of(app: &FilmcraftApp) -> Self {
+    fn of(app: &mut FilmcraftApp) -> Self {
         let Some((doc, frame)) = program_doc(app) else { return Self::default() };
-        Scene { layers: visible_layers(app, doc, frame), clip: selected_graphic(app).map(|(c, _)| c), selected: app.session.state.graphic_layers.clone() }
+        Scene { layers: program_layers(app, doc, frame), clip: selected_graphic_id(app), selected: app.session.state.graphic_layers.clone() }
     }
 
     /// The front-most layer (text layer, with `text`) under `at`, within 4 points of its box.

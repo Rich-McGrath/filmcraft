@@ -928,7 +928,7 @@ fn clipped_grid_matches_separate_paint_mask_and_opacity_passes() {
     let grid = filmcraft_project::graphic::GridPaint { shear: 0., cell: [8.1, 5.3], border: 1.25, anchor: [-4.1, 1.7] };
     let sample = grid_sampler(&grid, [0.6, -0.8, 0.8, 0.6, 0., 0.], [-10., -2., 30., 20.], (-1, 3), (41, 23));
     let color = [0.7, 0.4, 0.3, 0.57];
-    let actual = paint_grid(&cover, &clip, color, 0.63, &sample);
+    let actual = paint_grid(|y| &cover.a[y * 41..(y + 1) * 41], &clip, color, 0.63, &sample);
     for (i, c) in cover.a.iter_mut().enumerate() {
         *c *= sample(i % 41, i / 41);
     }
