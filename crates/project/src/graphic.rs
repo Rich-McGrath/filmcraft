@@ -607,6 +607,7 @@ pub fn eval_layer(e: &EffectInstance, t: Tick, frame: (u32, u32)) -> Option<Laye
         name: ss(e, "name", t),
         enabled: e.enabled
             && (!e.params.contains_key("fc_grid_cell") || grid.is_some())
+            && (!e.params.contains_key("fc_rebased_strips") || bb(e, "fc_rebased_strips", t))
             && (!e.params.contains_key("fc_base_preview") || bb(e, "fc_base_preview", t)),
         uid: e.layer.as_ref().map_or(0, |x| x.uid),
         pin: e.layer.as_ref().and_then(|x| x.pin.clone()).filter(|p| p.any()),

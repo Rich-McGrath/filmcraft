@@ -2,6 +2,21 @@ use super::*;
 use crate::graphic_templates::tests::local_template;
 
 #[test]
+fn shared_text_color_updates_only_matching_shadow_links() {
+    let new = || graphic::new_text_layer("Caption", Vec2::new(0., 0.), 20.);
+    let mut layers = [new(), new(), new()];
+    set(&mut layers[0], "fc_fill_link", V::Text("ink".into()));
+    set(&mut layers[0], "fc_radial_link", V::Text("ink".into()));
+    set(&mut layers[0], "fc_radial_color", V::Color([1.; 4]));
+    set(&mut layers[1], "fc_shadow_link", V::Text("ink".into()));
+    set(&mut layers[2], "fc_shadow_link", V::Text("other".into()));
+    let targets = crate::graphic_templates::control_targets;
+    assert_eq!(targets(&layers, 0, "fill_color"), [(0, "fc_radial_color"), (0, "fill_color"), (1, "shadow_color")]);
+    assert_eq!(targets(&layers, 1, "shadow_color"), targets(&layers, 0, "fill_color"));
+    assert_eq!(targets(&layers, 2, "shadow_color"), [(2, "shadow_color")]);
+}
+
+#[test]
 fn composition_transfer_reaches_editable_text_only_with_consistent_evidence() {
     let text = || graphic::new_text_layer("Caption", Vec2::new(0., 0.), 20.);
     let plate = |encoded| {
