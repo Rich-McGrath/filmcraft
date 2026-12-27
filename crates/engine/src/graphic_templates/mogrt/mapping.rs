@@ -56,6 +56,7 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
     let characters = input.character_tracks().to_vec();
     let radial_shadow = input.radial_shadow();
     let explicit_render = !input.omitted_channels().contains(&"radial_render_estimated");
+    let inner = input.estimated_inner_masks();
     let rebased = input.omitted_channels().contains(&"matte_rebase_estimated");
     let divisor = input.radial_divisor();
     let mut layer_shadow = input.take_vector_shadow();
@@ -106,7 +107,7 @@ fn build(mut input: Layer, clock: (u64, u64), duration: Tick) -> Option<EffectIn
     for (id, required) in conditions {
         set(&mut l, &format!("fc_requires_{id}"), V::Bool(required));
     }
-    mark_rebased(&mut l, rebased);
+    mark_rebased(&mut l, rebased, inner);
     if let Some((color, [x, y], opacity, softness, only, distance, influence)) = radial_shadow {
         set(&mut l, "fc_radial_enabled", V::Bool(explicit_render));
         set(&mut l, "fc_radial_color", V::Color(color));
@@ -1059,9 +1060,12 @@ fn bind_fills(source: &Template, template: &mut GraphicsTemplate) {
         }
     }
 }
-fn mark_rebased(layer: &mut EffectInstance, rebased: bool) {
+fn mark_rebased(layer: &mut EffectInstance, rebased: bool, inner: Option<usize>) {
+    if let Some(n) = inner {
+        set(layer, "fc_inner_subtractors", V::Choice(n as u32));
+    }
     if rebased {
-        set(layer, "fc_rebased_strips", V::Bool(true));
+        set(layer, "fc_rebased_strips", V::Bool(inner.is_none()));
     }
 }
 fn link_shadow(native: &mut EffectInstance, shadow_id: Option<String>) {
@@ -1834,6 +1838,9 @@ fn partial_controls(template: &mut GraphicsTemplate, source: &Template, rect_pre
         }
     }
     if let Some(layer) = template.layers.iter().find(|l| l.params.contains_key("fc_rebased_strips")) {
+        if template.layers.iter().any(|l| l.params.contains_key("fc_inner_subtractors")) {
+            path_warnings.push("Some estimated inverse mattes fully cover their shapes. Enable the matte timing preview to see the moving cutouts. Their position and color may differ from the original.".into());
+        }
         template.controls.push(TemplateControl {
             id: "filmcraft.rebased.strips".into(),
             name: "Preview shapes with estimated matte timing".into(),
