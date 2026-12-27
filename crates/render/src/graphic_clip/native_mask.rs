@@ -253,9 +253,48 @@ pub(super) fn at_skipping(layer: &EffectInstance, t: Tick, spec: &super::LayerSp
     Some(samples)
 }
 
+// Cropping a diagonal at the new row bounds leaves horizontal ends.
+// Slide each end of a straight rectangular strip along the long axis.
+// Keep its midline intercept, width, angle and any existing short ends.
+fn shorten_strip(v: &mut [[f32; 6]], cy: f32, height: f32) {
+    if v.len() != 4 || v.iter().any(|p| p[2..].iter().any(|x| x.abs() > 0.001)) {
+        return;
+    }
+    let edge = |i: usize| (v[(i + 1) % 4][0] - v[i][0], v[(i + 1) % 4][1] - v[i][1]);
+    let k = usize::from(edge(1).1.abs() > edge(0).1.abs());
+    let (x, y) = edge(k);
+    let (u, w) = edge(k + 1);
+    let (a, b) = edge(k + 2);
+    if y.abs() < height || w.abs() * 2. >= height || (x + a).abs() + (y + b).abs() > 0.05 || (x * u + y * w).abs() > 0.01 * x.hypot(y) * u.hypot(w) {
+        return;
+    }
+    for i in [(k + 1) % 4, (k + 3) % 4] {
+        let j = (i + 1) % 4;
+        let low = v[i][1].min(v[j][1]);
+        let high = v[i][1].max(v[j][1]);
+        let dy = if high < cy {
+            (cy - height * 0.5 - low).max(0.)
+        } else if low > cy {
+            (cy + height * 0.5 - high).min(0.)
+        } else {
+            0.
+        };
+        for index in [i, j] {
+            v[index][0] += dy * x / y;
+            v[index][1] += dy;
+        }
+    }
+}
+#[test]
+fn refit_preserves_diagonal_caps() {
+    let mut v = [[8., -10.], [10., -8.], [-8., 10.], [-10., 8.]].map(|[x, y]| [x, y, 0., 0., 0., 0.]);
+    shorten_strip(&mut v, 0., 12.);
+    assert_eq!(v.map(|p| [p[0], p[1]]), [[4., -6.], [6., -4.], [-4., 6.], [-6., 4.]]);
+}
+
 // Refit the narrow carrier to both rows. Translate each diagonal by
 // its intercept on the carrier midline, preserving its angle and width.
-pub(super) fn fit_band(samples: &mut [Sample], width: f32, height: f32) -> bool {
+pub(super) fn fit_band(samples: &mut [Sample], width: f32, height: f32, refit: bool) -> bool {
     let Some((base, cuts)) = samples.split_first_mut() else { return false };
     if !base.outline || cuts.is_empty() || cuts.iter().any(|s| s.mode != Mode::Add) {
         return false;
@@ -279,6 +318,9 @@ pub(super) fn fit_band(samples: &mut [Sample], width: f32, height: f32) -> bool 
         if left >= right || right - left > (r - l) * 0.3 || left > r || right < l {
             s.opacity = 0.;
             continue;
+        }
+        if refit {
+            shorten_strip(&mut s.vertices, cy, height);
         }
         let dx = ((left + right) * 0.5 - cx) * (sx - 1.);
         for v in &mut s.vertices {
@@ -375,8 +417,8 @@ fn estimated_cutout_requires_opaque_containment_and_small_outer_overlap() {
     assert!(masks[1].mode == Mode::Add);
     let a = coverage(&masks[1..], &[1., 0., 0., 1., 0., 0.], (0, 0), 10, 10).unwrap();
     assert_eq!(a.a.iter().sum::<f32>(), 10.);
-    assert!(!fit_band(&mut masks, 5., 500.));
-    assert!(fit_band(&mut masks, 5., 30.));
+    assert!(!fit_band(&mut masks, 5., 500., true));
+    assert!(fit_band(&mut masks, 5., 30., true));
     assert_eq!(masks[0].vertices[0][..2], [2.5, -10.]);
     assert_eq!(masks[1].vertices[0][..2], [6.5, 0.]);
     assert_eq!(masks[1].vertices[1][0] - masks[1].vertices[0][0], 2.);

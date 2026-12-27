@@ -248,6 +248,12 @@ fn fit_sibling_width(t: &GraphicsTemplate, groups: &[usize]) -> Option<GraphicsT
         layer.params.insert("fc_fitted_width".into(), Param::new(V::Bool(true)));
         layer.params.insert("fc_fitted_row".into(), Param::new(V::Choice(i as u32)));
         layer.params.insert("fc_fitted_source".into(), layer.params.get("text")?.clone());
+        // Keep the imported metrics for comparing the live glyph layout.
+        for key in ["font", "font_style", "size", "tracking", "caps"] {
+            if let Some(p) = layer.params.get(key).cloned() {
+                layer.params.insert(format!("fc_fitted_{key}"), p);
+            }
+        }
     }
     // When duplicate text is split into color passes, its missing
     // parent formula can leave the copies displaced even after the

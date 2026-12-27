@@ -34,7 +34,10 @@ pub(super) fn layout(effects: &[EffectInstance], layers: &[(usize, LayerSpec)]) 
         if let LayerContent::Text(text) = &s.content
             && let Some(filmcraft_project::ParamValue::Text(original)) = e.params.get("fc_fitted_source").map(|p| &p.value)
         {
-            refit |= text.text != *original;
+            refit |= text.text != *original
+                || ["font", "font_style", "size", "tracking", "caps"]
+                    .iter()
+                    .any(|key| e.params.get(&format!("fc_fitted_{key}")).is_some_and(|stored| e.params.get(*key) != Some(stored)));
         }
         let [l, t, r, b] = text_ink_bounds(s)?;
         bounds = [bounds[0].min(l), bounds[1].min(t), bounds[2].max(r), bounds[3].max(b)];
@@ -52,61 +55,146 @@ pub(super) fn layout(effects: &[EffectInstance], layers: &[(usize, LayerSpec)]) 
     Some(Layout { size: ((width + 2. * side) as f32, extent as f32), refit })
 }
 
-// The recovered color passes describe one moving matte. Use the strongest
-// coverage at each pixel, so overlapping duplicates cannot compound a fade.
-pub(super) fn knockout(text: &[Arc<LayerRaster>], bands: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<Arc<LayerRaster>> {
+// A pass may have several projections (inside the text block and
+// outside it). Union their coverage once, then paint independent passes
+// in their original order, even when they share an editable swatch.
+struct Pass<'a> {
+    id: usize,
+    fragments: Vec<&'a LayerRaster>,
+}
+
+impl Pass<'_> {
+    fn union_row(&self, row: &mut [f32], x: i32, y: i32) {
+        row.fill(0.);
+        let out = row.as_chunks_mut::<4>().0;
+        for r in &self.fragments {
+            let sy = y - r.y;
+            if sy < 0 || sy >= r.img.h as i32 {
+                continue;
+            }
+            let left = x.max(r.x);
+            let right = (x + out.len() as i32).min(r.x + r.img.w as i32);
+            if left >= right {
+                continue;
+            }
+            let start = sy as usize * r.img.w + (left - r.x) as usize;
+            let source = &r.img.px.as_chunks::<4>().0[start..start + (right - left) as usize];
+            let dest = &mut out[(left - x) as usize..(right - x) as usize];
+            for (s, d) in source.iter().zip(dest) {
+                if s[3] >= d[3] {
+                    *d = *s;
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn legacy_knockout(text: &[Arc<LayerRaster>], bands: &[Arc<LayerRaster>], w: usize, h: usize) -> Option<Arc<LayerRaster>> {
+    let single: Vec<_> = bands.iter().map(|band| (0, Arc::clone(band))).collect();
+    knockout(text, &single, &[], w, h)
+}
+
+pub(super) fn knockout(
+    text: &[Arc<LayerRaster>],
+    bands: &[(usize, Arc<LayerRaster>)],
+    extensions: &[(usize, Arc<LayerRaster>)],
+    w: usize,
+    h: usize,
+) -> Option<Arc<LayerRaster>> {
+    use rayon::prelude::*;
     if bands.is_empty() || text.is_empty() || text.iter().any(|r| r.blend != Blend::Normal) {
         return None;
     }
-    let encoded_over = text[0].encoded_over;
-    let all: Vec<_> = text.iter().chain(bands).cloned().collect();
+    let mut passes: Vec<Pass<'_>> = Vec::new();
+    for (id, band) in bands {
+        if let Some(p) = passes.iter_mut().find(|p| p.id == *id) {
+            p.fragments.push(band);
+        } else {
+            passes.push(Pass { id: *id, fragments: vec![band] });
+        }
+    }
+    let mut all = text.to_vec();
+    all.extend(bands.iter().map(|(_, r)| r.clone()));
+    for (id, extra) in extensions {
+        if let Some(p) = passes.iter_mut().find(|p| p.id == *id) {
+            p.fragments.push(extra);
+            all.push(extra.clone());
+        }
+    }
     let [x, y, right, bottom] = super::tight_bounds(&all, w, h)?;
-    if (right - x) as usize > (16 << 20) / (bottom - y) as usize {
+    let (width, height) = ((right - x) as usize, (bottom - y) as usize);
+    if width > (16 << 20) / height {
         return None;
     }
-    let mut img = super::Image::new((right - x) as usize, (bottom - y) as usize);
+    let mut img = super::Image::new(width, height);
+    // These glyphs already include shaping, animated substitutions,
+    // opacity, transforms and nested clips for this exact frame.
     super::compose_rows(&mut img, text, -x, -y, [0, 0, right - x, bottom - y]);
-    let mut mask = vec![[0_f32; 4]; img.w * img.h];
-    for band in bands {
-        for row in 0..band.img.h {
-            let dy = band.y + row as i32 - y;
-            if dy < 0 || dy >= img.h as i32 {
-                continue;
-            }
-            for col in 0..band.img.w {
-                let dx = band.x + col as i32 - x;
-                if dx < 0 || dx >= img.w as i32 {
-                    continue;
+    let painted = img
+        .px
+        .par_chunks_mut(4 * width)
+        .enumerate()
+        .map_init(
+            || (super::Image::new(width, 1), LayerRaster { x: 0, y: 0, img: super::Image::new(width, 1), blend: Blend::Normal, encoded_over: false }),
+            |(matte, line), (index, ink)| {
+                matte.px.fill(0.);
+                for pass in &passes {
+                    pass.union_row(&mut line.img.px, x, y + index as i32);
+                    line.blend = pass.fragments[0].blend;
+                    line.encoded_over = pass.fragments[0].encoded_over;
+                    super::composite_row(&mut matte.px, line, 0, 0, 0..width as i32);
                 }
-                let i = dy as usize * img.w + dx as usize;
-                let p = band.img.px.as_chunks::<4>().0[row * band.img.w + col];
-                if p[3] >= mask[i][3] {
-                    mask[i] = p;
+                // Exclusive coverage: a fully opaque band punches through the
+                // glyph, and fractional alpha retains the corresponding fade.
+                let mut painted = false;
+                for (p, s) in ink.as_chunks_mut::<4>().0.iter_mut().zip(matte.px.as_chunks::<4>().0) {
+                    if s[3] <= 0. {
+                        continue;
+                    }
+                    painted = true;
+                    let a = p[3];
+                    for c in 0..4 {
+                        p[c] = p[c] * (1. - s[3]) + s[c] * (1. - a);
+                    }
                 }
-            }
-        }
-    }
-    if !mask.iter().any(|p| p[3] > 0.) {
-        return None;
-    }
-    for (p, s) in img.px.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
-        let a = p[3];
-        for c in 0..4 {
-            p[c] = p[c] * (1. - s[3]) + s[c] * (1. - a);
-        }
-    }
-    Some(Arc::new(LayerRaster { x, y, img, blend: Blend::Normal, encoded_over }))
+                painted
+            },
+        )
+        .reduce(|| false, |a, b| a | b);
+    painted.then(|| Arc::new(LayerRaster { x, y, img, blend: Blend::Normal, encoded_over: text[0].encoded_over }))
 }
 
-#[test]
-fn duplicate_bands_do_not_stack_alpha_or_paint_over_letters() {
-    let raster = |x, px: &[f32]| {
-        let mut img = super::Image::new(px.len() / 4, 1);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn raster(x: i32, px: &[f32]) -> Arc<LayerRaster> {
+        let mut img = super::super::Image::new(px.len() / 4, 1);
         img.px.copy_from_slice(px);
         Arc::new(LayerRaster { x, y: 0, img, blend: Blend::Normal, encoded_over: false })
-    };
-    let text = raster(1, &[1., 1., 1., 1., 1., 1., 1., 1.]);
-    let band = raster(0, &[0.5, 0., 0., 0.5, 1., 0., 0., 1., 0.5, 0., 0., 0.5]);
-    let out = knockout(&[text], &[band.clone(), band], 3, 1).unwrap();
-    assert_eq!(&out.img.px[..], &[0.5, 0., 0., 0.5, 0., 0., 0., 0., 0.5, 0.5, 0.5, 0.5]);
+    }
+    #[test]
+    fn duplicate_bands_do_not_stack_alpha_or_paint_over_letters() {
+        let text = raster(1, &[1., 1., 1., 1., 1., 1., 1., 1.]);
+        let band = raster(0, &[0.5, 0., 0., 0.5, 1., 0., 0., 1., 0.5, 0., 0., 0.5]);
+        let out = knockout(&[text], &[(7, band.clone()), (7, band.clone())], &[(7, band)], 3, 1).unwrap();
+        assert_eq!(&out.img.px[..], &[0.5, 0., 0., 0.5, 0., 0., 0., 0., 0.5, 0.5, 0.5, 0.5]);
+    }
+    #[test]
+    fn independent_paint_passes_compound_even_if_swatch_is_shared() {
+        let text = raster(1, &[1.; 4]);
+        let red = raster(0, &[0.5, 0., 0., 0.5]);
+        let blue = raster(0, &[0., 0., 0.5, 0.5]);
+        let passes = [(3, red.clone()), (2, red.clone()), (2, red), (1, blue)];
+        let out = knockout(&[text], &passes, &[], 2, 1).unwrap();
+        assert_eq!(&out.img.px[..4], &[0.375, 0., 0.5, 0.875]);
+    }
+    #[test]
+    fn extension_requires_a_matching_active_pass_and_clips_to_view() {
+        let text = raster(2, &[1.; 4]);
+        let band = raster(1, &[0.5, 0., 0., 0.5]);
+        let left = raster(-1, &[1., 0., 0., 1., 1., 0., 0., 1.]);
+        let unrelated = raster(2, &[0., 1., 0., 1.]);
+        let out = knockout(&[text], &[(7, band)], &[(7, left), (8, unrelated)], 3, 1).unwrap();
+        assert_eq!(&out.img.px[..], &[1., 0., 0., 1., 0.5, 0., 0., 0.5, 1., 1., 1., 1.]);
+    }
 }
