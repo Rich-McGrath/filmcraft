@@ -75,6 +75,58 @@ fn displaced_filter_preserves_premultiplied_color_and_coverage() {
 }
 
 #[test]
+fn shared_fringe_has_one_coverage_and_exposed_edges_remain_symmetric() {
+    for i in 0..=64 {
+        let a = i as f32 / 64.;
+        let shared = a * fringe_coverage_ratio(a, a, a);
+        assert!((shared + shared * (1. - shared) - a).abs() < 1e-6);
+        let exposed = a * fringe_coverage_ratio(a, 0., 1.);
+        assert!((0.0..=1.).contains(&exposed));
+        assert_eq!(exposed, a * fringe_coverage_ratio(a, 1., 0.));
+        let opposite = (1. - a) * fringe_coverage_ratio(1. - a, 1., 0.);
+        assert!((exposed + opposite - 1.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn shared_and_exposed_rims_integrate_to_the_same_footprint() {
+    for i in 0..=64 {
+        let c = i as f32 / 64.;
+        let single = c * reconstructed_fringe_ratio(c, 0., 1.);
+        let shared = c * reconstructed_fringe_ratio(c, c, c);
+        assert!((single - (shared + shared * (1. - shared))).abs() < 1e-6);
+        for gradient in [0., 0.25, 0.5, 1.] {
+            let coverage = c * reconstructed_fringe_ratio(c, 0., gradient);
+            assert!((0.0..=1.).contains(&coverage));
+        }
+    }
+}
+
+#[test]
+fn exposed_rim_keeps_display_area_when_coverage_is_redistributed() {
+    let paint = [0.125, 0.25, 0.5];
+    for a in [0.25, 0.75] {
+        let mut image = Image::new(3, 1);
+        for (p, opacity) in image.px.as_chunks_mut::<4>().0.iter_mut().zip([0., a, 1.]) {
+            for i in 0..3 {
+                p[i] = paint[i] * opacity;
+            }
+            p[3] = opacity;
+        }
+        attenuate_fringe(&mut image, 1., None);
+        let after = image.px[7];
+        assert_eq!(after, a * fringe_coverage_ratio(a, 0., 1.));
+        let ramp = a.powi(3) * (10. - 15. * a + 6. * a * a);
+        for i in 0..3 {
+            let value = image.px[4 + i];
+            assert!((0.0..=after).contains(&value));
+            let expected = a * filmcraft_color::linear_to_srgb(paint[i] * ramp);
+            assert!((after * filmcraft_color::linear_to_srgb(value / after) - expected).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
 fn displaced_emission_tracks_coverage_independently_of_opacity() {
     let mut image = Image::new(3, 1);
     image.px.copy_from_slice(&[0., 0., 0., 0., 0.125, 0., 0., 0.25, 0.25, 0., 0., 0.5]);

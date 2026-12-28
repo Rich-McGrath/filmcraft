@@ -108,7 +108,26 @@ fn ornament_profile(motion: Option<PlateMotion>, span: f64, side: f64, extra: f6
     }
 }
 
-pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]) {
+// The wipe endpoints denote the last covered sample on the inner edge.
+// A sample owns half a source pixel on either side. At the end of travel
+// retain the part beyond the endpoint, tapering it out as the wipe leaves.
+// The opposite edge stays fixed to the measured strip.
+fn endpoint_coverage(motion: Option<PlateMotion>, span: f64, pitch: f64, index: u32) -> f64 {
+    let Some(PlateMotion::Crossing(remaining)) = motion else { return 0. };
+    let distance = span * remaining.min(1. - remaining);
+    let extent = (pitch * 0.5 - distance).max(0.);
+    if (index == 0) == (remaining < 0.5) { -extent } else { extent }
+}
+
+fn projected_pixel(effects: &[EffectInstance], canvas: (u32, u32), zoom: f64) -> f64 {
+    let source = effects.iter().find_map(|e| {
+        let ParamValue::Vec2(size) = e.params.get("fc_pass_canvas").or_else(|| e.params.get("fc_text_group_canvas"))?.value else { return None };
+        ((1.0..=16384.).contains(&size.x) && (1.0..=16384.).contains(&size.y)).then_some(size)
+    });
+    source.map_or(0., |size| zoom * (f64::from(canvas.0) / size.x).min(f64::from(canvas.1) / size.y))
+}
+
+pub(super) fn place(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
     let Some(toggle) = effects.iter().find_map(|e| e.params.get("fc_corner_preview")) else { return };
     let enabled = matches!(toggle.value_at(t), ParamValue::Bool(true));
     let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -207,6 +226,7 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         }
     }
     let zoom = super::art_transform(effects, t).map_or(1., |(_, _, _, k)| k);
+    let pitch = projected_pixel(effects, canvas, zoom).min(unit);
     for (e, s) in layers().zip(specs) {
         if let Some(color) = e.params.get("fc_band_color").and_then(|v| v.value_at(t).as_color()) {
             s.appearance.fill = Some(color);
@@ -222,18 +242,23 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         // with a minimum and maximum relative to the row height.
         let (extra, inset) = travel(corners[2] - corners[0], unit, motion, border, activity);
         let (body, edge) = ornament_profile(motion, corners[2] - corners[0] + unit, unit, extra, zoom, separation);
-        shape.size = (body, unit as f32);
+        let contact = endpoint_coverage(motion, corners[2] - corners[0] + unit, pitch, *index);
+        let extension = contact.abs() as f32;
+        shape.size = (body + extension, unit as f32);
         s.transform.scale = Vec2::new(1., 1.);
         s.transform.opacity *= opacity;
         s.transform.position = center(corners, unit, extra, *index);
         s.transform.position.x += if *index == 0 { -inset } else { inset };
+        s.transform.position.x += contact * 0.5;
         if let [Some(left), Some(right)] = fringe
             && let Some(fill) = s.appearance.fill
             && spread != Some(0.)
         {
-            let width = shape.size.0 / (1. - 2. * edge);
+            let nominal = body / (1. - 2. * edge);
+            let width = nominal + extension;
+            let rim = if extension > 0. { edge * nominal / width } else { edge };
             shape.size.0 = width;
-            s.appearance.gradient = Some(split_ink(width, edge, [left, fill, right], pulse, left_above));
+            s.appearance.gradient = Some(split_ink(width, rim, [left, fill, right], pulse, left_above, extension));
         } else {
             s.transform.opacity *= pulse;
         }
@@ -464,7 +489,7 @@ fn selector_releases_the_ink_correction_as_soon_as_a_glyph_is_opaque() {
     assert!(sample(100.).is_none());
 }
 
-fn split_ink(width: f32, edge: f32, [mut left, mut fill, mut right]: [[f32; 4]; 3], pulse: f32, left_above: bool) -> LinearGradient {
+fn split_ink(width: f32, edge: f32, [mut left, mut fill, mut right]: [[f32; 4]; 3], pulse: f32, left_above: bool, half_pixel: f32) -> LinearGradient {
     // The base covers both shifted copies at rest. During a blink
     // the rear colours show through in the original paint order.
     let stops = if pulse < 1. {
@@ -497,7 +522,10 @@ fn split_ink(width: f32, edge: f32, [mut left, mut fill, mut right]: [[f32; 4]; 
     } else {
         soften_fringe(&mut left);
         soften_fringe(&mut right);
-        vec![(0., left), (edge, left), (edge, fill), (1. - edge, fill), (1. - edge, right), (1., right)]
+        // Integrating a step across a pixel yields a linear transition.
+        // Keep both constant regions even when the rim is subpixel.
+        let radius = (half_pixel / width).min(edge).min(0.5 - edge);
+        vec![(0., left), (edge - radius, left), (edge + radius, fill), (1. - edge - radius, fill), (1. - edge + radius, right), (1., right)]
     };
     let alpha_stops = stops.iter().map(|(t, c)| (*t, c[3])).collect();
     LinearGradient {
@@ -525,9 +553,37 @@ fn corner_centers_leave_seven_tenths_of_a_side_clear() {
 }
 
 #[test]
+fn parked_endpoint_includes_the_inner_half_sample_at_each_canvas_scale() {
+    use filmcraft_project::{Param, graphic};
+    let mut layer = graphic::new_text_layer("A", Vec2::new(0., 0.), 48.);
+    layer.params.insert("fc_pass_canvas".into(), Param::new(ParamValue::Vec2(Vec2::new(640., 360.))));
+    let layers = [layer];
+    let pitch = projected_pixel(&layers, (1600, 720), 0.75);
+    assert_eq!(pitch, 1.5);
+    let at = |r, i| endpoint_coverage(Some(PlateMotion::Crossing(r)), 100., pitch, i);
+    assert_eq!(at(0., 0), -0.75);
+    assert_eq!(at(1., 0), 0.75);
+    assert_eq!(at(0., 1), 0.75);
+    assert_eq!(at(0.005, 0), -0.25);
+    assert_eq!(at(0.25, 0), 0.);
+    assert_eq!(endpoint_coverage(None, 100., pitch, 0), 0.);
+    assert_eq!(projected_pixel(&layers, (640, 360), 0.75), pitch * 0.5);
+}
+
+#[test]
+fn inner_rim_is_integrated_without_altering_the_blink_or_opaque_centre() {
+    let paints = [[1., 0., 0., 1.], [0.2, 0.3, 0.4, 1.], [0., 1., 1., 1.]];
+    let ramp = |pulse, radius| split_ink(32., 0.125, paints, pulse, true, radius).vector.unwrap().stops;
+    let stops = ramp(1., 0.5);
+    assert_eq!((stops[2].0 - stops[1].0) * 32., 1.);
+    assert_eq!(stops[2].1, paints[1]);
+    assert_eq!(ramp(0.5, 0.5), ramp(0.5, 0.));
+}
+
+#[test]
 fn estimated_rim_preserves_fill_and_alpha() {
     let fill = [0.4, 0.7, 0.1, 0.9];
-    let ramp = split_ink(30., 0.05, [[1., 0., 0., 0.6], fill, [0., 1., 1., 0.7]], 1., false);
+    let ramp = split_ink(30., 0.05, [[1., 0., 0., 0.6], fill, [0., 1., 1., 0.7]], 1., false, 0.);
     let vector = ramp.vector.unwrap();
     assert_eq!(vector.stops[0].1, [0.5, 0., 0., 0.6]);
     assert_eq!(vector.stops[2].1, fill);
@@ -623,12 +679,12 @@ fn crossing_exchanges_sides_and_widens_only_in_transit() {
 fn a_blink_stacks_only_where_the_displaced_inks_overlap() {
     let pulse = 0.4;
     let palette = [[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.]];
-    let ink = split_ink(20., 0.1, palette, pulse, true).vector.unwrap();
+    let ink = split_ink(20., 0.1, palette, pulse, true, 0.).vector.unwrap();
     let at = |x| super::super::stop_interval(&ink.alpha_stops, x).0;
     assert_eq!(at(0.05), &pulse);
     assert!(at(0.05) < at(0.15) && at(0.15) < at(0.5) && *at(0.5) < 1.);
     assert_eq!(at(0.85), at(0.15));
-    let reversed = split_ink(20., 0.1, palette, pulse, false).vector.unwrap();
+    let reversed = split_ink(20., 0.1, palette, pulse, false, 0.).vector.unwrap();
     let middle = |v: &VectorGradient| *super::super::stop_interval(&v.stops, 0.5).0;
     let [red, green, blue, alpha] = middle(&ink);
     assert!(green > red && red > blue && blue > 0.);
@@ -639,7 +695,7 @@ fn a_blink_stacks_only_where_the_displaced_inks_overlap() {
 fn partial_flash_removes_neutral_spill_after_compositing_without_changing_coverage() {
     let palette = [[0.9, 0.1, 0.2, 1.], [0.25, 0.2, 0.3, 1.], [0.1, 0.7, 0.6, 1.]];
     let middle = |pulse| {
-        let ink = split_ink(24., 0.08, palette, pulse, true).vector.unwrap();
+        let ink = split_ink(24., 0.08, palette, pulse, true, 0.).vector.unwrap();
         *super::super::stop_interval(&ink.stops, 0.5).0
     };
     let dark = middle(0.2);

@@ -92,7 +92,7 @@ impl Panel {
         let value = |k: &str| e.params.get(k)?.value_at(t).as_f64().filter(|v| v.is_finite());
         if let Some(clock) = value("fc_reveal_clock") {
             let reveal = title_progress(clock, value("fc_badge_open")?);
-            (reveal < 1.).then_some(Self::Reveal((reveal * 1000.) as u16))
+            Some(Self::Reveal((reveal * 1000.) as u16))
         } else if e.params.contains_key("fc_gradient_radius") {
             let duration = value("fc_badge_open").unwrap_or(30.);
             let (settle, spill, shadow) =
@@ -224,6 +224,12 @@ impl Panel {
             return;
         }
         if let Self::Reveal(visible) = self {
+            if visible == 1000 {
+                // The settling highlight illuminates the face without
+                // clipping the bottom of the lettering or its shadow.
+                highlight_neutrals(r, 0.6);
+                return;
+            }
             if visible == 0 {
                 r.img.px.fill(0.);
                 return;
@@ -254,6 +260,9 @@ impl Panel {
             let Some(fill) = spec.appearance.fill else { return };
             let Some(edge) = spec.appearance.strokes.first() else { return };
             let colors = [premul_linear(fill), premul_linear(edge.style.color)];
+            // The key can only fall across the entire face after the
+            // two edges unfold. Keep its contact point on the left.
+            let exposed = smooth(f64::from((w / h - 0.35) / 0.5)) as f32;
             for (j, row) in r.img.px.chunks_exact_mut(r.img.w * 4).enumerate() {
                 let v = (j as f32 + r.y as f32 + 0.5 - y) / h - 0.5;
                 for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -269,6 +278,8 @@ impl Panel {
                     }
                     if cap {
                         cap_light(p, v);
+                    } else {
+                        face_light(p, dx / w * exposed, (v + 0.5) * exposed);
                     }
                 }
             }
@@ -300,7 +311,7 @@ fn cap_light(pixel: &mut [f32; 4], distance: f32) {
     let sheen = 0.025 / (1. + ((distance - 0.025) * 13.).powi(2));
     let warm = ((pixel[0] - pixel[2]) / a).clamp(0., 1.);
     let foot = smooth(f64::from((distance - 0.08) / 0.42)) as f32;
-    let strength = 1. + warm * 0.25 - (1. - warm) * foot * 0.5;
+    let strength = 1. + warm * (0.25 + foot * 0.65) - (1. - warm) * foot * 0.5;
     pixel[1] += warm * a * (0.25 - 0.26 * distance);
     for c in &mut pixel[..3] {
         let reflected = (*c * strength + a * sheen).clamp(0., a);
@@ -634,6 +645,39 @@ fn enamel_preserves_neutrals_and_coverage() {
     }
 }
 
+// The panel's key falls away from the upper left. Shade the diffuse
+// pigment before applying the reflected dots. Preserve the neutral
+// component and the antialiased coverage of the painted face.
+fn face_light(p: &mut [f32; 4], u: f32, v: f32) {
+    let [r, g, b, a] = *p;
+    if a <= 0. {
+        return;
+    }
+    let weight = ((r - g.max(b)) * 2. / a).clamp(0., 1.);
+    let dx = (u - 0.1).max(0.);
+    let dy = (v - 0.1).max(0.);
+    let falloff = 1. / (1. + 1.6 * dx * dx + 0.6 * dy * dy);
+    let shade = 1. + (falloff - 1.) * weight;
+    p[0] *= shade;
+    p[1] *= shade;
+    p[2] *= shade * shade;
+}
+
+#[test]
+fn face_light_follows_local_coordinates_and_respects_alpha() {
+    for mut p in [[0.; 4], [0.25; 4], [0.07, 0.1, 0.25, 0.5]] {
+        let original = p;
+        face_light(&mut p, 1., 1.);
+        assert_eq!(p, original);
+    }
+    let mut warm = [0.39, 0.03, 0.02, 0.5];
+    let mut partial = warm.map(|c| c * 0.5);
+    face_light(&mut warm, 0.9, 0.5);
+    face_light(&mut partial, 0.9, 0.5);
+    assert!(warm[0] < 0.39 && warm[3] == 0.5);
+    assert_eq!(partial, warm.map(|c| c * 0.5));
+}
+
 // Stagger specular dots in plate space so their spacing follows the opening.
 fn stipple(r: &mut LayerRaster, [x, y, w, h]: [f32; 4]) {
     let pitch = (h / 65.).max(2.);
@@ -926,10 +970,90 @@ fn flag_coverage(u: f32) -> (f32, f32) {
     (((u - 0.54) * 3.5).clamp(0., 1.), ((u - 0.30) * 2.5).clamp(0., 1.))
 }
 
+const TRIM_LIP: f32 = 0.145;
+const TRIM_SOFTNESS: f32 = 0.015;
+
+fn trim_beam(u: f32, v: f32) -> (f32, f32) {
+    let lateral = (u - 0.20) * 4.4;
+    let distance = (v - TRIM_LIP) * 5.;
+    (lateral, 1. / (1. + lateral * lateral + distance * distance).powi(2))
+}
+
+// Once the key has passed behind the trim its opening is the visible
+// source. Project the same light onto the wall from the lip instead of
+// moving its brightest point down with the hidden lamp. The wall catches
+// a broad diffuse reflection and the glossy paint a narrower highlight.
+fn trim_light(ink: [f32; 4], u: f32, v: f32, amount: f32, cool: f32, warm: f32) -> [f32; 3] {
+    let (right, side) = flag_coverage(u);
+    let exposed = smooth(f64::from((v - TRIM_LIP) / TRIM_SOFTNESS)) as f32;
+    let (lateral, beam) = trim_beam(u, v);
+    let flag = 1. - 0.72 * right;
+    // Only indirect light reaches above the lip. The ceiling retains
+    // a small reflection directly over the lamp but no wall highlight.
+    let dx = (u - 0.30) * 4.4;
+    let transmission = 1. / (1. + dx * dx).powi(2);
+    let ceiling = 1. - (0.44 + 0.24 * side) * (1. - transmission * transmission);
+    // The amber ceiling reflects the diffuse source directly above
+    // the lip. The physical flag obscures the wall for either paint.
+    let amber_ceiling = 0.34 + 0.66 / (1. + lateral * lateral).powi(2);
+    let blue = [1., 0.64, 1.12];
+    let key = [0.8, 3.6, 2.15];
+    let amber = [1.65, 1.25, 0.];
+    let specular = ink[3] * beam * beam;
+    std::array::from_fn(|i| {
+        let surface = ink[i];
+        let cold_wall = flag * (1. + key[i] * beam);
+        let cold = blue[i] * (ceiling + exposed * (cold_wall - ceiling));
+        let hot_wall = flag * (surface * (1. + amber[i] * beam) + specular * [0.015, 0.02, 0.5][i]);
+        let hot = surface * amber_ceiling * (1. - exposed) + exposed * hot_wall;
+        (surface + amount * (cool * surface * (cold - 1.) + warm * (hot - surface))).clamp(0., ink[3])
+    })
+}
+
+// The opposing lamp is visible in the lower coating after it clears
+// the trim. Use the upper lamp's footprint mirrored across the backing.
+// Add diffuse return in the local pigment and a small neutral reflection
+// from the clear coat. The edge sweep itself is shaded separately.
+fn warm_floor(p: &mut [f32; 4], u: f32, v: f32, gain: f32) {
+    if gain <= 0. || v <= 1. - TRIM_LIP - TRIM_SOFTNESS || p[3] <= 0. {
+        return;
+    }
+    let visible = smooth(f64::from((v - (1. - TRIM_LIP - TRIM_SOFTNESS)) / TRIM_SOFTNESS)) as f32;
+    let (_, beam) = trim_beam(1. - u, 1. - v);
+    let strength = visible * beam * gain;
+    let alpha = p[3];
+    for c in &mut p[..3] {
+        *c = (*c + (*c + 0.04 * alpha) * strength).min(alpha);
+    }
+}
+
+#[test]
+fn opposing_lamp_follows_the_amber_paint_and_the_flag_blocks_both_families() {
+    let gold = [0.18, 0.09, 0.002, 0.5];
+    let sample = |mut ink, u, v, gain| {
+        warm_floor(&mut ink, u, v, gain);
+        ink
+    };
+    let peak = sample(gold, 0.8, 0.9, 1.);
+    assert!(peak[0] > peak[1] && peak[1] > gold[1] && peak[3] == gold[3]);
+    assert!(peak[0] > sample(gold, 0.2, 0.9, 1.)[0]);
+    assert_eq!(sample(gold, 0.8, 0.9, 0.), gold);
+    assert_eq!(sample(gold, 0.8, 0.6, 1.), gold);
+    assert_eq!(sample(gold.map(|v| v * 0.5), 0.8, 0.9, 1.), peak.map(|v| v * 0.5));
+    for ink in [gold, [0.001, 0.08, 0.16, 0.5]] {
+        let wall = upper_light(ink, 0.95, 0.25, 1., 1., 1.);
+        assert!(wall[1] < ink[1]);
+        assert_eq!(upper_light(ink, 0.95, 0.25, 1., 0., 1.), ink[..3]);
+    }
+}
+
 fn upper_light(ink: [f32; 4], u: f32, v: f32, settle: f32, amount: f32, projection: f32) -> [f32; 3] {
     let [r, g, b, a] = ink;
     let cool = ((b - r) / b.max(0.001) * 2.).clamp(0., 1.);
     let warm = ((r - b) / r.max(0.001) * 2.).clamp(0., 1.);
+    if projection == 1. {
+        return trim_light(ink, u, v, amount, cool, warm);
+    }
     let ceiling = (1. - ((v - 0.14) / 0.13).clamp(0., 1.)).powi(2);
     let dx = (u - (0.26 + settle * 0.04)) * 4.4;
     let dy = (v - (0.145 + settle * 0.135)) * 9.;
@@ -952,12 +1076,32 @@ fn upper_light(ink: [f32; 4], u: f32, v: f32, settle: f32, amount: f32, projecti
     let bounce = [0.34, 0.16, 0.];
     let specular = [0.015, 0.02, 0.20 - 0.16 * settle];
     let base = [r, g, b];
-    std::array::from_fn(|i| {
+    let moving = std::array::from_fn(|i| {
         let cold = base[i] * (blue[i] * flag * (1. - shadow + key[i] * focus) - 1.) + diffuse * [0.047, 0.25, 0.34][i];
         let reflected = a * (bounce[i] * (1. - settle) * ceiling * side + specular[i] * (focus + 0.5 * ceiling * transmission));
         let hot = base[i] * ((0.12 - 0.78 * settle + 0.66 * transmission) * ceiling + amber[i] * focus) + reflected;
         (base[i] + amount * (cool * cold + warm * hot)).clamp(0., a)
-    })
+    });
+    if projection == 0. {
+        return moving;
+    }
+    let reflected = trim_light(ink, u, v, amount, cool, warm);
+    std::array::from_fn(|i| moving[i] + projection * (reflected[i] - moving[i]))
+}
+
+#[test]
+fn the_trim_occludes_the_settled_key_and_casts_a_falling_reflection() {
+    for (ink, channel) in [([0.002, 0.04, 0.10, 0.5], 2), ([0.12, 0.065, 0.002, 0.5], 0)] {
+        let sample = |u, v| upper_light(ink, u, v, 1., 1., 1.);
+        let peak = sample(0.2, 0.16);
+        assert!(peak[channel] > sample(0.2, 0.14)[channel]);
+        assert!(peak[channel] > sample(0.2, 0.25)[channel]);
+        assert!(sample(0.2, 0.25)[channel] > sample(0.2, 0.35)[channel]);
+        assert!(peak[channel] > sample(0.6, 0.16)[channel]);
+        assert_eq!(upper_light(ink, 0.2, 0.16, 1., 0., 1.), ink[..3]);
+        assert_eq!(upper_light(ink.map(|c| c * 0.5), 0.2, 0.16, 1., 1., 1.), peak.map(|c| c * 0.5));
+    }
+    assert_eq!(upper_light([0.3, 0.3, 0.3, 0.5], 0.2, 0.16, 1., 1., 1.), [0.3; 3]);
 }
 
 // An amber backing catches a short specular reflection before the key
@@ -1043,6 +1187,9 @@ fn illuminate(r: &mut LayerRaster, [x, y, w, h]: [f32; 4], amount: f32, settle: 
                 let base = *c * (1. + weight * (1.6 - 1.1 * cool * settle) - shade).max(0.) * gain[i];
                 *c = ((base + a * (weight * (0.025 - 0.02 * cool) + rim * tint)) * falloff * wall).min(a);
                 *c += (key[i] - *c) * upper;
+            }
+            if warm_bias > 0. && opening.shadow > 0. {
+                warm_floor(p, u, v, amount * warm_bias * opening.shadow);
             }
             if warm_bias > 0. && settle < 1. && v < 0.29 {
                 header_reflection(p, u, v, amount * warm_bias * (1. - settle));
@@ -1136,6 +1283,10 @@ fn directional_light_respects_alpha_and_disabled_control() {
 // entering plate. Leave colored lettering and the dark shadow alone.
 fn light_reveal(r: &mut LayerRaster, progress: f32) {
     let strength = (1. - smooth(f64::from((progress - 0.2) / 0.45))) as f32;
+    highlight_neutrals(r, strength);
+}
+
+fn highlight_neutrals(r: &mut LayerRaster, strength: f32) {
     if strength <= 0. {
         return;
     }
@@ -1308,6 +1459,58 @@ fn early_plate(s: &mut LayerSpec, [l, t, r, b]: [f64; 4], height: f64, amount: f
     true
 }
 
+// The bevel and the matte can have different authored bounds. Once
+// the bracket pair separates, use its inner span as a shared aperture.
+fn aperture(ends: &[[f32; 4]]) -> Option<[f64; 4]> {
+    let &[a, b] = ends else { return None };
+    let [left, right] = if a[0] < b[0] { [a, b] } else { [b, a] };
+    let [l, y, r, b] = left.map(f64::from);
+    let [l2, y2, r2, b2] = right.map(f64::from);
+    let h = b.min(b2) - y.max(y2);
+    if h <= 0. || r >= l2 || (b - b2).abs().max((y - y2).abs()) > h * 0.1 || ![r - l, r2 - l2].iter().all(|w| (0.1..0.55).contains(&(w / h))) {
+        return None;
+    }
+    let mid = (b.min(b2) + y.max(y2)) * 0.5;
+    Some([(l + r) * 0.5, mid - h * 0.44, (l2 + r2) * 0.5, mid + h * 0.46])
+}
+
+fn fit_aperture(s: &mut LayerSpec, rect: [f32; 4], target: [f64; 4], amount: f64) -> bool {
+    let [l, y, r, b] = rect.map(f64::from);
+    let [x, top, right, bottom] = target;
+    let tr = &mut s.transform;
+    if amount <= 0. || tr.rotation.abs() > 0.001 || r <= l || b <= y {
+        return false;
+    }
+    let (sx, sy) = ((right - x) / (r - l), (bottom - top) / (b - y));
+    if !(0.60..1.35).contains(&sx) || !(0.60..1.35).contains(&sy) || (x + right - l - r).abs().max((top + bottom - y - b).abs()) > (bottom - top) {
+        return false;
+    }
+    tr.position.x += (x + (tr.position.x - l) * sx - tr.position.x) * amount;
+    tr.position.y += (top + (tr.position.y - y) * sy - tr.position.y) * amount;
+    tr.scale.x *= 1. + (sx - 1.) * amount;
+    tr.scale.y *= 1. + (sy - 1.) * amount;
+    true
+}
+
+#[test]
+fn paired_brackets_register_backing_without_moving_unrelated_art() {
+    use filmcraft_geom::Vec2;
+    let pair = [[80., 10., 90., 50.], [10., 10., 20., 50.]];
+    assert!(aperture(&pair[..1]).is_none());
+    assert!(aperture(&[pair[0], pair[0]]).is_none());
+    let target = aperture(&pair).unwrap();
+    let e = filmcraft_project::graphic::new_shape_layer(0, Vec2::new(60., 30.), Vec2::new(100., 50.), Vec::new());
+    let mut s = super::eval_layer(&e, Tick::ZERO, (160, 90)).unwrap();
+    let rect = [10., 5., 110., 55.];
+    let before = s.transform.clone();
+    assert!(!fit_aperture(&mut s, rect, target, 0.));
+    assert!(!fit_aperture(&mut s, [0., 0., 160., 90.], target, 1.));
+    assert_eq!(s.transform, before);
+    assert!(fit_aperture(&mut s, rect, target, 1.));
+    assert!((s.transform.position.x - 50.).abs() < 1e-6);
+    assert!((s.transform.position.y - 30.4).abs() < 1e-6);
+}
+
 fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, open: f64) {
     let [x, y, r, b] = rect;
     let center = filmcraft_geom::Vec2::new(f64::from(x + r) * 0.5, f64::from(y + b) * 0.5);
@@ -1317,7 +1520,8 @@ fn adjust_face(s: &mut LayerSpec, rect: [f32; 4], height: f64, width: f64, open:
     tr.scale.x *= scale;
     tr.scale.y *= scale;
     tr.position.y += (height * 0.51 - center.y).clamp(-height * 0.06, height * 0.06);
-    tr.position.x += (width * 0.5 - center.x).clamp(-height * 0.03, height * 0.03);
+    let inset = height * 0.015 * smooth((open - 0.5) * 2.);
+    tr.position.x += (width * 0.5 + inset - center.x).clamp(-height * 0.03, height * 0.03);
     let span = f64::from(r - x) * scale;
     tr.position.x += (center.x - tr.position.x + span * 0.35) * (1. - open);
     tr.scale.x *= open.max(0.001);
@@ -1501,6 +1705,8 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
     let layers = || effects.iter().filter(|e| is_layer(e));
     let alternate = layers().zip(specs.iter()).any(|(e, s)| s.enabled && matches!(Panel::read(e, t), Some(Panel::Face)));
     let colors = palette(effects, t);
+    let mut ends = Vec::new();
+    let mut backings = Vec::new();
     let mut parts = Vec::new();
     let mut move_rail = |index: usize, s: &mut LayerSpec, bounds: [f32; 4]| {
         if parts.len() < 256 {
@@ -1570,15 +1776,23 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
                 s.enabled = false;
             } else {
                 open_ends(e, t, s, height, f64::from(canvas.0), entrance);
-                s.transform.position.y += height * 0.09;
+                s.transform.position.y += height * (0.09 + 0.004 * open);
                 if face.params.contains_key("fc_badge_clock") {
-                    s.transform.position.x += height * 0.08;
+                    s.transform.position.x += height * (0.08 + 0.006 * open);
+                    if s.transform.opacity > 0.
+                        && let Some(masks) = native_mask::at(e, t, s)
+                    {
+                        ends.push(outline(s, &xform(&layer_matrix(s)), &masks));
+                    }
                 }
             }
             continue;
         }
         if !e.params.contains_key("fc_vector_outline") {
             let bounds = bbox_of(&xform(&layer_matrix(s)), layer_local_bounds(s), 0.);
+            if !alternate && open > 0. && e.params.contains_key("fc_gradient_radius") {
+                backings.push((index, e, None));
+            }
             if !alternate && entrance > 0. && register_backing(e, t, s, bounds, height, entrance) {
                 continue;
             }
@@ -1596,13 +1810,23 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
             adjust_face(s, rect, height, f64::from(canvas.0), open);
         } else {
             let [x, y, r, b] = rect.map(f64::from);
+            // Rail placement translates the outline. Retain the local
+            // samples for possible plates and project once it has moved.
+            let possible_plate = (0.22..0.44).contains(&((b - y) / height)) && (0.34..1.25).contains(&((r - x) / height));
+            let retain = !alternate && open > 0. && (possible_plate || e.params.contains_key("fc_gradient_radius"));
             if !alternate
                 && entrance > 0.
                 && (fit_backing(s, [x, y, r, b], height, entrance)
                     || native_mask::clip_bounds(&masks, &xform(&layer_matrix(s)), rect)
                         .is_some_and(|clip| fit_backing(s, clip.map(f64::from), height, entrance)))
             {
+                if retain {
+                    backings.push((index, e, Some(masks)));
+                }
                 continue;
+            }
+            if retain {
+                backings.push((index, e, Some(masks)));
             }
             if !alternate
                 && (0.23..0.39).contains(&((b - y) / height))
@@ -1624,6 +1848,32 @@ pub(super) fn layout(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), sp
     }
     if let Some(clock) = value("fc_badge_clock") {
         place_rails(specs, parts, canvas, alternate, height, clock, value("fc_badge_open").unwrap_or_default());
+    }
+    if open > 0.
+        && let Some(target) = aperture(&ends)
+    {
+        for (index, e, masks) in backings {
+            let s = &mut specs[index];
+            if s.transform.opacity <= 0. || !matches!(s.content, LayerContent::Shape(_)) {
+                continue;
+            }
+            let radial = e.params.contains_key("fc_gradient_radius");
+            let Some(masks) = masks.or_else(|| native_mask::at(e, t, s)) else {
+                continue;
+            };
+            let m = xform(&layer_matrix(s));
+            if radial {
+                for mask in masks {
+                    if let Some((l, y, r, b)) = mask.path(&m).bounds()
+                        && fit_aperture(s, [l, y, r, b], target, open)
+                    {
+                        break;
+                    }
+                }
+            } else if matches!(Panel::rail(e, t, s, &masks, canvas.0 as usize, canvas.1 as usize, 255), Some(Panel::Plate)) {
+                fit_aperture(s, outline(s, &m, &masks), target, open);
+            }
+        }
     }
     if !alternate
         && let Some(index) = leading
