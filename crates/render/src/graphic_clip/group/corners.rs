@@ -92,6 +92,22 @@ fn travel(width: f64, side: f64, motion: Option<PlateMotion>, border: f64, activ
     (side * 0.1 * activity, inset)
 }
 
+// A paired wipe has its own rim, independent of glyph substitutions.
+// Where the square straddles an endpoint the cut follows the composition
+// scale. Blend back to the title's scale as its trailing half clears the
+// edge. Only the paint extent changes, never the trajectory.
+fn ornament_profile(motion: Option<PlateMotion>, span: f64, side: f64, extra: f64, zoom: f64, separation: f64) -> (f32, f32) {
+    if let Some(PlateMotion::Crossing(remaining)) = motion {
+        let distance = span * remaining.min(1. - remaining);
+        let contact = (1. - 2. * distance / side).clamp(0., 1.);
+        let projected = if zoom > 0. { (extra / zoom).min(side * 0.5) } else { extra };
+        let smear = extra + (projected - extra) * contact;
+        ((side + smear) as f32, 0.05)
+    } else {
+        ((side + extra) as f32, 0.05 + 0.05 * separation.min(2.) as f32)
+    }
+}
+
 pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]) {
     let Some(toggle) = effects.iter().find_map(|e| e.params.get("fc_corner_preview")) else { return };
     let enabled = matches!(toggle.value_at(t), ParamValue::Bool(true));
@@ -126,7 +142,9 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
                 // opposite the side occupied by the original color pass.
                 fringe[usize::from(v.x < 0.)] = Some(color);
                 left_above = v.x > 0.;
-                if let Some(registered) = super::registration(e, t, s, spread) {
+                if !matches!(motion, Some(PlateMotion::Crossing(_)))
+                    && let Some(registered) = super::registration(e, t, s, spread)
+                {
                     separation = separation.max(1. - registered);
                 }
             }
@@ -188,6 +206,7 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
             }
         }
     }
+    let zoom = super::art_transform(effects, t).map_or(1., |(_, _, _, k)| k);
     for (e, s) in layers().zip(specs) {
         if let Some(color) = e.params.get("fc_band_color").and_then(|v| v.value_at(t).as_color()) {
             s.appearance.fill = Some(color);
@@ -202,7 +221,8 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
         // Keep the decoration proportional to the block on wide titles,
         // with a minimum and maximum relative to the row height.
         let (extra, inset) = travel(corners[2] - corners[0], unit, motion, border, activity);
-        shape.size = ((unit + extra) as f32, unit as f32);
+        let (body, edge) = ornament_profile(motion, corners[2] - corners[0] + unit, unit, extra, zoom, separation);
+        shape.size = (body, unit as f32);
         s.transform.scale = Vec2::new(1., 1.);
         s.transform.opacity *= opacity;
         s.transform.position = center(corners, unit, extra, *index);
@@ -211,9 +231,6 @@ pub(super) fn place(effects: &[EffectInstance], t: Tick, specs: &mut [LayerSpec]
             && let Some(fill) = s.appearance.fill
             && spread != Some(0.)
         {
-            // Thin estimated rim, with the transient widening following
-            // the same selector and spread control as the text passes.
-            let edge = 0.05 + 0.05 * separation.min(2.) as f32;
             let width = shape.size.0 / (1. - 2. * edge);
             shape.size.0 = width;
             s.appearance.gradient = Some(split_ink(width, edge, [left, fill, right], pulse, left_above));
@@ -573,6 +590,17 @@ fn linked_wipes_keep_the_row_gutter_independent_of_text_and_fade() {
         assert_eq!(row_gap(&effects, &specs, t, 18.), 18.);
         assert_eq!(row_gap(&effects[1..], &specs[1..], t, 11.5), 11.5);
     }
+}
+
+#[test]
+fn crossing_blends_away_from_endpoints_and_ignores_unrelated_glyph_changes() {
+    let profile = |phase, shift| ornament_profile(Some(PlateMotion::Crossing(phase)), 100., 10., 1., 0.5, shift);
+    assert_eq!(profile(0.025, 0.), (11.5, 0.05));
+    assert_eq!(profile(0.025, 0.), profile(0.975, 1.));
+    assert_eq!(profile(0.5, 0.), (11., 0.05));
+    assert_eq!(ornament_profile(Some(PlateMotion::Crossing(0.)), 100., 10., 0., 0.5, 0.).0, 10.);
+    assert_eq!(ornament_profile(None, 100., 10., 1., 0.5, 1.), (11., 0.1));
+    assert!(ornament_profile(Some(PlateMotion::Crossing(0.001)), 10., 1., 0.1, 0.001, 0.).0 <= 1.5);
 }
 
 #[test]

@@ -3,6 +3,8 @@ use super::super::{Affine, apply, invert_xform, xform};
 use super::{EffectInstance, LayerRaster, Tick, active};
 
 pub(super) const COOL_REFLECTION: [f32; 3] = [0.02, 0.24, 0.56];
+const COOL_PENUMBRA: f32 = 0.09;
+const RIM_SLOPE: f32 = 250.;
 
 #[derive(Clone, Copy, Hash)]
 pub(in crate::graphic_clip) struct Sweep {
@@ -10,6 +12,7 @@ pub(in crate::graphic_clip) struct Sweep {
     canvas: (u32, u32),
     edge: u16,
     light: u16,
+    spread: u8,
 }
 
 impl Sweep {
@@ -26,7 +29,8 @@ impl Sweep {
         let phase = sample("fc_badge_clock")?;
         let duration = sample("fc_badge_open")?;
         let edge = if duration > 0. { 0.845 + 0.18 * (1. - super::smooth(phase / duration)).powi(3) } else { 0.845 };
-        Some(Self { inverse: invert_xform(&xform(m))?.map(f32::to_bits), canvas, edge: (edge * 2048.).round() as u16, light })
+        let spread = (255. * super::light_phase(phase, duration)).round() as u8;
+        Some(Self { inverse: invert_xform(&xform(m))?.map(f32::to_bits), canvas, edge: (edge * 2048.).round() as u16, light, spread })
     }
 
     pub(in crate::graphic_clip) fn paint(self, r: &mut LayerRaster) {
@@ -37,6 +41,7 @@ impl Sweep {
         let m = self.inverse.map(f32::from_bits);
         let edge = f32::from(self.edge) / 2048.;
         let gain = f32::from(self.light) / 100.;
+        let spread = reflection_spread(edge, f32::from(self.spread) / 255.);
         let (w, h) = (self.canvas.0 as f32, self.canvas.1 as f32);
         if r.img.w == 0 {
             return;
@@ -66,7 +71,7 @@ impl Sweep {
                 });
                 for (p, &light) in row.as_chunks_mut::<4>().0[*first..].iter_mut().zip(weights.iter()) {
                     if p[3] > 0. {
-                        shade(p, dy, light);
+                        shade(p, dy, light, spread);
                     }
                 }
                 continue;
@@ -81,7 +86,7 @@ impl Sweep {
                 if !(0.4..=1.).contains(&u) || dy < -0.16 || v > h {
                     continue;
                 }
-                graze(p, u, dy, gain);
+                shade(p, dy, falloff(u, gain), spread);
             }
         }
     }
@@ -89,8 +94,19 @@ impl Sweep {
 
 // The angled faces catch a bright rim. Above it lies a narrow shadow.
 // Retain the swatch hue and the original premultiplied coverage.
+#[cfg(test)]
 fn graze(p: &mut [f32; 4], u: f32, dy: f32, gain: f32) {
-    shade(p, dy, falloff(u, gain));
+    shade(p, dy, falloff(u, gain), [1.; 2]);
+}
+
+// The cool floor also receives a local reflection as the moving rim
+// clears the bottom edge. Once half the penumbra is exposed, soften
+// that handoff across the width of the rim and its reflection. The
+// warm coating continues to follow the overhead key alone.
+fn reflection_spread(edge: f32, key: f32) -> [f32; 2] {
+    let exposed = 1. - edge - COOL_PENUMBRA * 0.5;
+    let floor = super::smooth(f64::from(exposed * RIM_SLOPE * 0.5)) as f32;
+    [key, key.max(floor)]
 }
 
 fn falloff(u: f32, gain: f32) -> [f32; 2] {
@@ -102,12 +118,12 @@ fn falloff(u: f32, gain: f32) -> [f32; 2] {
     [grazing * gain, 0.04 + 0.96 * grazing.powi(5)]
 }
 
-fn shade(p: &mut [f32; 4], dy: f32, [fade, gloss]: [f32; 2]) {
+fn shade(p: &mut [f32; 4], dy: f32, [fade, gloss]: [f32; 2], spread: [f32; 2]) {
     let a = p[3];
     if a <= 0. {
         return;
     }
-    let lit = ((dy + 0.002) * 250.).clamp(0., 1.);
+    let lit = ((dy + 0.002) * RIM_SLOPE).clamp(0., 1.);
     // Shadow the backing but preserve highlights on broad pale faces.
     // A compact penumbra avoids a dark stripe across the entire bevel.
     let pale = (p[0].min(p[1]).min(p[2]) * 3. / a).clamp(0., 1.);
@@ -115,7 +131,7 @@ fn shade(p: &mut [f32; 4], dy: f32, [fade, gloss]: [f32; 2]) {
     // A beam crossing the lower strip catches the light on its face too.
     let accent = ((p[0] - 5. * p[1].max(p[2])) * 3. / a).clamp(0., 1.);
     let warm = ((p[0] - p[2]) * 5. / a).clamp(0., 1.);
-    let distance = dy.min(0.) / (0.09 + 0.07 * warm);
+    let distance = dy.min(0.) / (COOL_PENUMBRA + 0.07 * warm);
     let shadow = 1. - (fade * 0.94).min(0.96) * (1. - pale.max(accent)) * (1. - lit) * (1. - distance * distance).clamp(0., 1.);
     if lit == 0. {
         for c in &mut p[..3] {
@@ -128,8 +144,12 @@ fn shade(p: &mut [f32; 4], dy: f32, [fade, gloss]: [f32; 2]) {
     // for the coat. Pigment reflects the broader light most strongly
     // in its dominant channel. Only the coat supplies the opposite hue.
     let d = dy.max(0.) * 7.;
-    let diffuse = lit * fade / (1. + d * d);
     let rim = lit * fade / (1. + d).powi(2);
+    // The narrow coated rim is visible first. Broaden the diffuse
+    // reflection as the same moving key descends onto the trim.
+    let wide = lit * fade / (1. + d * d);
+    let spread = spread[usize::from(p[2] > p[0])];
+    let diffuse = if spread == 1. { wide } else { rim + (wide - rim) * spread };
     let sheen = rim * gloss;
     let green = rim + (diffuse - rim) * (p[1] / p[0].max(p[2]).max(f32::EPSILON)).clamp(0., 1.);
     let cool = ((p[2] - p[0]) * 6. / a).clamp(0., 1.);
@@ -138,6 +158,40 @@ fn shade(p: &mut [f32; 4], dy: f32, [fade, gloss]: [f32; 2]) {
     for (v, reflection) in p[..3].iter_mut().zip(tint) {
         *v = (*v * shadow + a * reflection).min(a);
     }
+}
+
+#[test]
+fn floor_bounce_follows_the_visible_rim_without_retiming_warm_paint() {
+    let before = reflection_spread(1., 0.);
+    let partial = reflection_spread(1. - COOL_PENUMBRA * 0.5 - 1. / RIM_SLOPE, 0.);
+    let after = reflection_spread(1. - COOL_PENUMBRA, 0.);
+    assert_eq!(before, [0.; 2]);
+    assert_eq!(after, [0., 1.]);
+    assert!((partial[1] - 0.5).abs() < 1e-4);
+    assert_eq!(reflection_spread(1., 1.), [1.; 2]);
+    let sample = |mut p, spread| {
+        shade(&mut p, 0.04, falloff(0.9, 1.), spread);
+        p
+    };
+    let warm = [0.35, 0.15, 0.02, 1.];
+    let cool = [0.02, 0.15, 0.35, 1.];
+    assert_eq!(sample(warm, before), sample(warm, after));
+    assert!(sample(cool, before)[2] < sample(cool, partial)[2]);
+    assert!(sample(cool, partial)[2] < sample(cool, after)[2]);
+}
+
+#[test]
+fn the_rim_precedes_the_wide_reflection() {
+    let sample = |spread| {
+        let mut p = [0.02, 0.1, 0.25, 0.5];
+        shade(&mut p, 0.12, falloff(0.8, 1.), [spread; 2]);
+        p
+    };
+    let narrow = sample(0.);
+    let wide = sample(1.);
+    assert!(narrow[2] > 0.25 && narrow[2] < sample(0.5)[2] && sample(0.5)[2] < wide[2]);
+    assert_eq!(narrow[0], wide[0]);
+    assert_eq!(narrow[3], wide[3]);
 }
 
 #[test]
@@ -169,7 +223,7 @@ fn axis_aligned_sweep_matches_transformed_samples_bitwise() {
         *p = [[0.; 4], [0.35, 0.11, 0.02, 0.4], [0.03, 0.1, 0.5, 0.8]][i % 3];
     }
     for m in [[1_f32, 0., 0., 1., 0., 0.], [-0.7, 0., 0., 0.9, 141.25, 3.], [1.2, 0., 0., -1., -8., 80.]] {
-        let sweep = Sweep { inverse: m.map(f32::to_bits), canvas: (184, 72), edge: 1731, light: 119 };
+        let sweep = Sweep { inverse: m.map(f32::to_bits), canvas: (184, 72), edge: 1731, light: 119, spread: 137 };
         let paint = |reuse| {
             let mut r = LayerRaster { x: -9, y: -2, img: img.clone(), blend: Blend::Normal, encoded_over: false };
             sweep.paint_rows(&mut r, reuse);
@@ -228,8 +282,13 @@ fn sweep_moves_with_opening_and_respects_light_switch() {
     }
     let read = |e: &EffectInstance| Sweep::read(std::slice::from_ref(e), Tick::ZERO, (640, 360), &Affine::IDENTITY);
     let early = read(&e).unwrap();
+    assert_eq!(early.spread, 0);
+    e.params.insert("fc_badge_clock".into(), Param::new(V::Float(15.)));
+    let middle = read(&e).unwrap();
+    assert!((1..255).contains(&middle.spread));
     e.params.insert("fc_badge_clock".into(), Param::new(V::Float(50.)));
     assert!(read(&e).unwrap().edge < early.edge);
+    assert_eq!(read(&e).unwrap().spread, 255);
     e.params.insert("fc_badge_light".into(), Param::new(V::Float(0.)));
     assert!(read(&e).is_none());
     e.params.insert("fc_badge_light".into(), Param::new(V::Float(100.)));

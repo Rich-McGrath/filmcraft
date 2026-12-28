@@ -54,10 +54,13 @@ fn continuous(project: &Project, q: &Sequence, first: i64, end: i64) -> bool {
     found
 }
 
-// Only lightweight descriptors wait behind the active window.
+// Keep the same cap on live plans, including those waiting for upload.
+// On large hosts use the queue's spare slots for independent frames.
+// This also leaves work for another core during serial layer painting.
+const MAX_PLANS: usize = 15;
 fn window(workers: usize, cpus: usize, limit: Option<usize>) -> usize {
-    let max = if cpus >= 24 && workers >= 10 { 12 } else { workers };
-    max.min(cpus.saturating_sub(2)).min(limit.filter(|&n| n > 0).unwrap_or(usize::MAX)).clamp(1, 12)
+    let max = if cpus >= 24 && workers >= 10 { MAX_PLANS } else { workers.min(12) };
+    max.min(cpus.saturating_sub(2)).min(limit.filter(|&n| n > 0).unwrap_or(usize::MAX)).max(1)
 }
 
 // Keep many concurrent scanline jobs from repeatedly splitting across
@@ -227,7 +230,7 @@ impl Producer {
         let mut compositor = filmcraft_gpu::GpuCompositor::new(&device, &queue);
         // A few plans can finish out of order without starving the workers.
         // A single HD RGBA32F plan plus its upload takes about 48 MiB.
-        let capacity = (self.workers + 3).min(15);
+        let capacity = (self.workers + 3).min(MAX_PLANS);
         let (send, ready) = mpsc::channel();
         let mut pending = 0;
         let mut output = Timeline::new((self.end - self.first.frame) as usize);
@@ -307,11 +310,15 @@ mod tests {
         assert_eq!(lanes(24, 12), 2);
         assert_eq!(lanes(24, 8), 3);
         assert_eq!(lanes(64, 12), 4);
-        assert_eq!(window(10, 24, None), 12);
+        assert_eq!(window(10, 24, None), MAX_PLANS);
+        assert_eq!(window(10, 24, Some(12)), 12);
+        assert_eq!(window(10, 24, Some(64)), MAX_PLANS);
+        assert_eq!(window(10, 22, None), 10);
+        assert_eq!(lanes(24, MAX_PLANS), 2);
         assert_eq!(window(10, 24, Some(6)), 6);
         assert_eq!(window(8, 20, None), 8);
         assert_eq!(window(6, 8, None), 6);
-        assert_eq!(window(10, 24, Some(0)), 12);
+        assert_eq!(window(10, 24, Some(0)), MAX_PLANS);
     }
     #[test]
     fn a_closed_stream_cannot_publish_an_incomplete_range() {
