@@ -2,6 +2,39 @@ use super::*;
 use crate::graphic_templates::tests::local_template;
 
 #[test]
+fn binding_audit_tracks_placement_by_identity_without_emitting_private_values() {
+    use super::super::binding_diagnostics;
+    let Some(bytes) = local_template("02-native-graphic.mogrt") else { return };
+    let mut report = craft_mogrt::read(bytes.into(), &Default::default()).unwrap();
+    let items = &mut report.template.items;
+    items.retain(|i| !i.hidden && matches!(i.role, Role::Editable { default: DefaultValue::Text(_), .. }));
+    let mut caption = items[0].clone();
+    caption.id = "private-caption-id".into();
+    caption.role = Role::Editable { default: DefaultValue::Text("private-content".into()), font: None };
+    caption.source_index = 9;
+    let mut second = caption.clone();
+    second.source_index = 13;
+    second.id = "private-secondary-id".into();
+    *items = vec![caption, second];
+    let (graphic, _) = titles(&report.template, "test", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
+    let mut template = graphic.template;
+    template.controls.retain(|c| c.id == "private-secondary-id");
+    assert!(binding_diagnostics(&report, &template, &[], None, &[]).is_null());
+    let issues = ["LegacyVersion".into(), "NativeBlocker:control".into()];
+    let audit = binding_diagnostics(&report, &template, &issues, None, &[13]);
+    assert!(audit["legacy"].as_bool().unwrap());
+    assert!(!audit.to_string().contains("private-"));
+    let entries = audit["controls"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["sourceIndex"], 9);
+    assert!(entries[0]["placementIndex"].is_null());
+    assert_eq!(entries[0]["recovery"], "unplaced");
+    assert_eq!(entries[1]["sourceIndex"], 13);
+    assert_eq!(entries[1]["placementIndex"], 0);
+    assert_eq!(entries[1]["recovery"], "estimatedControl");
+}
+
+#[test]
 fn shared_text_color_updates_only_matching_shadow_links() {
     let new = || graphic::new_text_layer("Caption", Vec2::new(0., 0.), 20.);
     let mut layers = [new(), new(), new()];
@@ -228,7 +261,7 @@ fn paired_group_transform_preserves_identity_and_distinguishes_relative_from_abs
     for (target, expected, relative) in [(None, [0., 0.], true), (Some(("point", [360., 265.])), [360., 265.], false)] {
         let mut recovered = create(&source);
         assert_eq!(bind_title_position(&source, &mut recovered, target), Some(relative));
-        assert!(estimated_controls(&source, &mut recovered.template));
+        assert!(!estimated_controls(&source, &mut recovered.template).is_empty());
         let t = &recovered.template;
         t.validate().unwrap();
         let control = t.controls.iter().find(|c| c.id == "point").unwrap();
@@ -644,13 +677,16 @@ fn estimated_switch_requires_case_projection_and_keeps_source_text() {
     let id = switch.id.clone();
     switch.label = "Force Uppercase".into();
     switch.id = "published.switch".into();
+    switch.source_index = 999;
     switch.role = Role::Editable { default: DefaultValue::Checkbox(true), font: None };
     source.items.insert(i + 1, switch);
     let (mut g, _) = titles(&source, "test", Tick(TICKS_PER_SECOND), [1920, 1080]).unwrap();
-    assert!(!estimated_controls(&source, &mut g.template));
+    assert!(estimated_controls(&source, &mut g.template).is_empty());
     let text = g.template.layers[0].params["text"].clone();
     assert!(case_controls(&source, &mut g, &[(id, "controller_uppercase_expression")].into()));
-    assert!(estimated_controls(&source, &mut g.template));
+    let count = g.template.controls.len();
+    assert_eq!(estimated_controls(&source, &mut g.template), vec![999]);
+    assert_eq!(g.template.controls.len(), count);
     assert_eq!(g.template.layers[0].params["text"].value, text.value);
     assert_eq!(g.template.layers[0].params["caps"].value, V::Choice(1));
     assert!(g.template.controls.iter().any(|c| c.id == "published.switch" && c.param == "caps"));
