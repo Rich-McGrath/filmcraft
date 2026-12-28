@@ -3,6 +3,7 @@
 use super::{EffectInstance, LayerContent, LayerSpec, Tick, Vec2};
 use filmcraft_project::ParamValue;
 pub(super) mod corners;
+mod drivers;
 
 // The two lines share a block origin but have independent horizontal
 // anchors. Measure the primary ink only: registering color copies must
@@ -392,6 +393,7 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     if effects.iter().any(|l| l.params.contains_key("fc_fitted_width")) {
         let _ = refit(effects, specs, t);
     }
+    drivers::apply(effects, t, canvas, specs);
     estimated_transform(effects, t, canvas, specs);
     corners::place(effects, t, canvas, specs);
     if let Some(percent) = spread.filter(|v| *v > 0.) {
@@ -404,24 +406,37 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
     if carriers.next().is_some() {
         return;
     }
-    let point = |key: &str| {
-        let ParamValue::Vec2(v) = carrier.params.get(key)?.value_at(t) else { return None };
-        (v.x.abs() <= 100_000. && v.y.abs() <= 100_000.).then_some(v)
-    };
-    let (Some(pos), Some(origin), Some(size)) = (point("fc_text_group_position"), point("fc_text_group_origin"), point("fc_text_group_canvas")) else { return };
-    if size.x < 1. || size.y < 1. {
-        return;
-    }
-    let fit = (f64::from(canvas.0) / size.x).min(f64::from(canvas.1) / size.y);
-    let delta = Vec2::new((pos.x - origin.x) * fit, (pos.y - origin.y) * fit);
+    let Some(delta) = group_delta(carrier, t, canvas) else { return };
+    let linked = carrier.params.contains_key("fc_linked_zoom");
     for (layer, s) in effects.iter().filter(|e| filmcraft_project::graphic::is_layer(e)).zip(specs) {
-        if matches!(s.content, LayerContent::Text(_)) || matches!(layer.params.get("fc_text_group_decoration").map(|p| &p.value), Some(ParamValue::Bool(true)))
+        if linked {
+            if layer.params.contains_key("fc_linked_transform") {
+                let tr = &mut s.transform;
+                tr.position = tr.position + delta;
+            }
+        } else if matches!(s.content, LayerContent::Text(_))
+            || matches!(layer.params.get("fc_text_group_decoration").map(|p| &p.value), Some(ParamValue::Bool(true)))
         {
             let p = &mut s.transform.position;
             p.x += delta.x;
             p.y += delta.y;
         }
     }
+}
+
+fn group_delta(carrier: &EffectInstance, t: Tick, canvas: (u32, u32)) -> Option<Vec2> {
+    let point = |key: &str| {
+        let ParamValue::Vec2(v) = carrier.params.get(key)?.value_at(t) else { return None };
+        (v.x.abs() <= 100_000. && v.y.abs() <= 100_000.).then_some(v)
+    };
+    let (Some(pos), Some(origin), Some(size)) = (point("fc_text_group_position"), point("fc_text_group_origin"), point("fc_text_group_canvas")) else {
+        return None;
+    };
+    if size.x < 1. || size.y < 1. {
+        return None;
+    }
+    let fit = (f64::from(canvas.0) / size.x).min(f64::from(canvas.1) / size.y);
+    Some(Vec2::new((pos.x - origin.x) * fit, (pos.y - origin.y) * fit))
 }
 
 // Registration cancels the original pass displacement as the selector
@@ -637,21 +652,62 @@ fn speed_edits_keep_both_transitions_on_the_clip() {
 }
 
 fn art_transform(effects: &[EffectInstance], t: Tick) -> Option<(&EffectInstance, bool, bool, f64)> {
-    let owner = effects
-        .iter()
-        .find(|e| ["fc_art_flip_x", "fc_art_flip_y", "fc_title_zoom", "fc_chromatic", "fc_motion_angle"].iter().any(|k| e.params.contains_key(*k)))?;
+    let owner = effects.iter().find(|e| {
+        ["fc_art_flip_x", "fc_art_flip_y", "fc_linked_zoom", "fc_title_zoom", "fc_chromatic", "fc_motion_angle"].iter().any(|k| e.params.contains_key(*k))
+    })?;
     let on = |k: &str| matches!(owner.params.get(k).map(|p| p.value_at(t)), Some(ParamValue::Bool(true)));
     let fx = on("fc_art_flip_x") != on("fc_art_flip_x_base");
     let fy = on("fc_art_flip_y") != on("fc_art_flip_y_base");
-    let zoom = ratio(owner, "fc_title_zoom", "fc_title_zoom_base", t).unwrap_or(1.);
+    let zoom = ratio(owner, "fc_linked_zoom", "fc_linked_zoom_base", t).or_else(|| ratio(owner, "fc_title_zoom", "fc_title_zoom_base", t)).unwrap_or(1.);
     Some((owner, fx, fy, zoom))
 }
 
-pub(super) fn mask_view(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), spec: &LayerSpec) -> super::Affine {
-    let Some((_, fx, fy, zoom)) = art_transform(effects, t) else { return super::Affine::IDENTITY };
+fn scoped(owner: &EffectInstance, e: &EffectInstance, fx: bool, fy: bool, zoom: f64, art: bool) -> (bool, bool, f64) {
+    let x = if owner.params.contains_key("fc_art_flip_x_scoped") { e.params.contains_key("fc_art_flip_x_member") } else { art };
+    let y = if owner.params.contains_key("fc_art_flip_y_scoped") { e.params.contains_key("fc_art_flip_y_member") } else { art };
+    let z = if owner.params.contains_key("fc_linked_zoom") && !e.params.contains_key("fc_linked_transform") { 1. } else { zoom };
+    (fx && x, fy && y, z)
+}
+
+fn zoom_pivot(owner: &EffectInstance, canvas: (u32, u32), center: Vec2) -> Vec2 {
+    if owner.params.contains_key("fc_linked_zoom")
+        && let Some(origin) = owner.params.get("fc_text_group_origin").and_then(|p| p.value.as_vec2())
+        && let Some(size) = owner.params.get("fc_text_group_canvas").and_then(|p| p.value.as_vec2())
+        && size.x >= 1.
+        && size.y >= 1.
+        && origin.x.abs() <= 100000.
+        && origin.y.abs() <= 100000.
+    {
+        return center + (origin - size * 0.5) * (f64::from(canvas.0) / size.x).min(f64::from(canvas.1) / size.y);
+    }
+    center
+}
+pub(super) fn mask_view(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), spec: &LayerSpec, layer: &EffectInstance, depth: usize) -> super::Affine {
+    let motion = effects
+        .iter()
+        .find(|e| e.params.contains_key("fc_motion_canvas"))
+        .and_then(|owner| drivers::correction_at(owner, layer, t, canvas, depth))
+        .map_or(super::Affine::IDENTITY, |v| v.0);
+    let Some((owner, fx, fy, zoom)) = art_transform(effects, t) else { return motion };
     let shape = matches!(spec.content, LayerContent::Shape(_));
     let center = Vec2::new(f64::from(canvas.0) * 0.5, f64::from(canvas.1) * 0.5);
-    super::Affine::motion(center, Vec2::new(if shape && fx { -zoom } else { zoom }, if shape && fy { -zoom } else { zoom }), 0., center)
+    let (fx, fy, zoom) = scoped(owner, layer, fx, fy, zoom, shape);
+    let pivot = zoom_pivot(owner, canvas, center);
+    let mut matrix = super::Affine::motion(pivot, Vec2::new(zoom, zoom), 0., pivot).then_apply(&motion);
+    if layer.params.contains_key("fc_flip_pivot") {
+        if let Some((m, _)) = drivers::reflection(layer, t, canvas, fx, fy) {
+            matrix = m.then_apply(&matrix);
+        }
+    } else if fx || fy {
+        matrix = super::Affine::motion(center, Vec2::new(if fx { -1. } else { 1. }, if fy { -1. } else { 1. }), 0., center).then_apply(&matrix);
+    }
+    if owner.params.contains_key("fc_linked_zoom")
+        && layer.params.contains_key("fc_linked_transform")
+        && let Some(d) = group_delta(owner, t, canvas)
+    {
+        matrix = super::Affine::translate(d.x, d.y).then_apply(&matrix);
+    }
+    matrix
 }
 
 fn estimated_transform(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), specs: &mut [LayerSpec]) {
@@ -674,13 +730,15 @@ fn estimated_transform(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), 
         // A full-frame panel light stays in canvas space as the foreground
         // changes direction. Keep the authored transform and common zoom.
         let fixed = (fx || fy) && super::panel::fixed_backdrop(e, t, s, canvas);
+        let (fx, fy, zoom) = scoped(owner, e, fx, fy, zoom, !text && !fixed);
         let tr = &mut s.transform;
         if zoom != 1. {
-            tr.position = center + (tr.position - center) * zoom;
+            let pivot = zoom_pivot(owner, canvas, center);
+            tr.position = pivot + (tr.position - pivot) * zoom;
             tr.scale.x *= zoom;
             tr.scale.y *= zoom;
         }
-        if text || fixed {
+        if (text || fixed) && !fx && !fy {
             continue;
         }
         if angle != 0.
@@ -691,6 +749,21 @@ fn estimated_transform(effects: &[EffectInstance], t: Tick, canvas: (u32, u32), 
             let (sin, cos) = angle.to_radians().sin_cos();
             let d = tr.position - end;
             tr.position = end + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+        }
+        if e.params.contains_key("fc_flip_pivot") {
+            if let Some((m, axis)) = drivers::reflection(e, t, canvas, fx, fy) {
+                tr.position = m.apply(tr.position);
+                if fx {
+                    tr.scale.x *= -1.;
+                }
+                if fy {
+                    tr.scale.y *= -1.;
+                }
+                if fx != fy {
+                    tr.rotation = axis - tr.rotation;
+                }
+            }
+            continue;
         }
         if fx {
             tr.position.x = 2. * center.x - tr.position.x;
@@ -739,6 +812,33 @@ fn restore_case(text: &mut super::TextProps) {
             ));
         }
     }
+}
+
+#[test]
+fn expression_transform_preserves_unrelated_layers_and_uses_the_authored_pivot() {
+    use filmcraft_project::{
+        Param,
+        graphic::{new_shape_layer, new_text_layer},
+    };
+    let mut owner = new_text_layer("Cap", Vec2::new(100., 90.), 24.);
+    for (key, x, y) in [("fc_text_group_origin", 80., 50.), ("fc_text_group_position", 90., 55.), ("fc_text_group_canvas", 400., 200.)] {
+        owner.params.insert(key.into(), Param::new(ParamValue::Vec2(Vec2::new(x, y))));
+    }
+    for (key, n) in [("fc_linked_zoom_base", 50.), ("fc_linked_zoom", 100.)] {
+        owner.params.insert(key.into(), Param::new(ParamValue::Float(n)));
+    }
+    let outer = new_shape_layer(0, Vec2::new(60., 40.), Vec2::new(50., 20.), vec![]);
+    let mut child = outer.clone();
+    child.params.insert("fc_linked_transform".into(), Param::new(ParamValue::Bool(true)));
+    let layers = [owner, child, outer];
+    let specs = super::graphic_specs(&layers, Tick::ZERO, (400, 200));
+    let mask = |i: usize| mask_view(&layers, Tick::ZERO, (400, 200), &specs[i], &layers[i], 0);
+    assert_eq!(mask(1).apply(Vec2::new(80., 50.)), Vec2::new(90., 55.));
+    assert_eq!(mask(2).apply(Vec2::new(80., 50.)), Vec2::new(80., 50.));
+    let pivot = Vec2::new(80., 50.);
+    assert_eq!(specs[0].transform.position, Vec2::new(100., 90.));
+    assert_eq!(specs[1].transform.position, Vec2::new(90., 55.) + (specs[2].transform.position - pivot) * 2.);
+    assert_eq!(specs[1].transform.scale.x, 2. * specs[2].transform.scale.x);
 }
 
 #[test]

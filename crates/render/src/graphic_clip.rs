@@ -1737,14 +1737,7 @@ fn paint_rasters(
             if path.iter().any(|(_, a)| *a == 0.) {
                 return None;
             }
-            let view = if e.params.keys().any(|k| k.starts_with("fc_box_radius_"))
-                || matches!(e.params.get("fc_nested_skip").map(|v|&v.value),Some(filmcraft_project::ParamValue::Text(s)) if !s.is_empty())
-            {
-                m.then_apply(&group::mask_view(effects, t, canvas, spec))
-            } else {
-                *m
-            };
-            let mut space = spatial::Space::read(e, t, spec, path.len(), canvas, &view);
+            let mut space = spatial::Space::read(e, t, spec, path.len(), canvas, |depth| m.then_apply(&group::mask_view(effects, t, canvas, spec, e, depth)));
             let band = e.params.contains_key("fc_cutout_band");
             if band && layout.is_none() {
                 return None;
