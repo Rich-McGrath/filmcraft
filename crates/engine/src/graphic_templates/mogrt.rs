@@ -36,6 +36,7 @@ pub(super) struct Package {
     pub(super) warnings: Vec<String>,
     omitted: u32,
     panel_bindings: Option<(usize, usize)>,
+    binding_diagnostics: Value,
     text_targets: Value,
     text_projection: Value,
     native_projection: Value,
@@ -161,6 +162,7 @@ impl Package {
             "canApply": !entry.browse_only(), "authorApp": self.author_app, "items": self.items, "controls": self.controls,
             "textTargets": self.text_targets, "textProjection":self.text_projection,"nativeProjection":self.native_projection,
             "panelBindings": self.panel_bindings.map(|(text,other)|json!({"text":text,"other":other})),
+            "bindingDiagnostics": self.binding_diagnostics,
             "layers":t.layers.len(), "fonts":self.fonts, "effects":self.effects, "warnings": self.warnings,
             "placementControls":t.controls.iter().map(super::control_json).collect::<Vec<_>>(),
             "issues": self.issues, "omitted": self.omitted, "fontsRegistered": 0, "embeddedFonts": self.embedded_fonts,
@@ -247,6 +249,67 @@ fn published_items(source: &Template, bound_point: Option<(&str, [f64; 2])>) -> 
         items.push(value);
     }
     (items, controls)
+}
+
+// Strict import stops at the first rejection. Diagnose the panel independently
+// so a metadata failure cannot conceal the state of a published binding.
+// These ordinals refer to the flat source list and the final editable list,
+// respectively. Do not serialize package identifiers, labels, paths or values.
+fn binding_diagnostics(
+    report: &craft_mogrt::ReadReport,
+    template: &GraphicsTemplate,
+    issues: &[String],
+    bound_point: Option<&str>,
+    estimated: &[u32],
+) -> Value {
+    let Some(blocker) = issues.iter().find_map(|s| s.strip_prefix("NativeBlocker:")) else { return Value::Null };
+    if !matches!(blocker, "panel_path" | "control") {
+        return Value::Null;
+    }
+    let items = &report.template.items;
+    let paths = craft_mogrt::composition::panel_path_issues(report);
+    let path_rows: Vec<_> = paths
+        .iter()
+        .flatten()
+        .map(|x| {
+            json!({
+                "row": x.row, "sourceIndex": items.get(x.item).map(|i| i.source_index),
+                "firstPanel": x.first_strict, "firstStrict": blocker == "panel_path" && x.first_strict,
+                "reason": x.reason, "family": x.family, "slot": x.slot, "parameter": x.parameter,
+                "partialBound": x.partial_bound, "partialRejection": x.partial_rejection,
+            })
+        })
+        .collect();
+    let controls: Vec<_> = items
+        .iter()
+        .filter_map(|i| {
+            if i.hidden || !matches!(i.role, Role::Editable { .. } | Role::Unknown) {
+                return None;
+            }
+            let placed = template.controls.iter().position(|c| c.id == i.id);
+            let kind = match &i.role {
+                Role::Editable { default, .. } => match default {
+                    DefaultValue::Text(_) => "text",
+                    DefaultValue::Rgba(_) => "color",
+                    DefaultValue::Slider { .. } => "slider",
+                    DefaultValue::Checkbox(_) => "checkbox",
+                    DefaultValue::Pair(_) => "pair",
+                    _ => "other",
+                },
+                _ => "unknown",
+            };
+            let recovery = match placed {
+                None => "unplaced",
+                Some(_) if bound_point == Some(i.id.as_str()) => "publishedPointApproximateGroup",
+                Some(_) if estimated.contains(&i.source_index) => "estimatedControl",
+                Some(_) => "placed",
+            };
+            Some(json!({"sourceIndex":i.source_index,"kind":kind,"placementIndex":placed,"recovery":recovery}))
+        })
+        .collect();
+    json!({"schema":1, "legacy":issues.iter().any(|s|s=="LegacyVersion"), "strictBlocker":blocker,
+           "unknownControls":report.unknown_controls, "omittedIssues":report.omitted, "panelChecked":paths.is_some(),
+           "panelPaths":path_rows,"controls":controls})
 }
 
 pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)> {
@@ -367,6 +430,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     // the library after its published identity also binds to the timeline.
     let published = if legacy && point.is_none() && recovered.is_some() { craft_mogrt::composition::published_point(&report) } else { None };
     let mut bound_point = None;
+    let mut estimated = Vec::new();
     let (template, warnings) = if let Some(v) = live {
         issues.push(if premiere { "PremiereRender" } else { "AfterEffectsRender" }.into());
         (v.template, v.warnings)
@@ -403,7 +467,8 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
                 text_projection = json!(projection);
             }
         }
-        if mapping::estimated_controls(source, &mut recovered.template) {
+        estimated = mapping::estimated_controls(source, &mut recovered.template);
+        if !estimated.is_empty() {
             issues.push("EstimatedControlBindings".into());
             recovered
                 .warnings
@@ -427,6 +492,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         (GraphicsTemplate { id, name: source.name.clone(), canvas, duration: duration.unwrap_or(Tick::ZERO), ..Default::default() }, vec![warning.into()])
     };
     handoff.finish(&mut native_projection, &template);
+    let binding_diagnostics = binding_diagnostics(&report, &template, &issues, bound_point.map(|(id, _)| id), &estimated);
     let (items, controls) = published_items(source, bound_point);
     let embedded_fonts: Vec<_> = filmcraft_render::graphic_clip::referenced_faces(source).map(|font| font.postscript_name.clone()).collect();
     let mut warnings = warnings;
@@ -437,6 +503,7 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         warnings.push("Some font files were rejected. Text may use a substitute.".into());
     }
     let package = Package {
+        binding_diagnostics,
         native_projection,
         text_projection,
         panel_bindings,

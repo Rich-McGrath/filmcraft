@@ -1535,13 +1535,14 @@ pub(super) fn case_controls(source: &Template, graphic: &mut NativeGraphic, proj
 // Editor-only recovery for published controls on partial native graphics.
 // Keep this separate from verified paths in the reader. Require the public
 // type, unambiguous label and a compatible recovered feature.
-pub(super) fn estimated_controls(source: &Template, template: &mut GraphicsTemplate) -> bool {
+// Record accepted source ordinals, including switches rebound in place.
+pub(super) fn estimated_controls(source: &Template, template: &mut GraphicsTemplate) -> Vec<u32> {
     let mut t = template.clone();
-    let Some(primary) = t.layers.iter().position(|l| l.effect == graphic::TEXT_LAYER) else { return false };
+    let Some(primary) = t.layers.iter().position(|l| l.effect == graphic::TEXT_LAYER) else { return Vec::new() };
     let artwork = t.layers.iter().any(|l| l.effect == graphic::SHAPE_LAYER);
     let grouped = t.layers.iter().any(|l| l.params.contains_key("fc_text_group_position"));
     let pass = t.layers.iter().filter(|l| l.params.contains_key("fc_fill_link") && l.effect == graphic::TEXT_LAYER).count() >= 3;
-    let mut changed = false;
+    let mut changed = Vec::new();
     let mut last_text = None;
     for item in source.items.iter().filter(|i| !i.hidden) {
         let Role::Editable { default, .. } = &item.role else { continue };
@@ -1565,7 +1566,7 @@ pub(super) fn estimated_controls(source: &Template, template: &mut GraphicsTempl
                 set(&mut t.layers[i], "caps", V::Choice(u32::from(*on)));
                 set(&mut t.layers[i], "fc_case_switch", V::Bool(true));
             }
-            changed = true;
+            changed.push(item.source_index);
             continue;
         }
         if source.items.iter().filter(|i| !i.hidden && i.label.trim().eq_ignore_ascii_case(&label)).count() != 1 {
@@ -1603,13 +1604,13 @@ pub(super) fn estimated_controls(source: &Template, template: &mut GraphicsTempl
         set(layer, &format!("{key}_base"), value.clone());
         set(layer, key, value);
         t.controls.push(TemplateControl { id: item.id.clone(), name: item.label.clone(), kind, layer: layer_uid(layer), param: key.into(), min, max });
-        changed = true;
+        changed.push(item.source_index);
     }
-    if !changed || t.validate().is_err() {
-        return false;
+    if changed.is_empty() || t.validate().is_err() {
+        return Vec::new();
     }
     *template = t;
-    true
+    changed
 }
 
 fn bind_opacity_switches(template: &mut GraphicsTemplate, source: &Template) -> Option<bool> {
