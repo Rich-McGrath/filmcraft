@@ -29,7 +29,18 @@ impl FilmcraftApp {
             && let Some(previous) = self.program_shown
             && previous.frame == current
             && previous.revision == self.session.render_revision()
-            && self.gpu.as_mut().is_some_and(|g| g.stack.recover(previous, due - current - 1, rate.as_f64()))
+            && self.gpu.as_mut().is_some_and(|g| {
+                let lag = due - current - 1;
+                let silent_hd = lag > 0
+                    && self
+                        .session
+                        .active_sequence()
+                        .is_some_and(|q| (q.settings.width, q.settings.height) == (1920, 1080) && q.audio_tracks.iter().all(|track| track.items.is_empty()))
+                    && matches!(previous.target, crate::frames::Target::SequencePlan(id, _) if Some(id) == self.session.state.active_sequence)
+                    && !g.broken.load(std::sync::atomic::Ordering::Relaxed)
+                    && g.stack.resident(previous, self.session.document_epoch);
+                g.stack.recover(previous, lag, rate.as_f64(), silent_hd)
+            })
         {
             return rate.tick_of(current + 1).min(t);
         }
@@ -57,8 +68,10 @@ impl FilmcraftApp {
                 return self.session.playhead();
             }
             let next = crate::frames::FrameKey { frame: current + 1, ..previous };
-            let resident = !self.playback.audio_clock
-                && (q.settings.width, q.settings.height) == (1920, 1080)
+            // A device can clock an empty mix. Its clock still determines
+            // what is due, but the monitor needs no worker plan to show
+            // a texture owned by the active silent sequence's HD stack.
+            let resident = (q.settings.width, q.settings.height) == (1920, 1080)
                 && matches!(next.target, crate::frames::Target::SequencePlan(id, _) if Some(id) == self.session.state.active_sequence)
                 && self
                     .gpu

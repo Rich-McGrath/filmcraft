@@ -1243,7 +1243,7 @@ fn nested_rotation_follows_the_parent_arc_and_keeps_edit_offset() {
     }
     set(&mut layer, "rotation", ParamValue::Float(90.));
     let spec = eval_layer(&layer, Tick(10), (100, 100)).unwrap();
-    let read = |layer: &EffectInstance| spatial::Space::read(layer, Tick(10), &spec, 1, (100, 100), &Affine::IDENTITY);
+    let read = |layer: &EffectInstance| spatial::Space::read(layer, Tick(10), &spec, 1, (100, 100), |_| Affine::IDENTITY);
     let transform = read(&layer).unwrap().transform(&spec);
     assert!((transform.apply(Vec2::new(0., 0.)) - Vec2::new(55., 80.)).length() < 1e-6);
     set(&mut layer, "fc_nested_motion_0", ParamValue::Text("[[0,[0,0,0,0,100,100,0]],[0,[0,0,0,0,100,100,0]]]".into()));

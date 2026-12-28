@@ -389,6 +389,8 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
     let legacy = report.issues.iter().any(|i| i.code == craft_mogrt::IssueCode::LegacyVersion);
     let mut native_projection = Value::Null;
     let mut handoff = mapping::Handoff::default();
+    let mut motion = mapping::motion::Plan::default();
+    let mut switches = (Vec::new(), Value::Null);
     let recovered = if (source.kind == Kind::AfterEffects || (source.kind == Kind::Premiere && legacy)) && mapped.is_none() && live.is_none() {
         duration.and_then(|d| {
             if source.kind == Kind::AfterEffects {
@@ -400,6 +402,9 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
                     }
                     native_projection = mapping::projection_summary(&comp);
                     handoff.begin(&comp);
+                    if legacy {
+                        motion = mapping::motion::Plan::new(&report, &comp);
+                    }
                     let result = mapping::partial_with_trace(source, comp, craft_mogrt::composition::text_styles(&report), &id, d, canvas, &mut handoff)?;
                     if !legacy && !result.0.template.layers.iter().any(|l| l.params.contains_key("fc_path_stops") && !l.params.contains_key("fc_path_preview"))
                     {
@@ -440,6 +445,10 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         {
             issues.push("ApproximateGroupPosition".into());
             recovered.warnings.push("The saved position control moves the recovered text as a group. Its original layer binding is unverified.".into());
+        } else if legacy && motion.bind(source, &mut recovered, published, &handoff) {
+            bound_point = published;
+            issues.push("NativePublishedPoint".into());
+            issues.push("NativeTransformBindings".into());
         } else if legacy && let Some(relative) = mapping::bind_title_position(source, &mut recovered, published) {
             if relative {
                 issues.push("RelativeTitleOffset".into());
@@ -467,6 +476,9 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
                 text_projection = json!(projection);
             }
         }
+        if legacy {
+            switches = motion.bind_switches(source, &mut recovered.template, &handoff);
+        }
         estimated = mapping::estimated_controls(source, &mut recovered.template);
         if !estimated.is_empty() {
             issues.push("EstimatedControlBindings".into());
@@ -492,7 +504,10 @@ pub(super) fn load(s: &Session, path: &str) -> Result<(LibraryEntry, Arc<[u8]>)>
         (GraphicsTemplate { id, name: source.name.clone(), canvas, duration: duration.unwrap_or(Tick::ZERO), ..Default::default() }, vec![warning.into()])
     };
     handoff.finish(&mut native_projection, &template);
-    let binding_diagnostics = binding_diagnostics(&report, &template, &issues, bound_point.map(|(id, _)| id), &estimated);
+    let mut binding_diagnostics = binding_diagnostics(&report, &template, &issues, bound_point.map(|(id, _)| id), &estimated);
+    if !binding_diagnostics.is_null() {
+        motion.annotate(&mut binding_diagnostics, switches);
+    }
     let (items, controls) = published_items(source, bound_point);
     let embedded_fonts: Vec<_> = filmcraft_render::graphic_clip::referenced_faces(source).map(|font| font.postscript_name.clone()).collect();
     let mut warnings = warnings;

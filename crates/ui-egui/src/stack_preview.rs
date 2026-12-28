@@ -43,8 +43,8 @@ pub(crate) struct Stack {
     repaint: Option<Instant>,
     // A ready, ordered HD plan left in the cache when a batch yielded.
     waiting_since: Option<Instant>,
-    // Only set after registering this stack's own immutable first picture.
-    pub(crate) bound_preroll: Option<FrameKey>,
+    // Only set after registering this stack's own immutable HD picture.
+    pub(crate) bound_hd: Option<FrameKey>,
     slow: Option<Instant>,
     failed: bool,
     progress: Option<Instant>,
@@ -55,6 +55,23 @@ pub(crate) struct Stack {
 fn fits(frames: i64, width: u32, height: u32, mib: u64) -> bool {
     let bytes = u64::from(width) * u64::from(height);
     frames > 0 && bytes > 0 && bytes.saturating_mul(4).saturating_mul(frames as u64) <= mib.min(7680) * 1024 * 1024
+}
+
+fn recovery_allowed(since: &mut Option<Instant>, lag: i64, fps: f64, disk: bool, silent_hd: bool, now: Instant) -> bool {
+    // A complete silent HD stack can drain a short scheduling hiccup on
+    // subsequent repaints. Keep the tighter limits for audio and disk I/O.
+    let limit = if disk {
+        0.17
+    } else if silent_hd {
+        0.4
+    } else {
+        0.1
+    };
+    if lag < 1 || lag > (fps * limit).floor() as i64 {
+        *since = None;
+        return false;
+    }
+    within_recovery(since, lag, fps, now)
 }
 
 fn within_recovery(since: &mut Option<Instant>, lag: i64, fps: f64, now: Instant) -> bool {
@@ -318,24 +335,18 @@ impl Stack {
 
     // Catch up only with committed pictures. Give a brief stall a bounded
     // recovery window, without shifting the clock or queuing work indefinitely.
-    pub(crate) fn recover(&mut self, key: FrameKey, lag: i64, fps: f64) -> bool {
+    pub(crate) fn recover(&mut self, key: FrameKey, lag: i64, fps: f64, silent_hd: bool) -> bool {
         self.catching_up = false;
-        if lag < 1 || !self.ready(key) {
+        if lag < 1 || !self.ready(key) || !self.ready(FrameKey { frame: key.frame + 1, ..key }) {
             self.recovering = None;
             return false;
         }
-        let limit = if self.on_disk() { 0.17 } else { 0.1 };
-        if lag > (fps * limit).floor() as i64 || !self.ready(FrameKey { frame: key.frame + 1, ..key }) {
-            self.recovering = None;
+        let disk = self.on_disk();
+        if !recovery_allowed(&mut self.recovering, lag, fps, disk, silent_hd, Instant::now()) {
             return false;
         }
-        if self.on_disk() {
-            if !within_recovery(&mut self.recovering, lag, fps, Instant::now()) {
-                return false;
-            }
-            self.catching_up = true;
-            self.max_lag = self.max_lag.max(lag);
-        }
+        self.catching_up = disk;
+        self.max_lag = self.max_lag.max(lag);
         true
     }
     fn request_plan(&mut self, preroll: bool, first: i64, frame: i64, check: impl FnOnce() -> bool) -> bool {
@@ -452,7 +463,7 @@ impl FilmcraftApp {
             if !self.playback.playing {
                 c.preparing = false;
                 c.waiting_since = None;
-                c.bound_preroll = None;
+                c.bound_hd = None;
                 c.recovering = None;
                 c.catching_up = false;
             }
@@ -723,7 +734,7 @@ impl FilmcraftApp {
         let view = &view?;
         // A paused monitor can have the same key but point at the mutable
         // compositor output. Only reuse our own already bound HD copy.
-        if hd_preroll && c.bound_preroll == Some(key) && gpu.last_key == Some(key) && gpu.texture.is_some() {
+        if hd && c.bound_hd == Some(key) && gpu.last_key == Some(key) && gpu.texture.is_some() {
             return gpu.texture;
         }
         let mut renderer = gpu.render_state.renderer.write();
@@ -738,7 +749,7 @@ impl FilmcraftApp {
         gpu.texture = Some(id);
         gpu.size = (w, h);
         gpu.last_key = Some(key);
-        c.bound_preroll = hd_preroll.then_some(key);
+        c.bound_hd = hd.then_some(key);
         Some(id)
     }
 }
@@ -804,6 +815,28 @@ mod tests {
         assert!(!holds.held(13, || false));
     }
 
+    #[test]
+    fn silent_hd_backlog_drains_in_order_without_moving_the_clock() {
+        let now = Instant::now();
+        let mut since = None;
+        let mut shown = 130;
+        // A delayed refresh, followed by display refreshes at twice the
+        // sequence rate. The due frame is always computed independently.
+        for repaint in 0..18 {
+            let due = 140 + repaint / 2;
+            let lag = due - shown - 1;
+            let at = now + Duration::from_secs_f64(repaint as f64 / 60.);
+            let first = if recovery_allowed(&mut since, lag, 30., false, true, at) { shown + 1 } else { due };
+            assert_eq!(first, shown + 1);
+            shown = first;
+        }
+        assert!(since.is_none());
+        assert!(!recovery_allowed(&mut since, 9, 30., false, false, now));
+        assert!(!recovery_allowed(&mut since, 9, 30., true, false, now));
+        assert!(!recovery_allowed(&mut since, 30, 30., false, true, now));
+        assert!(recovery_allowed(&mut since, 9, 30., false, true, now));
+        assert!(!recovery_allowed(&mut since, 9, 30., false, true, now + Duration::from_millis(300)));
+    }
     #[test]
     fn returning_to_normal_lag_resets_the_extended_window() {
         let now = Instant::now();

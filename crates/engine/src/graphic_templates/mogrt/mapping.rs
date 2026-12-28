@@ -1,8 +1,12 @@
 //! Convert fully resolved AEP layers to editable project graphics. No sidecars.
 mod corners;
+mod drivers;
 mod handoff;
 pub(super) use handoff::Handoff;
 mod nested;
+mod switch_bindings;
+pub(super) use switch_bindings::bind_switches;
+pub(super) mod motion;
 mod spaces;
 #[cfg(test)]
 mod tests;

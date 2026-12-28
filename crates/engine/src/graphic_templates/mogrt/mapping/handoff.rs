@@ -63,6 +63,10 @@ impl Handoff {
         self.accepted = true
     }
 
+    pub(super) fn destination(&self, ordinal: usize) -> Option<u64> {
+        self.accepted.then(|| self.rows.get(ordinal)?.target.ok()).flatten()
+    }
+
     // Verified text identities replace temporary UIDs after layer ordering.
     // Follow exactly the same validated rekeying as the control bindings.
     pub(in crate::graphic_templates::mogrt) fn remap(&mut self, ids: &HashMap<u64, u64>) {

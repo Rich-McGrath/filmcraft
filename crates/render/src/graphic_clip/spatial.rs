@@ -39,7 +39,7 @@ fn motion(json: &str) -> Option<Arc<Motion>> {
     Some(result)
 }
 
-fn sample(json: &str, t: Tick) -> Option<Affine> {
+pub(super) fn sample(json: &str, t: Tick) -> Option<Affine> {
     let curve = motion(json)?;
     let i = curve.partition_point(|k| k.0 <= t.0);
     let (a, mut data) = curve[i.saturating_sub(1)];
@@ -92,7 +92,7 @@ fn box_filter(e: &EffectInstance, t: Tick, i: usize, m: Affine) -> Option<nested
 }
 
 impl Space {
-    pub(super) fn read(e: &EffectInstance, t: Tick, spec: &LayerSpec, depth: usize, canvas: (u32, u32), view: &Affine) -> Option<Self> {
+    pub(super) fn read(e: &EffectInstance, t: Tick, spec: &LayerSpec, depth: usize, canvas: (u32, u32), view: impl Fn(usize) -> Affine) -> Option<Self> {
         if !(1..=8).contains(&depth) {
             return None;
         }
@@ -116,7 +116,11 @@ impl Space {
                 return None;
             }
             let mask_key = format!("fc_nested_mask_{i}");
-            let matrix = view.then_apply(&fit).then_apply(&parent);
+            if !e.params.contains_key(&mask_key) && !e.params.contains_key(&format!("fc_box_radius_{i}")) {
+                clips.push(None);
+                continue;
+            }
+            let matrix = view(i).then_apply(&fit).then_apply(&parent);
             let blur = box_filter(e, t, i, matrix);
             let clip = if e.params.contains_key(&mask_key) || blur.is_some() {
                 if !bounded(&matrix) {
