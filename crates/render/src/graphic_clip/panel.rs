@@ -1764,7 +1764,6 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
     // The reverse view brings the near bank in from the left as the
     // plate opens. Pan all faces together to preserve their shared seams.
     let pan = reverse_entry(height, clock, duration);
-    let join = 1. - reverse_approach(1., clock, duration);
     if alternate {
         let approach = reverse_approach(height, clock, duration);
         // The far bank can also contain an assembled extrusion. Its
@@ -1775,19 +1774,20 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
         // extension. Its horizontal motion already comes from the layers.
         let far: Vec<_> =
             parts.iter().copied().filter(|&(id, [l, t, r, b])| !aligned.contains(&id) && f64::from(l + r - t - b) * 0.5 >= 0.37 * height).collect();
-        // Blend from the independent entry paths to the assembled
-        // extrusion as the vertical approach completes. Use its own
-        // easing for both the shared inset and the retiring extension.
+        // The far extrusion casts the moving shadow on the wall. Keep
+        // its independent entry paths until the key reaches the trim,
+        // then ease the shared inset in with the projected shadow.
+        let join = shadow_phase(clock, duration);
         let assembled = align_connected(&far, specs, true, height, clock, join);
         for (id, bounds) in parts {
-            // Translate connected surfaces together, including clipped
-            // sides whose projected aspect differs from the square cap.
             // Full-canvas paint and the radial backing remain stationary.
             let [l, t, r, b] = bounds.map(f64::from);
             let linked = if assembled.contains(&id) { join } else { 0. };
             if approach > 0. && specs[id].appearance.gradient.as_ref().is_none_or(|g| g.radial.is_none()) {
                 let follows = aligned.contains(&id) || ((0.03..2.5).contains(&((r - l) / height)) && b > t && ((r - l) - (b - t)).abs() < 0.25 * height);
-                specs[id].transform.position.y -= approach * if follows { 1. } else { linked };
+                if follows {
+                    specs[id].transform.position.y -= approach;
+                }
             }
             if aligned.contains(&id) {
                 specs[id].transform.position.x -= pan;
@@ -1821,6 +1821,7 @@ fn place_rails(specs: &mut [LayerSpec], parts: Vec<(usize, [f32; 4])>, canvas: (
             .copied()
             .filter(|&(_, [l, t, r, b])| l >= canvas.0 as f32 * 0.5 && f64::from(l + r - t - b) * 0.5 > f64::from(canvas.0) * 0.5 + 0.34 * height)
             .collect();
+        let join = 1. - reverse_approach(1., clock, duration);
         let assembled = align_connected(&far, specs, false, height, clock, join);
         for (id, bounds) in parts {
             if !aligned.contains(&id) {
@@ -1866,9 +1867,10 @@ fn far_reverse_bank_shares_the_inset_without_the_near_banks_pan() {
     let entering = project(10., 4);
     assert_eq!(entering[0].transform.position, project(10., 2)[0].transform.position);
     assert_eq!(entering[0].transform.position.x, original.x);
-    let middle = project(12.5, 4);
-    assert!(middle[..3].iter().all(|v| v.transform.position.x == (original.x + settled[0].transform.position.x) * 0.5));
-    assert_eq!(project(15., 4)[0].transform.position, settled[0].transform.position);
+    assert_eq!(project(20., 4)[0].transform.position, project(20., 2)[0].transform.position);
+    let middle = project(22.5, 4);
+    assert!(middle[..3].iter().all(|v| (v.transform.position.x - (original.x + settled[0].transform.position.x) * 0.5).abs() < 1e-8));
+    assert_eq!(project(25., 4)[0].transform.position, settled[0].transform.position);
     assert!(entering[0].transform.position.y < settled[0].transform.position.y);
     // One side alone must preserve the isolated beam's extension. The
     // cap falls inside the outer diagonal, so its own Y motion is nonzero.
