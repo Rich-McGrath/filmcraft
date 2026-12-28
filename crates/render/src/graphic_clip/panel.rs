@@ -122,7 +122,7 @@ impl Panel {
     // Only extend small square faces in the upper foreground. Larger
     // blocks already carry their own perspective geometry.
     pub(super) fn rail(e: &EffectInstance, t: Tick, s: &LayerSpec, masks: &[native_mask::Sample], w: usize, h: usize, openness: u8) -> Option<Self> {
-        if !active(e, t) || source_faces(e, t) || !matches!(s.content, LayerContent::Shape(_)) || h == 0 {
+        if !active(e, t) || source_faces(e, t) || super::motion_group(e) || !matches!(s.content, LayerContent::Shape(_)) || h == 0 {
             return None;
         }
         let [x, y, r, b] = outline(s, &xform(&layer_matrix(s)), masks);
@@ -1674,7 +1674,22 @@ fn needs_projection(e: &EffectInstance, s: &mut LayerSpec, t: Tick) -> bool {
         s.enabled = source_faces(e, t);
         return false;
     }
-    true
+    // Bounds-based plate or rail placement would add a second motion
+    // to an already positioned nested shape. Keep the individual paint
+    // and color controls, and leave unrelated preview geometry alone.
+    !super::motion_group(e) || !matches!(s.content, LayerContent::Shape(_)) || e.params.contains_key("fc_badge_face") || e.params.contains_key("fc_badge_end")
+}
+
+#[test]
+fn nested_motion_never_acquires_an_estimated_rail_at_a_matching_position() {
+    use filmcraft_project::Param;
+    let mut layer = filmcraft_project::graphic::new_shape_layer(0, filmcraft_geom::Vec2::new(40., 40.), filmcraft_geom::Vec2::new(10., 10.), Vec::new());
+    layer.params.insert("fc_panel_preview".into(), Param::new(V::Bool(true)));
+    let mut spec = super::eval_layer(&layer, Tick::ZERO, (100, 100)).unwrap();
+    assert!(Panel::rail(&layer, Tick::ZERO, &spec, &[], 100, 100, 255).is_some());
+    layer.params.insert("fc_motion_group".into(), Param::new(V::Bool(true)));
+    assert!(!needs_projection(&layer, &mut spec, Tick::ZERO));
+    assert!(spec.enabled && Panel::rail(&layer, Tick::ZERO, &spec, &[], 100, 100, 255).is_none());
 }
 
 #[test]

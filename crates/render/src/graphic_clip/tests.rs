@@ -92,6 +92,38 @@ fn estimated_panel_can_return_to_isolated_compositing_without_losing_edits() {
     }
 }
 
+#[test]
+fn motion_siblings_fade_as_one_group_while_unrelated_preview_stays_pass_through() {
+    use filmcraft_project::Param;
+    let canvas = (160, 80);
+    let layer = |x, path: &str, bound| {
+        let mut leaf = new_shape_layer(0, Vec2::new(x, 40.), Vec2::new(30., 30.), vec![]);
+        leaf.params.insert("fc_nested_path".into(), Param::new(ParamValue::Text(path.into())));
+        for name in ["fc_nested_0", "fc_nested_1"] {
+            leaf.params.insert(name.into(), Param::new(ParamValue::Float(50.)));
+        }
+        set(&mut leaf, "opacity", ParamValue::Float(80.));
+        leaf.params.insert("fc_panel_preview".into(), Param::new(ParamValue::Bool(true)));
+        if bound {
+            leaf.params.insert("fc_motion_group".into(), Param::new(ParamValue::Bool(true)));
+        }
+        leaf
+    };
+    let mut lower = layer(40., "1/2", true);
+    let mut upper = lower.clone();
+    set(&mut lower, "fill_color", ParamValue::Color([1., 0., 0., 1.]));
+    set(&mut upper, "fill_color", ParamValue::Color([0., 1., 0., 1.]));
+    let preview = layer(120., "3/2", false);
+    let effects = [lower, upper, preview.clone(), preview];
+    let mut image = Image::new(160, 80);
+    render_graphic_layers(&effects, Tick::ZERO, canvas, &Affine::IDENTITY, &mut image);
+    // Uncovered part of the lower red sibling contributes 0.8 × 0.2 × 0.25.
+    for (value, expected) in image.get(40, 40).into_iter().zip([0.04, 0.2, 0., 0.24]) {
+        assert!((value - expected).abs() < 1e-5);
+    }
+    assert!((image.get(120, 40)[3] - 0.36).abs() < 1e-5);
+}
+
 fn ink_box(img: &Image) -> Option<[usize; 4]> {
     let mut b: Option<[usize; 4]> = None;
     for y in 0..img.h {

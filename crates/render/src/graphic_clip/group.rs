@@ -618,6 +618,12 @@ fn ratio(layer: &EffectInstance, key: &str, base: &str, t: Tick) -> Option<f64> 
 }
 
 pub(super) fn animation_time(effects: &[EffectInstance], t: Tick) -> Tick {
+    if let Some(owner) = effects.iter().find(|e| e.params.contains_key("fc_output_frame_ticks"))
+        && let Some(source) = owner.params.get("fc_source_frame_ticks").and_then(|v| v.value.as_f64())
+        && let Some(output) = owner.params.get("fc_output_frame_ticks").and_then(|v| v.value.as_f64())
+    {
+        return picture_time(t, source, output);
+    }
     if let Some(owner) = effects.iter().find(|e| e.params.contains_key("fc_animation_rate"))
         && let Some(rate) = ratio(owner, "fc_animation_rate", "fc_animation_rate_base", t)
         && let Some(end) = owner.params.get("fc_clock_end").and_then(|p| p.value.as_f64())
@@ -625,6 +631,33 @@ pub(super) fn animation_time(effects: &[EffectInstance], t: Tick) -> Tick {
         return edge_clock(t, rate, end);
     }
     t
+}
+
+// Use the source picture covering most of the output interval. If the
+// source changes at its exact midpoint, keep the earlier picture. This
+// only samples the graphic, never the monitor clock or playhead.
+fn picture_time(t: Tick, source: f64, output: f64) -> Tick {
+    let second = filmcraft_time::TICKS_PER_SECOND as f64;
+    if t.0 <= 0 || output >= source || ![source, output].iter().all(|v| v.fract() == 0. && (second / 240.0..=second).contains(v)) {
+        return t;
+    }
+    let source = source as i128;
+    let center = i128::from(t.0) + (output as i128 - 1) / 2;
+    Tick(i64::try_from(center / source * source).unwrap_or(t.0))
+}
+
+#[test]
+fn sample_slow_pictures_without_advancing_the_source_at_midpoint_ties() {
+    let second = filmcraft_time::TICKS_PER_SECOND;
+    let src = second / 24;
+    let dst = second / 30;
+    let get = |n| picture_time(Tick(n * dst), src as f64, dst as f64).0 / src;
+    assert_eq!((0..10i64).map(get).collect::<Vec<_>>(), [0, 1, 1, 2, 3, 4, 5, 5, 6, 7]);
+    assert_eq!(get(239), 191);
+    for malformed in [0., f64::INFINITY, f64::NAN, 0.5, src as f64] {
+        assert_eq!(picture_time(Tick(77), src as f64, malformed), Tick(77));
+    }
+    assert_eq!(picture_time(Tick(77), dst as f64, src as f64), Tick(77));
 }
 
 // Change the entrance and exit rate symmetrically. Preserve the original
