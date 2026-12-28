@@ -901,6 +901,32 @@ fn native_mask_edge_width_scales_with_layer_axes_and_rejects_invalid_radii() {
 }
 
 #[test]
+fn transfer_segments_preserve_endpoint_and_interpolation_bits() {
+    let table = Transfer::shared();
+    let check = |curve: &TransferCurve, f: fn(f32) -> f32| {
+        let samples: Vec<_> = (0..=TRANSFER_STEPS).map(|i| f(i as f32 / TRANSFER_STEPS as f32)).collect();
+        let verify = |x: f32| {
+            let u = x * TRANSFER_STEPS as f32;
+            let i = (u as usize).min(TRANSFER_STEPS - 1);
+            let expected = samples[i] + (samples[i + 1] - samples[i]) * (u - i as f32);
+            assert_eq!(Transfer::sample(curve, x).to_bits(), expected.to_bits(), "at {x}");
+        };
+        for i in 0..=TRANSFER_STEPS {
+            let edge = i as f32 / TRANSFER_STEPS as f32;
+            for x in [edge.next_down(), edge, edge.next_up(), edge + 0.375 / TRANSFER_STEPS as f32] {
+                verify(x);
+            }
+        }
+        for x in [-128., -0., 1.5, 32., 65536., f32::NEG_INFINITY, f32::INFINITY] {
+            verify(x);
+        }
+        assert!(Transfer::sample(curve, f32::NAN).is_nan());
+    };
+    check(&table.encode, filmcraft_color::linear_to_srgb);
+    check(&table.decode, filmcraft_color::srgb_to_linear);
+}
+
+#[test]
 fn multiply_transfer_matches_reference_on_dark_and_translucent_values() {
     let table = super::Transfer::shared();
     for i in 0..4096 {

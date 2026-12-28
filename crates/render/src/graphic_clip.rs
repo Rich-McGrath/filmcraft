@@ -313,24 +313,39 @@ fn invert_xform(m: &Xform) -> Option<Xform> {
 
 // Repeated transfer functions dominate large animated Multiply layers.
 // Interpolate bounded SDR values and keep the reference path for HDR.
+const TRANSFER_STEPS: usize = 8192;
+type TransferCurve = [[f32; 2]; TRANSFER_STEPS];
+
 struct Transfer {
-    encode: Vec<f32>,
-    decode: Vec<f32>,
+    encode: Box<TransferCurve>,
+    decode: Box<TransferCurve>,
 }
 impl Transfer {
-    const N: usize = 8192;
     fn shared() -> &'static Self {
         static TABLE: OnceLock<Transfer> = OnceLock::new();
         TABLE.get_or_init(|| {
-            let samples = |f: fn(f32) -> f32| (0..=Self::N).map(|i| f(i as f32 / Self::N as f32)).collect();
+            // Each RGB blend samples these curves up to nine times. Store
+            // the original f32 difference once alongside its left endpoint.
+            let samples = |f: fn(f32) -> f32| -> Box<TransferCurve> {
+                let mut left = f(0.);
+                Box::new(std::array::from_fn(|i| {
+                    let right = f((i + 1) as f32 / TRANSFER_STEPS as f32);
+                    let segment = [left, right - left];
+                    left = right;
+                    segment
+                }))
+            };
             Self { encode: samples(filmcraft_color::linear_to_srgb), decode: samples(filmcraft_color::srgb_to_linear) }
         })
     }
     #[inline]
-    fn sample(table: &[f32], x: f32) -> f32 {
-        let u = x * Self::N as f32;
-        let i = (u as usize).min(Self::N - 1);
-        table[i] + (table[i + 1] - table[i]) * (u - i as f32)
+    fn sample(table: &TransferCurve, x: f32) -> f32 {
+        // A saturating 16-bit conversion covers every segment. Limit the
+        // index only, retaining the original fraction at both endpoints.
+        let u = x * TRANSFER_STEPS as f32;
+        let i = (u as u16).min((TRANSFER_STEPS - 1) as u16);
+        let [left, delta] = table[usize::from(i)];
+        left + delta * (u - f32::from(i))
     }
     // AE's default SDR composition mixes opacity after encoding straight
     // colors. Preserve linear, premultiplied buffers beyond this operation.
@@ -586,9 +601,11 @@ fn color_groups(color: [f32; 4], overrides: &[Option<[f32; 4]>], used: &[bool], 
 // fully covered pixels, empty pixels and paint opacity unchanged.
 fn fitted_coverage(mask: &mut Mask) {
     for c in &mut mask.a {
-        // Ease the outer and inner shoulders of the edge without
-        // spreading ink into adjacent pixels or moving the midpoint.
-        let weight = 0.05 + 0.4 * (1. - 2. * *c);
+        // Taper the correction in partially filled samples. Near the
+        // middle of the edge both paint and transparency are visible.
+        // Retain the endpoint slopes and the midpoint optical bias.
+        let phase = 1. - 2. * *c;
+        let weight = 0.05 + 0.4 * phase * (1. - 2. * *c * (1. - *c));
         *c += weight * *c * (1. - *c);
     }
 }
@@ -1025,23 +1042,26 @@ fn raster_masked(
     let window = (x0, y0, w, h);
     stage_d::record(stage_d::Field::Area, (w * h) as u64);
     let clip = if masks.is_empty() || grid_pass.is_some() { None } else { Some(mask_reuse::compute(masks, mask_matrix, window)?) };
-    let coverage_time = stage_d::timer(stage_d::Field::Coverage);
     if let Some((grid, color)) = grid_pass {
-        // Large clipped grids often span the entire monitor. Share identical
-        // coverage rows, retaining normal path rasterization for tilted art.
-        let rows = filmcraft_text::raster::RectangleRows::new(shape.as_ref()?, w, h, -(x0 as f32), -(y0 as f32));
-        let plane = rows.is_none().then(|| layer_cover(None, shape.as_ref(), m, (x0, y0), (w, h)));
+        let alpha = mask_reuse::grid(masks, mask_matrix, window)?;
+        let coverage_time = stage_d::timer(stage_d::Field::Coverage);
+        // The clip and the carrier shape are independent. Reuse only
+        // the geometry, still sampling each grid's own lines and ink.
+        let path = shape.as_ref()?;
+        let rows = filmcraft_text::raster::RectangleRows::new(path, w, h, -(x0 as f32), -(y0 as f32));
+        let plane = rows.is_none().then(|| mask_reuse::carrier(path, window));
+        let plane = plane.as_deref();
         let cover = |y| match &rows {
             Some(rows) => rows.row(y),
-            None => &plane.as_ref().unwrap().a[y * w..(y + 1) * w],
+            None => &plane.unwrap().a[y * w..(y + 1) * w],
         };
         drop(coverage_time);
-        let alpha = mask_reuse::grid(masks, mask_matrix, window)?;
         let _grid = stage_d::timer(stage_d::Field::Grid);
         let sample = grid_sampler(grid, invert_xform(m)?, lb, (x0, y0), (w, h));
         let px = paint_grid(cover, &alpha, color, layer_opacity, sample);
         return Some(LayerRaster { encoded_over: false, blend: Blend::Normal, x: x0, y: y0, img: Image { w, h, px } });
     }
+    let coverage_time = stage_d::timer(stage_d::Field::Coverage);
     let mut under = None;
     // Fitted animated rows use their outline centers for reflow. The
     // ordinary glyph cache snaps baselines to whole pixels, which loses
@@ -1240,18 +1260,71 @@ fn filter_displaced_plane<const N: usize>(values: &mut [f32], w: usize, h: usize
     }
 }
 
-// A displaced pass is an emissive edge behind the primary ink. Weight
-// emission by local coverage, independently of the clip opacity, so
-// partially covered edge pixels do not carry full chroma into the halo.
+// Horizontal displacement exposes a separate outline on a vertical edge.
+// At flat horizontal edges the copies coincide. Divide the coverage of
+// one rim between the two copies there: (1 - shared)^2 = 1 - coverage.
+// Blend towards a softened outside edge as the horizontal gradient rises.
+fn fringe_coverage_ratio(coverage: f32, left: f32, right: f32) -> f32 {
+    let shared = 1. / (1. + (1. - coverage).sqrt());
+    let exposed = 1. + (1. - coverage) * (1. - 2. * coverage);
+    shared + (exposed - shared) * fringe_gradient(left, right)
+}
+
+// The footprint belongs to the outline, before it is apportioned
+// between passes. An exposed rim already has that footprint. On a
+// horizontal stroke, distribute the same area to the coincident copies
+// instead of sharpening the stroke by splitting raw coverage directly.
+fn reconstructed_fringe_ratio(coverage: f32, left: f32, right: f32) -> f32 {
+    let exposed = fringe_coverage_ratio(coverage, 0., 1.);
+    let area = (coverage * exposed).min(1.);
+    let shared = exposed * fringe_coverage_ratio(area, 0., 0.);
+    shared + (exposed - shared) * fringe_gradient(left, right)
+}
+
+fn fringe_gradient(left: f32, right: f32) -> f32 {
+    (2. * (right - left).abs()).min(1.)
+}
+
+// The outer contour is reconstructed for alpha, but the displaced paint
+// already occupies its own area. Preserve that area in display space,
+// then reassociate with the new alpha. A quintic ramp brings the signal
+// to rest with zero first and second derivatives at either edge.
+// Coincident planes still share their light as well as their coverage.
 fn attenuate_fringe(image: &mut Image, opacity: f32, geometry: Option<&Mask>) {
-    if opacity <= 0. {
+    if opacity <= 0. || image.w == 0 {
         return;
     }
-    for (i, p) in image.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let coverage = geometry.map_or_else(|| p[3] / opacity, |mask| mask.a[i]).clamp(0., 1.);
-        let gain = coverage * coverage * (3. - 2. * coverage);
-        for v in &mut p[..3] {
-            *v *= gain;
+    let w = image.w;
+    let transfer = Transfer::shared();
+    for (y, row) in image.px.as_chunks_mut::<4>().0.chunks_exact_mut(w).enumerate() {
+        let read = |i: usize, p: &[f32; 4]| geometry.map_or_else(|| p[3] / opacity, |mask| mask.a[y * w + i]).clamp(0., 1.);
+        let mut coverage = read(0, &row[0]);
+        let mut left = coverage;
+        for i in 0..w {
+            let right = row.get(i + 1).map_or(coverage, |p| read(i + 1, p));
+            let p = &mut row[i];
+            if p[3] > 0. && coverage > 0. && coverage < 1. {
+                let ratio = reconstructed_fringe_ratio(coverage, left, right);
+                let gain = coverage * coverage * (3. - 2. * coverage);
+                let exposure = fringe_gradient(left, right);
+                let rolloff = coverage * coverage * coverage * (10. + coverage * (6. * coverage - 15.));
+                let before = p[3];
+                let after = before * ratio;
+                p[3] = after;
+                for v in &mut p[..3] {
+                    let shared = *v * gain * ratio;
+                    if exposure > 0. && ratio != 1. && *v > 0. && *v <= before {
+                        let straight = (*v / before * rolloff).clamp(0., 1.);
+                        let encoded = Transfer::sample(&transfer.encode, straight);
+                        let exposed = after * Transfer::sample(&transfer.decode, (encoded / ratio).min(1.));
+                        *v = shared + exposure * (exposed - shared);
+                    } else {
+                        *v = shared;
+                    }
+                }
+            }
+            left = coverage;
+            coverage = right;
         }
     }
 }

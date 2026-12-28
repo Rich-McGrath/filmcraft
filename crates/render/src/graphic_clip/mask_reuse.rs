@@ -15,6 +15,7 @@ struct Entry {
     matrix: [u32; 6],
     window: Window,
     alpha: Rc<Mask>,
+    carrier: Option<([[u32; 2]; 4], Rc<Mask>)>,
 }
 
 // Off outside a frame. A worker may enter another frame while waiting
@@ -70,11 +71,52 @@ pub(super) fn grid(samples: &[Sample], matrix: &Xform, window: Window) -> Option
         LOCAL.with(|slot| {
             let mut slot = slot.borrow_mut();
             if !matches!(*slot, Slot::Off) {
-                *slot = Slot::Ready(Entry { samples: samples.to_vec(), window, matrix: bits, alpha: alpha.clone() });
+                *slot = Slot::Ready(Entry { samples: samples.to_vec(), window, matrix: bits, alpha: alpha.clone(), carrier: None });
             }
         })
     }
     Some(alpha)
+}
+
+// A transformed grid often has a sheared rectangular carrier. Its
+// coverage depends on the flattened device path and raster window.
+// Compare the exact four points rather than rounded bounds. Complex
+// and multi-contour paths retain their usual independent rasterization.
+pub(super) fn carrier(path: &filmcraft_text::Path, window: Window) -> Rc<Mask> {
+    let key = match path.contours.as_slice() {
+        [points] => <&[(f32, f32); 4]>::try_from(points.as_slice()).ok().map(|p| p.map(|(x, y)| [x.to_bits(), y.to_bits()])),
+        _ => None,
+    };
+    if let Some(key) = key
+        && let Some(hit) = LOCAL.with(|slot| {
+            if let Slot::Ready(entry) = &*slot.borrow()
+                && entry.window == window
+                && let Some((cached, plane)) = &entry.carrier
+                && *cached == key
+            {
+                return Some(plane.clone());
+            }
+            None
+        })
+    {
+        return hit;
+    }
+    let (x, y, w, h) = window;
+    let mut mask = Mask::new(w, h);
+    super::fill_into(path, &mut mask, -x as f32, -y as f32);
+    let mask = Rc::new(mask);
+    if let Some(key) = key {
+        let bytes = mask.a.capacity() * size_of::<f32>();
+        LOCAL.with(|slot| {
+            if let Slot::Ready(entry) = &mut *slot.borrow_mut()
+                && entry.window == window
+                && entry.alpha.a.capacity() * size_of::<f32>() + entry.samples.iter().map(Sample::storage_bytes).sum::<usize>() + bytes <= LIMIT
+            {
+                entry.carrier = Some((key, mask.clone()));
+            }
+        });
+    }
+    mask
 }
 
 #[cfg(test)]
@@ -84,6 +126,35 @@ mod tests {
     const RECT: Window = (0, 0, 8, 8);
     fn triangle() -> Vec<Sample> {
         native_mask::group(r#"[{"mode":"add","keys":[{"tick":0,"vertices":[[1,1,0,0,0,0],[5,1,0,0,0,0],[2,6,0,0,0,0]]}]}]"#, super::super::Tick::ZERO).unwrap()
+    }
+
+    #[test]
+    fn sheared_carriers_reuse_only_exact_paths_in_the_same_frame() {
+        let samples = triangle();
+        let path = filmcraft_text::Path::rect(0.5, 1., 5.75, 7.).transformed(&[1., 0., 0.25, 1., -0.75, 0.]);
+        let reference = |p: &filmcraft_text::Path, (x, y, w, h): Window| super::super::layer_cover(None, Some(p), &MATRIX, (x, y), (w, h));
+        let _scope = Frame::enter(true);
+        grid(&samples, &MATRIX, RECT).unwrap();
+        let first = carrier(&path, RECT);
+        assert_eq!(*first, reference(&path, RECT));
+        assert!(Rc::ptr_eq(&first, &carrier(&path.clone(), RECT)));
+        {
+            let _nested = Frame::enter(true);
+            grid(&samples, &MATRIX, RECT).unwrap();
+            assert!(!Rc::ptr_eq(&first, &carrier(&path, RECT)));
+        }
+        assert!(Rc::ptr_eq(&first, &carrier(&path, RECT)));
+        let mut edited = path.clone();
+        edited.contours[0][1].0 -= 0.25;
+        let changed = carrier(&edited, RECT);
+        assert!(!Rc::ptr_eq(&first, &changed));
+        assert_eq!(*changed, reference(&edited, RECT));
+        assert_ne!(*changed, *first);
+        let shifted = (1, -1, 8, 8);
+        assert_eq!(*carrier(&edited, shifted), reference(&edited, shifted));
+        let mut compound = edited.clone();
+        compound.contours.push(path.contours[0].clone());
+        assert_eq!(*carrier(&compound, RECT), reference(&compound, RECT));
     }
 
     #[test]

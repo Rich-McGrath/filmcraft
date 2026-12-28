@@ -393,7 +393,7 @@ pub(super) fn translate(effects: &[EffectInstance], t: Tick, canvas: (u32, u32),
         let _ = refit(effects, specs, t);
     }
     estimated_transform(effects, t, canvas, specs);
-    corners::place(effects, t, specs);
+    corners::place(effects, t, canvas, specs);
     if let Some(percent) = spread.filter(|v| *v > 0.) {
         fitted_fringe(&registered, specs, percent);
         corners::fading_ink(effects, specs, t);
