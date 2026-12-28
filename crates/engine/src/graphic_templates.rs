@@ -550,8 +550,13 @@ fn place_template(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let t = entry.template;
     register_fonts(&t);
-    let (w, h) = s.active_sequence().map(|q| (q.settings.width, q.settings.height)).ok_or(EngineError::NoSequence)?;
-    let (layers, meta) = t.instantiate((w, h));
+    let (w, h, step) = s.active_sequence().map(|q| (q.settings.width, q.settings.height, q.settings.frame_rate.tick_of(1).0)).ok_or(EngineError::NoSequence)?;
+    let (mut layers, meta) = t.instantiate((w, h));
+    if entry.package.is_some()
+        && let Some(owner) = layers.iter_mut().find(|e| e.params.contains_key("fc_source_frame_ticks"))
+    {
+        owner.params.insert("fc_output_frame_ticks".into(), filmcraft_project::Param::new(ParamValue::Float(step as f64)));
+    }
     let dur = t.duration;
     let clip = place_video_clip(s, "graphics.template.apply", &t.name, p, "Apply Graphics Template", layers, move |pr, (w, h, rate)| {
         if let Some(table) = package {

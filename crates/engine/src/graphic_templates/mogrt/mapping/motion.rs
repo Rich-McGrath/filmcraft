@@ -14,6 +14,8 @@ pub(in crate::graphic_templates::mogrt) struct Plan {
     switches: Vec<SwitchBinding>,
     switch_members: Vec<Vec<usize>>,
     coverage: Value,
+    frame_ticks: Option<i64>,
+    declared_ticks: Option<u64>,
     drivers: Vec<super::drivers::Driver>,
 }
 
@@ -94,12 +96,22 @@ impl Plan {
                 "parentLinked":links.iter().flat_map(|x|&x.targets).any(|x|x.composition==target.composition && Some(x.layer)==target.parent)})
         })).collect::<Vec<_>>());
         let drivers = links.iter().filter_map(|link| super::drivers::Driver::compile(&report.template, comp, &links, link)).collect();
-        Self { links, members, bound: Vec::new(), switches, switch_members, coverage, drivers }
+        let declared_ticks = report.template.frame.as_ref().and_then(|f| f.ticks_per_frame);
+        let frame_ticks = comp.frame_time_ratio().and_then(|(n, d)| {
+            let ticks = u128::from(n) * filmcraft_time::TICKS_PER_SECOND as u128;
+            if !ticks.is_multiple_of(u128::from(d)) {
+                return None;
+            }
+            let dt = i64::try_from(ticks / u128::from(d)).ok()?;
+            (filmcraft_time::TICKS_PER_SECOND / 240..=filmcraft_time::TICKS_PER_SECOND).contains(&dt).then_some(dt)
+        });
+        Self { links, members, bound: Vec::new(), switches, switch_members, coverage, drivers, frame_ticks, declared_ticks }
     }
 
     pub(in crate::graphic_templates::mogrt) fn annotate(&self, trace: &mut Value, (switches, evidence): (Vec<u32>, Value)) {
         trace["switches"] = evidence;
         trace["coverage"] = self.coverage.clone();
+        trace["pictureClock"] = json!({"rootTicks":self.frame_ticks,"packageTicks":self.declared_ticks});
         trace["switchConsumers"] = json!(self.switch_members.iter().map(Vec::len).collect::<Vec<_>>());
         trace["motion"] = json!(self.links);
         trace["consumers"] = json!(self.members.iter().map(|sets| sets.iter().map(Vec::len).collect::<Vec<_>>()).collect::<Vec<_>>());
@@ -127,6 +139,13 @@ impl Plan {
             if let Some(src) = d.bind(source, &mut graphic.template, trace) {
                 self.bound.push(src);
             }
+        }
+        if let Some(dt) = self.frame_ticks
+            && self.declared_ticks.is_none_or(|d| d == dt as u64)
+            && graphic.template.layers.iter().any(|e| e.params.contains_key("fc_motion_group"))
+            && let Some(owner) = graphic.template.layers.iter_mut().find(|e| e.params.contains_key("fc_motion_canvas"))
+        {
+            set(owner, "fc_source_frame_ticks", V::Float(dt as f64));
         }
         let Some((id, xy)) = published else { return false };
         let Some(item) = source.items.iter().find(|i| !i.hidden && i.id == id) else { return false };

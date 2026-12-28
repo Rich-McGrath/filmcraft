@@ -694,7 +694,70 @@ struct StrokePlan {
     whole: Option<Mask>,
 }
 
+#[test]
+fn gradient_shadow_matches_painted_alpha_after_transformation() {
+    use filmcraft_project::graphic::VectorGradient;
+    let mut cover = Mask::new(7, 3);
+    cover.a.fill(1.);
+    cover.a[2] = 0.25;
+    let transform = [2., 0., 0., 1., 4., 3.];
+    let stroke = StrokeCoverage { cover: &cover, text: None, transform: &transform, origin: (4, 3), scale: 1., filled: true };
+    for radial in [false, true] {
+        let vector = VectorGradient {
+            origin: [0.25, 0.5],
+            axis: [3., 0.],
+            radial,
+            stops: vec![(0., [1., 1., 1., 1.]), (1., [1., 0., 0., 1.])],
+            alpha_stops: vec![(0., 0.), (0.5, 0.8), (1., 1.)],
+            opacity: 0.5,
+        };
+        let shadow = stroke.path_shadow(&[], &vector).unwrap();
+        assert_eq!(shadow.a[0], 0.);
+        assert!((shadow.a[6] - 0.5).abs() < 1e-6);
+        let grad = LinearGradient { start: [1.; 4], end: [1.; 4], angle: 0., offset: 0., radial: None, encoded: true, vector: Some(vector) };
+        let mut pixels = vec![0.; 4 * cover.a.len()];
+        over_linear_gradient(&mut pixels, &cover, &grad, [0., 0., 7., 3.], &invert_xform(&transform).unwrap(), stroke.origin);
+        for (p, a) in pixels.as_chunks::<4>().0.iter().zip(&shadow.a) {
+            assert!((p[3] - a).abs() < 1e-6);
+        }
+    }
+}
+
 impl StrokeCoverage<'_> {
+    // The shadow of a painted path depends on the gradient's sampled
+    // alpha. Keep layer opacity and ancestor mattes outside this pass.
+    fn path_shadow(&self, strokes: &[StrokePlan], g: &filmcraft_project::graphic::VectorGradient) -> Option<Mask> {
+        if self.cover.w == 0 || g.stops.len() < 2 || g.alpha_stops.len() < 2 || (self.filled && g.opacity == 1. && g.alpha_stops.iter().all(|v| v.1 == 1.)) {
+            return None;
+        }
+        let inv = invert_xform(self.transform)?;
+        let sample = path_ramp(g);
+        let mut mask = self.cover.clone();
+        let origin = self.origin;
+        mask.a.par_chunks_mut(mask.w).enumerate().for_each(|(y, row)| {
+            let mut pair = [1; 2];
+            for (x, a) in row.iter_mut().enumerate() {
+                if *a > 0. {
+                    let (lx, ly) = apply(&inv, origin.0 as f32 + x as f32 + 0.5, origin.1 as f32 + y as f32 + 0.5);
+                    *a *= sample(lx, ly, &mut pair)[3];
+                }
+            }
+        });
+        // Alpha of a source-over stack is independent of color order.
+        for stroke in strokes {
+            self.visit(
+                stroke,
+                |_| true,
+                |outline, style| {
+                    for (a, b) in mask.a.iter_mut().zip(&outline.a) {
+                        *a += (1. - *a) * b * style.color[3];
+                    }
+                },
+            );
+        }
+        Some(mask)
+    }
+
     // A single, uniform outer stroke already contains the entire fill.
     // Inner strokes never cover more than the filled source. Reuse these
     // planes until a clip or mixed paint actually needs a mutable union.
@@ -1101,7 +1164,13 @@ fn raster_masked(
     let mut px = vec![0.0f32; w * h * 4];
     if let Some(sh) = &ap.shadow {
         let _shadow = stage_d::timer(stage_d::Field::Shadow);
-        let mut u = stroke_cover.shadow_source(&strokes);
+        let mut u = ap
+            .gradient
+            .as_ref()
+            .and_then(|g| g.vector.as_ref())
+            .and_then(|g| stroke_cover.path_shadow(&strokes, g))
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or_else(|| stroke_cover.shadow_source(&strokes));
         if let Some((bm, _)) = &bg {
             u.to_mut().max_with(bm);
         }
@@ -1586,9 +1655,9 @@ fn indexed_specs(effects: &[EffectInstance], t: Tick, canvas: (u32, u32)) -> (Ve
             && let Some(mut s) = eval_layer(e, t, canvas)
         {
             let path = nested_path(e, t);
-            // Estimated panel shading samples the backdrop between paint
-            // passes. Use pass-through groups while that preview is active,
-            // retaining the source hierarchy and independent animated fades.
+            // Only backdrop-dependent previews inherit opacity per leaf.
+            // A recovered motion group's masks and fades belong to its
+            // composite, even when panel preview is enabled elsewhere.
             if passthrough(e, t, &s) {
                 s.transform.opacity *= path.iter().map(|(_, a)| a).product::<f64>() as f32;
             } else if path.iter().any(|(_, alpha)| *alpha == 0.) {
@@ -1712,7 +1781,13 @@ fn nested_path(effect: &EffectInstance, t: Tick) -> Vec<(u64, f64)> {
 }
 
 fn passthrough(e: &EffectInstance, t: Tick, spec: &LayerSpec) -> bool {
-    matches!(spec.content, LayerContent::Shape(_)) && panel::active(e, t)
+    matches!(spec.content, LayerContent::Shape(_)) && panel::active(e, t) && !motion_group(e)
+}
+
+// All siblings of the same outer instance carry this marker. A descendant
+// without its own expression must still composite with the moving members.
+fn motion_group(e: &EffectInstance) -> bool {
+    e.params.get("fc_motion_group").and_then(|p| p.value.as_bool()) == Some(true)
 }
 
 fn paint_rasters(
